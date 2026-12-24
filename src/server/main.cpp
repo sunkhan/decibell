@@ -894,6 +894,19 @@ private:
                 }
                 if (!plugin_data_bucket_.take()) return;
             }
+            if (req.kind() == chatproj::CallSignal::ANNOTATION) {
+                if (!req.has_annotation() ||
+                    req.annotation().sealed_payload().size() > kMaxStreamPluginDataBytes) {
+                    return;
+                }
+                if (!req.annotation().policy_update() && req.annotation().sealed_payload().empty()) {
+                    return;
+                }
+                const bool control = req.annotation().policy_update() || req.annotation().target_uid() > 0;
+                if (!annotation_bucket_.take() && !(control && plugin_data_bucket_.take())) {
+                    return;
+                }
+            }
             const auto peer = auth_manager_.resolveUser(req.to_uid(), invite ? req.to() : std::string());
             if (!peer.found()) {
                 // No such account: offline to the caller, as before.
@@ -952,6 +965,8 @@ private:
                 stream->set_has_audio(req.stream().has_audio());
                 stream->set_takeover_enabled(req.stream().takeover_enabled());
                 stream->set_takeover_friends_only(req.stream().takeover_friends_only());
+                stream->set_annotations_enabled(req.stream().annotations_enabled());
+                stream->set_annotations_friends_only(req.stream().annotations_friends_only());
             }
             if (req.has_takeover()) {
                 auto* t = sig->mutable_takeover();
@@ -977,6 +992,17 @@ private:
                 pd->set_seq(req.plugin_data().seq());
                 pd->set_is_snapshot(req.plugin_data().is_snapshot());
                 pd->set_sealed_payload(req.plugin_data().sealed_payload());
+            }
+            if (req.kind() == chatproj::CallSignal::ANNOTATION && req.has_annotation()) {
+                auto* ann = sig->mutable_annotation();
+                ann->set_from_uid(uid_);
+                ann->set_stream_owner_uid(req.annotation().stream_owner_uid());
+                ann->set_target_uid(peer.uid);
+                ann->set_seq(req.annotation().seq());
+                ann->set_sealed_payload(req.annotation().sealed_payload());
+                ann->set_policy_update(req.annotation().policy_update());
+                ann->set_enabled(req.annotation().enabled());
+                ann->set_friends_only(req.annotation().friends_only());
             }
             sig->set_to(peer.username);
             sig->set_to_uid(peer.uid);
@@ -2666,6 +2692,7 @@ private:
     RateBucket call_bucket_{20.0, 5.0};
     /// Soft-drop bucket for CallSignal::PLUGIN_DATA (10 burst / 5 per s).
     RateBucket plugin_data_bucket_{10.0, 5.0};
+    RateBucket annotation_bucket_{60.0, 35.0};
     /// Same shape for the E2EE key endpoints (publish / fetch / backup):
     /// each is a database round-trip. A channel key fill or an MLS leaf
     /// check fetches one bundle per member; past the burst they wait.

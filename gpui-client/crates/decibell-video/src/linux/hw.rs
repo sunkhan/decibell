@@ -114,8 +114,9 @@ impl VulkanDecoder {
         {
             // Slots of the old size live on until the renderer lets go of them.
             self.slots = None;
-            self.slots = Some(SlotRing::new(&self.work, width, height, color, false, deep)?);
+            self.slots = Some(SlotRing::new(&self.work, width, height, color, false, deep, false)?);
             cx.counters.set_size(width, height);
+            cx.counters.set_chroma_444(false);
         }
         let Some(slot) = self.slots.as_mut().and_then(|slots| slots.free(color)) else {
             cx.counters

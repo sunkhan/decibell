@@ -1076,6 +1076,8 @@ mod tests {
             watcher_count: 0,
             takeover_enabled: false,
             takeover_friends_only: false,
+            annotations_enabled: true,
+            annotations_friends_only: false,
         };
 
         cx.update(|cx| {

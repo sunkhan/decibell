@@ -41,6 +41,8 @@ pub struct StreamInfo {
     pub watcher_count: u32,
     pub takeover_enabled: bool,
     pub takeover_friends_only: bool,
+    pub annotations_enabled: bool,
+    pub annotations_friends_only: bool,
 }
 
 impl From<&StreamInfoPayload> for StreamInfo {
@@ -58,6 +60,8 @@ impl From<&StreamInfoPayload> for StreamInfo {
             watcher_count: s.watcher_count,
             takeover_enabled: s.takeover_enabled,
             takeover_friends_only: s.takeover_friends_only,
+            annotations_enabled: s.annotations_enabled,
+            annotations_friends_only: s.annotations_friends_only,
         }
     }
 }
@@ -179,6 +183,24 @@ impl StreamPresence {
             cx.notify();
         }
         had
+    }
+
+    /// Update live annotation flags on a DM call stream entry (when peer or self toggles mid-call).
+    pub fn update_call_annotation_policy(
+        &mut self,
+        owner: Uid,
+        enabled: bool,
+        friends_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(info) = self.call.iter_mut().find(|s| s.owner_uid == owner)
+            && (info.annotations_enabled != enabled || info.annotations_friends_only != friends_only)
+        {
+            info.annotations_enabled = enabled;
+            info.annotations_friends_only = friends_only;
+            cx.emit(StreamsChanged { key: None, uids: vec![owner] });
+            cx.notify();
+        }
     }
 
     pub fn clear_call(&mut self, cx: &mut Context<Self>) {
@@ -675,6 +697,8 @@ mod tests {
             watcher_count: 0,
             takeover_enabled: false,
             takeover_friends_only: false,
+            annotations_enabled: true,
+            annotations_friends_only: false,
         }
     }
 

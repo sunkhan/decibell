@@ -114,6 +114,8 @@ fn stream(owner: (&str, i64), w: u32, h: u32, fps: u32, codec: u8, audio: bool, 
         watcher_count: watchers,
         takeover_enabled: false,
         takeover_friends_only: false,
+        annotations_enabled: true,
+        annotations_friends_only: false,
     }
 }
 
@@ -239,6 +241,7 @@ pub fn encoder_caps(software: bool) -> Vec<EncoderCap> {
         max_height: 2160,
         max_fps: if hardware { 120 } else { 60 },
         max_pixel_rate: rate,
+        chroma_444: hardware && codec == decibell_model::live::voice::VideoCodec::H265,
     };
     use decibell_model::live::voice::VideoCodec::*;
     if software {

@@ -1117,6 +1117,18 @@ impl CentralClient {
                         }
                         continue;
                     }
+                    if sig.kind == call_signal::Kind::Annotation as i32 {
+                        if let Some(ann) = sig.annotation {
+                            crate::api::annotations::handle_inbound_call(
+                                &state,
+                                &sig.call_id,
+                                sig.from_uid,
+                                ann,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
                     let stream = sig.stream.as_ref().map(|m| events::CallStreamMetaPayload {
                         codec: m.codec,
                         width: m.width,
@@ -1125,6 +1137,8 @@ impl CentralClient {
                         has_audio: m.has_audio,
                         takeover_enabled: m.takeover_enabled,
                         takeover_friends_only: m.takeover_friends_only,
+                        annotations_enabled: m.annotations_enabled,
+                        annotations_friends_only: m.annotations_friends_only,
                     });
                     events::emit_call_signal(events::CallSignalPayload {
                         kind,

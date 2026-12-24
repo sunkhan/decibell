@@ -163,8 +163,11 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 watcher_count: 0,
                 takeover_enabled: meta.takeover_enabled,
                 takeover_friends_only: meta.takeover_friends_only,
+                annotations_enabled: meta.annotations_enabled,
+                annotations_friends_only: meta.annotations_friends_only,
             };
             model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
+            crate::actions::annotations::request_sync(from, cx);
             play(model, Sound::StreamStart, cx);
         }
         "STREAM_STOP" => {
@@ -172,6 +175,8 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 return;
             }
             if model.live.voice.streams.update(cx, |s, cx| s.call_stopped(from, cx)) {
+                let focused = model.live.voice.watching.read(cx).focused;
+                model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(from, focused, cx));
                 if model.live.voice.watching.read(cx).is_watching(from) {
                     act::unwatch_call_stream(from, cx);
                 }

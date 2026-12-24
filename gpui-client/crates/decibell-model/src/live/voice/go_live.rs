@@ -149,6 +149,8 @@ pub struct StreamSettings {
     pub audio_apps: Vec<String>,
     /// Unknown = Auto.
     pub enforced_codec: VideoCodec,
+    /// Unsubsampled 4:4:4 chroma mode (`Crisp 4:4:4`, HEVC RExt).
+    pub chroma_444: bool,
 }
 
 impl Default for StreamSettings {
@@ -166,6 +168,7 @@ impl Default for StreamSettings {
             audio_mode: StreamAudioMode::All,
             audio_apps: Vec::new(),
             enforced_codec: VideoCodec::Unknown,
+            chroma_444: false,
         }
     }
 }
@@ -205,6 +208,7 @@ impl StreamSettings {
                 .filter(|c| *c <= 4)
                 .map(|c| VideoCodec::from_wire(c as i32))
                 .unwrap_or(d.enforced_codec),
+            chroma_444: s.stream_chroma_444.unwrap_or(d.chroma_444),
         }
     }
 
@@ -222,25 +226,27 @@ impl StreamSettings {
         s.stream_audio_mode = Some(self.audio_mode.as_setting().to_string());
         s.stream_audio_apps = Some(self.audio_apps.clone());
         s.stream_enforced_codec = Some(self.enforced_codec.wire());
+        s.stream_chroma_444 = Some(self.chroma_444);
     }
 
-    /// The codec asked of the encoder: the enforced one, else H.264 (`handleGoLive`).
-    /// What a stream reports when the core didn't name the codec it started on.
+    /// The codec asked of the encoder: H.265 for 4:4:4, else the enforced one, else H.264.
     pub fn start_codec(&self) -> VideoCodec {
-        if self.enforced_codec == VideoCodec::Unknown { VideoCodec::H264Hw } else { self.enforced_codec }
+        if self.chroma_444 {
+            VideoCodec::H265
+        } else if self.enforced_codec == VideoCodec::Unknown {
+            VideoCodec::H264Hw
+        } else {
+            self.enforced_codec
+        }
     }
 
-    /// `(initial_codec, enforced_codec)` for `start_screen_share`. Advanced's pinned codec
-    /// pins both. Auto starts on `first_probed`, the codec of the first encoder the probe found
-    /// (H.264 before HEVC before AV1: what the core's own `auto_codec` picks; H.264 before the
-    /// caps are known), **unpinned**: the core tries every hardware encoder of it and then the
-    /// software encoder (SVT-AV1), which it adds to the plan only while the codec isn't pinned,
-    /// and announces the codec it really started on. (Auto as `initial 0` would be announced
-    /// as 0, which the community reads as H.264, whatever was encoded.) Electron's native path
-    /// pins H.264 and falls back to WebCodecs (OpenH264) when that fails; this client has no
-    /// such fallback, so pinning would leave a machine without a hardware H.264 encoder unable
-    /// to stream at all (quirk #26: an Auto stream is announced unlocked here).
+    /// `(initial_codec, enforced_codec)` for `start_screen_share`.
+    /// When `chroma_444` is enabled, pins `VideoCodec::H265` (HEVC RExt) so the core
+    /// never silently downgrades a 4:4:4 stream to 4:2:0 software SVT-AV1.
     pub fn start_codecs(&self, first_probed: Option<VideoCodec>) -> (VideoCodec, VideoCodec) {
+        if self.chroma_444 {
+            return (VideoCodec::H265, VideoCodec::H265);
+        }
         match self.enforced_codec {
             VideoCodec::Unknown => {
                 (first_probed.filter(|c| *c != VideoCodec::Unknown).unwrap_or(VideoCodec::H264Hw), VideoCodec::Unknown)
@@ -265,19 +271,29 @@ impl StreamSettings {
             return self.video_bitrate_kbps;
         }
         let saver = self.quality == StreamQuality::Low;
-        decibell_core::media::video_pipeline::optimal_stream_bitrate_kbps(width, height, fps, codec.wire(), saver)
+        decibell_core::media::video_pipeline::optimal_stream_bitrate_kbps_with_chroma(
+            width,
+            height,
+            fps,
+            codec.wire(),
+            saver,
+            self.chroma_444,
+        )
     }
 
-    /// Every 5 fps stream (Slides, or 5 fps under Advanced) is encoded for detail.
+    /// Every 5 fps stream (5 fps under Advanced) is encoded for detail.
     pub fn detail(&self) -> bool {
         self.fps == 5
     }
 
     /// The preset these settings match, if any (the dialog shows "custom" otherwise).
     pub fn preset(&self) -> Option<&'static StreamPreset> {
-        STREAM_PRESETS
-            .iter()
-            .find(|p| p.resolution == self.resolution && p.fps == self.fps && p.quality == self.quality)
+        STREAM_PRESETS.iter().find(|p| {
+            p.resolution == self.resolution
+                && p.fps == self.fps
+                && p.quality == self.quality
+                && p.chroma_444 == self.chroma_444
+        })
     }
 
     /// Ensure `raw_id` (normalized) is present in `audio_apps` (up to [`MAX_AUDIO_APPS`]).
@@ -296,6 +312,7 @@ impl StreamSettings {
         self.resolution = p.resolution;
         self.fps = p.fps;
         self.quality = p.quality;
+        self.chroma_444 = p.chroma_444;
         self.video_bitrate_kbps = step_bitrate(p.resolution, p.quality);
     }
 
@@ -304,6 +321,7 @@ impl StreamSettings {
     pub fn summary(&self, sound: bool) -> String {
         let mut parts = vec![match self.preset() {
             Some(p) => format!("{} · {}", p.label, p.spec),
+            None if self.chroma_444 => format!("Custom · {} · {} fps · 4:4:4", self.resolution.label(), self.fps),
             None => format!("Custom · {} · {} fps", self.resolution.label(), self.fps),
         }];
         if sound {
@@ -326,13 +344,14 @@ pub fn step_bitrate(resolution: StreamResolution, quality: StreamQuality) -> u32
 pub struct StreamPreset {
     pub id: &'static str,
     pub label: &'static str,
-    /// The renderer's icon name (`gamepad`, `text`, `presentation`, `gauge`).
+    /// The renderer's icon name (`gamepad`, `text`, `crisp444`, `gauge`).
     pub icon: &'static str,
     pub spec: &'static str,
     pub blurb: &'static str,
     pub resolution: StreamResolution,
     pub fps: u32,
     pub quality: StreamQuality,
+    pub chroma_444: bool,
 }
 
 pub static STREAM_PRESETS: [StreamPreset; 4] = [
@@ -345,26 +364,29 @@ pub static STREAM_PRESETS: [StreamPreset; 4] = [
         resolution: StreamResolution::P1080,
         fps: 60,
         quality: StreamQuality::High,
+        chroma_444: false,
     },
     StreamPreset {
         id: "sharp",
         label: "Sharp",
         icon: "text",
         spec: "Full res · 30 fps",
-        blurb: "Your screen's full resolution at 30 fps, so text and code stay crisp.",
+        blurb: "Your screen's full resolution at 30 fps. Fast and compatible everywhere.",
         resolution: StreamResolution::Source,
         fps: 30,
         quality: StreamQuality::Medium,
+        chroma_444: false,
     },
     StreamPreset {
-        id: "slides",
-        label: "Slides",
-        icon: "presentation",
-        spec: "Full res · 5 fps",
-        blurb: "Your screen's full resolution at 5 fps, with every frame encoded for detail. Best for presentations.",
+        id: "crisp444",
+        label: "Crisp 4:4:4",
+        icon: "crisp444",
+        spec: "Full res · 30 fps · 4:4:4",
+        blurb: "Your screen's full resolution with full 4:4:4 color at 30 fps, so colored text, code, and art stay razor-sharp.",
         resolution: StreamResolution::Source,
-        fps: 5,
-        quality: StreamQuality::Medium,
+        fps: 30,
+        quality: StreamQuality::High,
+        chroma_444: true,
     },
     StreamPreset {
         id: "saver",
@@ -375,6 +397,7 @@ pub static STREAM_PRESETS: [StreamPreset; 4] = [
         resolution: StreamResolution::P720,
         fps: 30,
         quality: StreamQuality::Low,
+        chroma_444: false,
     },
 ];
 
@@ -483,5 +506,11 @@ mod tests {
             st.enforced_codec = pinned;
             assert_eq!(st.start_codecs(Some(VideoCodec::H264Hw)), (pinned, pinned));
         }
+        // Crisp 4:4:4 always pins HEVC regardless of enforced_codec.
+        st.apply_preset(&STREAM_PRESETS[2]);
+        assert_eq!(st.preset().map(|p| p.id), Some("crisp444"));
+        assert!(st.chroma_444);
+        assert_eq!(st.start_codecs(Some(VideoCodec::H264Hw)), (VideoCodec::H265, VideoCodec::H265));
+        assert_eq!(st.effective_bitrate_kbps(VideoCodec::H265), 8_100);
     }
 }

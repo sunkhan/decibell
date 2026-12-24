@@ -86,6 +86,7 @@ pub enum Kind {
     Video,
     RemoteInput,
     PluginData,
+    Annotation,
 }
 
 impl Kind {
@@ -96,6 +97,7 @@ impl Kind {
             Kind::Video => b"video",
             Kind::RemoteInput => b"remote-input",
             Kind::PluginData => b"plugin-data",
+            Kind::Annotation => b"annotation",
         }
     }
     pub fn packet_type(self) -> u8 {
@@ -104,8 +106,8 @@ impl Kind {
             Kind::StreamAudio => PACKET_TYPE_STREAM_AUDIO_SEALED,
             Kind::Video => PACKET_TYPE_VIDEO_SEALED,
             Kind::RemoteInput => PACKET_TYPE_REMOTE_INPUT_SEALED,
-            // TCP-only (`STREAM_PLUGIN_DATA`): does not occupy a UDP packet type byte.
-            Kind::PluginData => 0,
+            // TCP-only (`STREAM_PLUGIN_DATA` / `STREAM_ANNOTATION`): no UDP packet type byte.
+            Kind::PluginData | Kind::Annotation => 0,
         }
     }
     fn index(self) -> usize {
@@ -115,6 +117,7 @@ impl Kind {
             Kind::Video => 2,
             Kind::RemoteInput => 3,
             Kind::PluginData => 4,
+            Kind::Annotation => 5,
         }
     }
 }
@@ -247,7 +250,8 @@ pub struct MemberKeys {
     video: [u8; 32],
     remote_input: [u8; 32],
     plugin_data: [u8; 32],
-    replays: Arc<[Mutex<ReplayWindow>; 5]>,
+    annotation: [u8; 32],
+    replays: Arc<[Mutex<ReplayWindow>; 6]>,
 }
 
 impl MemberKeys {
@@ -272,7 +276,9 @@ impl MemberKeys {
             video: one(Kind::Video),
             remote_input: one(Kind::RemoteInput),
             plugin_data: one(Kind::PluginData),
+            annotation: one(Kind::Annotation),
             replays: Arc::new([
+                Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
@@ -288,6 +294,7 @@ impl MemberKeys {
             Kind::Video => &self.video,
             Kind::RemoteInput => &self.remote_input,
             Kind::PluginData => &self.plugin_data,
+            Kind::Annotation => &self.annotation,
         }
     }
     #[inline]
@@ -502,6 +509,65 @@ impl KeyRing {
         }
         Some(plain)
     }
+
+    /// Seal a TCP `STREAM_ANNOTATION` payload under the current epoch's
+    /// `Kind::Annotation` key.
+    pub fn seal_annotation(
+        &self,
+        from_uid: i64,
+        stream_owner_uid: i64,
+        target_uid: i64,
+        seq: u64,
+        plaintext: &[u8],
+    ) -> Option<Vec<u8>> {
+        let (epoch, key) = self.own_key_at(Kind::Annotation, Instant::now)?;
+        let counter = next_audio_counter();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+        let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+            .ok()?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&counter.to_le_bytes());
+        out.extend_from_slice(&ct);
+        Some(out)
+    }
+
+    /// Open a sealed TCP `STREAM_ANNOTATION` payload from `sender_id`.
+    pub fn open_annotation(
+        &self,
+        sender_id: &str,
+        from_uid: i64,
+        stream_owner_uid: i64,
+        target_uid: i64,
+        seq: u64,
+        sealed: &[u8],
+    ) -> Option<Vec<u8>> {
+        if sealed.len() < AUDIO_SEAL_OVERHEAD {
+            return None;
+        }
+        let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
+        let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
+        let member = self.peer_member(sender_id, epoch)?;
+        let replay = member.replay(Kind::Annotation);
+        if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        let cipher = Aes256Gcm::new_from_slice(member.key(Kind::Annotation)).ok()?;
+        let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
+            .ok()?;
+        if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+            return None;
+        }
+        Some(plain)
+    }
 }
 
 /// Shared handle: pipelines `load()` it per packet (an atomic pointer read).
@@ -542,6 +608,21 @@ pub(crate) fn plugin_data_aad(from_uid: i64, seq: u64) -> [u8; 27] {
     aad[..11].copy_from_slice(b"plugin-data");
     aad[11..19].copy_from_slice(&from_uid.to_le_bytes());
     aad[19..27].copy_from_slice(&seq.to_le_bytes());
+    aad
+}
+
+pub(crate) fn annotation_aad(
+    from_uid: i64,
+    stream_owner_uid: i64,
+    target_uid: i64,
+    seq: u64,
+) -> [u8; 42] {
+    let mut aad = [0u8; 42];
+    aad[..10].copy_from_slice(b"annotation");
+    aad[10..18].copy_from_slice(&from_uid.to_le_bytes());
+    aad[18..26].copy_from_slice(&stream_owner_uid.to_le_bytes());
+    aad[26..34].copy_from_slice(&target_uid.to_le_bytes());
+    aad[34..42].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 

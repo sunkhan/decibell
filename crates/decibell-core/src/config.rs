@@ -208,6 +208,10 @@ pub struct AppSettings {
     /// 3=H265, 4=AV1). Restored on load; downgraded to 0 by the client
     /// at runtime if the saved codec isn't in the user's encodeCaps.
     pub stream_enforced_codec: Option<u8>,
+    /// Unsubsampled 4:4:4 chroma mode (HEVC RExt) for crisp colored text,
+    /// code, and art/design streams. Cleared at runtime when the host GPU
+    /// lacks hardware HEVC 4:4:4 encoding.
+    pub stream_chroma_444: Option<bool>,
 
     /// Selected UI palette: e.g. `pure-black`, `pure-black-oled`, `nocturne`,
     /// `matinee`, `graphite`, `graphite-light`, `console`, `console-light`,
@@ -293,6 +297,23 @@ pub struct AppSettings {
     /// send remote control requests.
     #[serde(default)]
     pub remote_control_friends_only: bool,
+    /// Allow viewers to draw live annotations on our screen share (Go Live toggle).
+    /// Default on.
+    #[serde(default = "default_true")]
+    pub allow_stream_annotations: bool,
+    /// Privacy setting: when true, only accepted friends may annotate our streams
+    /// ("Allow annotations from: Friends" vs "Everyone"). Default false (Everyone).
+    #[serde(default)]
+    pub stream_annotations_friends_only: bool,
+    /// Global list of user UIDs blocked from annotating our streams (right-click
+    /// "Block annotations"). Persisted across all communities and DM calls.
+    #[serde(default)]
+    pub annotation_blocked_uids: Vec<i64>,
+    /// Show incoming viewer annotations in a transparent click-through desktop
+    /// overlay aligned over the shared monitor or window (capture-excluded on
+    /// Windows via `WDA_EXCLUDEFROMCAPTURE`). Default on.
+    #[serde(default = "default_true")]
+    pub annotation_overlay_enabled: bool,
     /// User-added, renamed, or hidden games keyed by normalized executable name.
     #[serde(default)]
     pub registered_games: Vec<RegisteredGame>,

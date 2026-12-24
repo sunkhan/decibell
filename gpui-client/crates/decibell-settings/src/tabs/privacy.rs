@@ -27,6 +27,7 @@ pub const AWAY_AFTER_OPTIONS: [u32; 7] = [0, 1, 5, 10, 15, 30, 60];
 #[derive(Clone, PartialEq)]
 struct Shown {
     friends_only: bool,
+    annotations_friends_only: bool,
     away_after: u32,
     link_previews: bool,
     gif_unfiltered: bool,
@@ -35,6 +36,7 @@ struct Shown {
 fn shown(s: &decibell_core::config::AppSettings) -> Shown {
     Shown {
         friends_only: s.friends_only_dms,
+        annotations_friends_only: s.stream_annotations_friends_only,
         away_after: s.away_after_minutes,
         link_previews: s.link_previews_enabled,
         gif_unfiltered: s.gif_unfiltered,
@@ -76,6 +78,7 @@ impl Render for PrivacyTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shown.clone();
         let e2ee = e2ee_section(window, cx);
+        let annotations_from = annotations_from_row(s.annotations_friends_only, cx);
         let away = away_row(s.away_after, window, cx);
         let body = div()
             .flex()
@@ -92,6 +95,7 @@ impl Render for PrivacyTab {
                 .probe("privacy-friends-only")
                 .on_toggle(move |_, _, cx| actions::dm::set_friends_only_dms(!s.friends_only, cx)),
             )
+            .child(annotations_from)
             .child(away)
             .child(
                 ToggleRow::new(
@@ -113,6 +117,56 @@ impl Render for PrivacyTab {
             );
         super::pane(TabId::Privacy, &self.scroll, &self.close).child(body)
     }
+}
+
+/// "Allow annotations from": Everyone vs Friends (applies immediately even while streaming).
+fn annotations_from_row(friends_only: bool, cx: &mut App) -> AnyElement {
+    let id: gpui::ElementId = "privacy-annotations-from".into();
+    let theme = cx.theme();
+    let bg_hover = theme.color_bg_lighter;
+    let options = vec![
+        SelectOption::new(false, "Everyone"),
+        SelectOption::new(true, "Friends"),
+    ];
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border_divider)
+        .bg(theme.color_bg_light)
+        .hover(move |style| style.bg(bg_hover))
+        .px_4()
+        .py_3p5()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_4()
+                .child(Label::new("Allow annotations from").size(14.).weight(500.).color(theme.color_text_primary))
+                .child(
+                    div().mt_1().child(
+                        Label::new(
+                            "Controls who can point and draw on your screen share when annotations are enabled. You can also block individual users from their right-click menu.",
+                        )
+                        .size(12.)
+                        .line_height(12. * 1.55)
+                        .color(theme.color_text_muted),
+                    ),
+                ),
+        )
+        .child(
+            div().w(px(144.)).flex_none().relative().children(decibell_shell::probes::probe("privacy-annotations-select")).child(
+                Select::options("privacy-annotations-select", Some(friends_only), options)
+                    .size(SelectSize::Sm)
+                    .on_change(|friends: &bool, _, cx| {
+                        actions::annotations::set_annotations_friends_only(*friends, cx);
+                    }),
+            ),
+        )
+        .into_any_element()
 }
 
 /// "Show me as Away": the toggle row's look with a small select (`w-36`) instead of the switch.

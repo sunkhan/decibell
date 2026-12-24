@@ -67,6 +67,7 @@ deltas); **partly** = some of it shipped; **history** = superseded or never buil
 | `2026-11-26-encoders-every-vendor-design.md` | live for NVENC and software SVT-AV1 (measured); VAAPI, Quick Sync and the Windows side are written and await a test on their hardware (§8): encoder backends, the probe that encodes, fallthrough, per-backend settings with sources |
 | `2026-12-13-remote-game-takeover-design.md` | design: native-only remote game takeover (KB+mouse + multi-viewer virtual gamepads, voice channels & P2P DM calls, E2EE UDP input) |
 | `2026-12-21-mobile-native-clients-design.md` | design + plan (`superpowers/plans/2026-12-21-mobile-native-clients.md`): native iOS (SwiftUI) + Android (Jetpack Compose) clients over shared Rust (`UniFFI`), V1 push notifications (APNs/PushKit, FCM, UnifiedPush) with zero-knowledge E2EE decryption, hardware stream decode (`VideoToolbox` / `MediaCodec`) |
+| `2026-12-23-crisp-text-444-design.md` | design: Crisp Text 4:4:4 full-color streaming (replaces Slides preset with Crisp 4:4:4 HEVC RExt, Advanced 4:4:4 toggle, zero-GPUI-patch full-res chroma rendering, selector isolation) |
 
 `superpowers/plans/` holds the step-by-step implementation plans (historical 2026-03 … 2026-05 plans and active mobile plan). The `2026-04-02-dmabuf-zero-copy-capture.md` plan describes the Linux path that was closed.
 

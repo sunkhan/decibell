@@ -7,6 +7,7 @@
 //! - **Per-row dirtying**: Voice HUD rows subscribe to keyed `SpeakingChanged` events for only
 //!   their own uid.
 
+pub mod annotation_overlay;
 pub mod edit_canvas;
 pub mod game_watcher;
 pub mod manager;
@@ -17,6 +18,10 @@ pub mod state;
 pub mod stream_hud;
 pub mod voice_hud;
 
+pub use annotation_overlay::{
+    AnnotationOverlayView, CaptureTarget, SourceTarget, parse_source_id, resolve_capture_target,
+    should_show_annotation_overlay,
+};
 pub use edit_canvas::EditCanvasView;
 pub use manager::OverlayManager;
 pub use placement::{

@@ -223,9 +223,9 @@ pub fn live_pill(size: LiveSize, cx: &App) -> impl IntoElement + use<> {
         )
 }
 
-/// Segmented quality & codec capsule for focused streams: `[ 1440p 60 │ [AV1 🔒] ]` in clean UI
-/// sans (`IBM Plex Sans`) with a hairline divider and restrained One Dark codec chip.
-pub fn quality_pill(stream: &StreamInfo, large: bool, cx: &App) -> Option<impl IntoElement + use<>> {
+/// Segmented quality & codec capsule for focused streams: `[ 1440p 60 │ [AV1 🔒] ]` (or
+/// `[ 1440p 30 │ [HEVC 4:4:4 🔒] ]` for full-color streams) in clean UI sans (`IBM Plex Sans`).
+pub fn quality_pill(stream: &StreamInfo, large: bool, chroma_444: bool, cx: &App) -> Option<impl IntoElement + use<>> {
     let codec = short_codec(stream.current_codec);
     let has_res = stream.width > 0 && stream.height > 0 && stream.fps > 0;
     if codec.is_none() && !has_res {
@@ -298,7 +298,11 @@ pub fn quality_pill(stream: &StreamInfo, large: bool, cx: &App) -> Option<impl I
                         .border_color(col.opacity(0.32))
                         .bg(col.opacity(0.13))
                         .child(
-                            Label::new(codec)
+                            Label::new(if chroma_444 {
+                                SharedString::from(format!("{codec} 4:4:4"))
+                            } else {
+                                SharedString::from(codec)
+                            })
                                 .font(FontRole::Meta)
                                 .size(if large { 10.5 } else { 10. })
                                 .weight(600.)

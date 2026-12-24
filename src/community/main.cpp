@@ -812,6 +812,7 @@ public:
                             int64_t target_uid, boost::asio::ip::udp::socket& udp_socket);
     void relay_takeover_signal(std::shared_ptr<Session> sender, const chatproj::TakeoverSignal& sig);
     void relay_stream_plugin_data(std::shared_ptr<Session> sender, const chatproj::StreamPluginData& msg);
+    void relay_stream_annotation(std::shared_ptr<Session> sender, const chatproj::StreamAnnotation& msg);
     void broadcast_voice_presence(const std::string& channel_id);
     void send_initial_voice_presences(std::shared_ptr<Session> session);
     std::shared_ptr<Session> find_session_by_token(const std::string& token, const std::string& jwt_secret);
@@ -820,9 +821,12 @@ public:
     void start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                       bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                       chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
-                      bool takeover_enabled = false, bool takeover_friends_only = false);
+                      bool takeover_enabled = false, bool takeover_friends_only = false,
+                      bool annotations_enabled = false, bool annotations_friends_only = false);
     void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
                                      bool enabled, bool friends_only);
+    void set_stream_annotations_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
+                                        bool enabled, bool friends_only);
     void stop_stream(std::shared_ptr<Session> session, const std::string& channel_id);
     void broadcast_stream_presence(const std::string& channel_id);
     // True when `uid` has a registered live stream in `channel_id`.
@@ -1033,6 +1037,8 @@ private:
         chatproj::VideoCodec enforced_codec = chatproj::CODEC_UNKNOWN;
         bool takeover_enabled = false;
         bool takeover_friends_only = false;
+        bool annotations_enabled = false;
+        bool annotations_friends_only = false;
         // Session that started this stream. On a reconnect the same user
         // re-registers a stream under a new session; the stale session's
         // leave() must not tear the live one down (I1) — user-keyed state is
@@ -2305,7 +2311,8 @@ private:
                 shared_from_this(), req.channel_id(), req.has_audio(),
                 static_cast<uint32_t>(req.target_fps()),
                 req.resolution_width(), req.resolution_height(),
-                chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only());
+                chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only(),
+                req.annotations_enabled(), req.annotations_friends_only());
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -2406,6 +2413,21 @@ private:
         else if (packet.type() == chatproj::Packet::STREAM_PLUGIN_DATA) {
             if (packet.has_stream_plugin_data() && plugin_data_bucket_.try_take()) {
                 manager_.relay_stream_plugin_data(shared_from_this(), packet.stream_plugin_data());
+            }
+        }
+
+        // --- STREAM ANNOTATION E2EE RELAY ---
+        // Soft-dropped via annotation_bucket_ (35/s sustained, 60 burst) so
+        // 25-30 Hz laser/stroke bursts never pause TCP reads for chat or voice.
+        // Policy updates and targeted revocations fall back to presence_bucket_
+        // so toggling permissions or blocking a user mid-stroke is never dropped.
+        else if (packet.type() == chatproj::Packet::STREAM_ANNOTATION) {
+            if (packet.has_stream_annotation()) {
+                const auto& ann = packet.stream_annotation();
+                const bool control = ann.policy_update() || ann.target_uid() > 0;
+                if (annotation_bucket_.try_take() || (control && presence_bucket_.try_take())) {
+                    manager_.relay_stream_annotation(shared_from_this(), ann);
+                }
             }
         }
 
@@ -6361,6 +6383,7 @@ private:
     chatproj::TokenBucket presence_bucket_{10, 2.0};  // voice/stream signalling
     chatproj::TokenBucket remote_input_bucket_{500.0, 300.0}; // UDP remote game takeover input
     chatproj::TokenBucket plugin_data_bucket_{10.0, 5.0};     // TCP STREAM_PLUGIN_DATA soft drop
+    chatproj::TokenBucket annotation_bucket_{60.0, 35.0};     // TCP STREAM_ANNOTATION soft drop (30 Hz strokes/laser)
     chatproj::TokenBucket query_bucket_{20, 4.0};     // history / list fetches
     // Message search: each one is real work on the search worker. 6 burst /
     // 1 per s covers a search plus quick scrolling through result pages.
@@ -6606,7 +6629,8 @@ void SessionManager::leave(std::shared_ptr<Session> session) {
 void SessionManager::start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                                   bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                                   chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
-                                  bool takeover_enabled, bool takeover_friends_only) {
+                                  bool takeover_enabled, bool takeover_friends_only,
+                                  bool annotations_enabled, bool annotations_friends_only) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Enforce stream limit (0 = unlimited)
@@ -6623,6 +6647,8 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.enforced_codec = enforced_codec;
         info.takeover_enabled = takeover_enabled;
         info.takeover_friends_only = takeover_friends_only;
+        info.annotations_enabled = annotations_enabled;
+        info.annotations_friends_only = annotations_friends_only;
         info.owner = session;
         info.owner_name = session->get_username();
         active_streams_[channel_id][session->get_uid()] = info;
@@ -6645,6 +6671,32 @@ void SessionManager::set_stream_takeover_enabled(std::shared_ptr<Session> sessio
                         st->second.takeover_friends_only != friends_only) {
                         st->second.takeover_enabled = enabled;
                         st->second.takeover_friends_only = friends_only;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if (changed) {
+        broadcast_stream_presence(channel_id);
+    }
+}
+
+void SessionManager::set_stream_annotations_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
+                                                    bool enabled, bool friends_only) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto ch = active_streams_.find(channel_id);
+        if (ch != active_streams_.end()) {
+            auto st = ch->second.find(session->get_uid());
+            if (st != ch->second.end()) {
+                auto owner = st->second.owner.lock();
+                if (!owner || owner == session) {
+                    if (st->second.annotations_enabled != enabled ||
+                        st->second.annotations_friends_only != friends_only) {
+                        st->second.annotations_enabled = enabled;
+                        st->second.annotations_friends_only = friends_only;
                         changed = true;
                     }
                 }
@@ -6738,6 +6790,8 @@ void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
                 info->set_watcher_count(watchers);
                 info->set_takeover_enabled(pair.second.takeover_enabled);
                 info->set_takeover_friends_only(pair.second.takeover_friends_only);
+                info->set_annotations_enabled(pair.second.annotations_enabled);
+                info->set_annotations_friends_only(pair.second.annotations_friends_only);
             }
         }
         packet.SerializeToString(&serialized);
@@ -8303,6 +8357,96 @@ void SessionManager::relay_stream_plugin_data(std::shared_ptr<Session> sender,
     }
 }
 
+void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
+                                             const chatproj::StreamAnnotation& msg) {
+    if (!sender) return;
+    const std::string ch = sender->get_current_voice_channel();
+    if (ch.empty()) return;
+    if (msg.sealed_payload().size() > kMaxStreamPluginDataBytes) return;
+
+    const int64_t sender_uid = sender->get_uid();
+    const int64_t owner_uid = msg.stream_owner_uid() > 0 ? msg.stream_owner_uid() : sender_uid;
+
+    // Streamer mid-stream policy toggle updates VideoStreamInfo and broadcasts presence.
+    if (msg.policy_update() && sender_uid == owner_uid) {
+        set_stream_annotations_enabled(sender, ch, msg.enabled(), msg.friends_only());
+        if (msg.sealed_payload().empty()) {
+            return;
+        }
+    }
+    if (msg.sealed_payload().empty()) return;
+
+    const int64_t target_uid = (sender_uid == owner_uid && msg.target_uid() > 0) ? msg.target_uid() : 0;
+    std::vector<std::shared_ptr<Session>> recipients;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto ch_it = active_streams_.find(ch);
+        if (ch_it == active_streams_.end()) return;
+        auto st_it = ch_it->second.find(owner_uid);
+        if (st_it == ch_it->second.end()) return;
+
+        auto owner_sess = st_it->second.owner.lock();
+        if (sender_uid != owner_uid && !st_it->second.annotations_enabled) return;
+        bool sender_allowed = (sender_uid == owner_uid);
+        auto wch_it = stream_watchers_.find(ch);
+        const std::set<std::shared_ptr<Session>>* watchers = nullptr;
+        if (wch_it != stream_watchers_.end()) {
+            auto ws_it = wch_it->second.find(owner_uid);
+            if (ws_it != wch_it->second.end()) {
+                watchers = &ws_it->second;
+                if (!sender_allowed && watchers->find(sender) != watchers->end()) {
+                    sender_allowed = true;
+                }
+            }
+        }
+        if (!sender_allowed) return;
+
+        if (target_uid > 0) {
+            if (watchers) {
+                for (const auto& s : *watchers) {
+                    if (s && s != sender && s->get_uid() == target_uid) {
+                        recipients.push_back(s);
+                    }
+                }
+            }
+        } else {
+            if (owner_sess && owner_sess != sender) {
+                recipients.push_back(owner_sess);
+            }
+            if (watchers) {
+                recipients.reserve(recipients.size() + watchers->size());
+                for (const auto& s : *watchers) {
+                    if (s && s != sender && s != owner_sess) {
+                        recipients.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+    if (recipients.empty()) return;
+
+    chatproj::Packet out;
+    out.set_type(chatproj::Packet::STREAM_ANNOTATION);
+    auto* fwd = out.mutable_stream_annotation();
+    fwd->set_from_uid(sender_uid);
+    fwd->set_stream_owner_uid(owner_uid);
+    fwd->set_target_uid(target_uid);
+    fwd->set_seq(msg.seq());
+    fwd->set_sealed_payload(msg.sealed_payload());
+    fwd->set_policy_update(false);
+
+    std::string serialized;
+    out.SerializeToString(&serialized);
+    uint32_t len = htonl(static_cast<uint32_t>(serialized.size()));
+    auto framed = std::make_shared<std::vector<uint8_t>>(4 + serialized.size());
+    std::memcpy(framed->data(), &len, 4);
+    std::memcpy(framed->data() + 4, serialized.data(), serialized.size());
+
+    for (auto& s : recipients) {
+        s->deliver(framed);
+    }
+}
+
 bool SessionManager::add_watcher(std::shared_ptr<Session> watcher, const std::string& channel_id, int64_t streamer_uid) {
     std::lock_guard<std::mutex> lock(mutex_);
     return stream_watchers_[channel_id][streamer_uid].insert(watcher).second;
@@ -8591,6 +8735,8 @@ void SessionManager::send_initial_voice_presences(std::shared_ptr<Session> sessi
             info->set_enforced_codec(stream.second.enforced_codec);
             info->set_takeover_enabled(stream.second.takeover_enabled);
             info->set_takeover_friends_only(stream.second.takeover_friends_only);
+            info->set_annotations_enabled(stream.second.annotations_enabled);
+            info->set_annotations_friends_only(stream.second.annotations_friends_only);
         }
 
         std::string serialized;

@@ -32,6 +32,192 @@ pub const CODEC_H264_SW: u8 = 2;
 pub const CODEC_H265: u8 = 3;
 pub const CODEC_AV1: u8 = 4;
 
+/// 16-byte UUID identifying Decibell's in-band keyframe encoder-path tag.
+/// Contains no `0x00` bytes so H.264/HEVC SEI RBSP never needs emulation
+/// prevention (`0x03`) insertion.
+pub const ENCODER_TAG_UUID: [u8; 16] = *b"DECIBELL-ENC-V1!";
+
+/// Compact non-zero wire tag identifying the streamer's encoder backend,
+/// embedded inside codec-standard keyframe metadata (H.264 SEI, HEVC Suffix
+/// SEI, AV1 `OBU_METADATA`). Ignored by decoders and older clients; requires
+/// zero server changes.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderWireTag {
+    Nvenc = 1,
+    Amf = 2,
+    Qsv = 3,
+    Vaapi = 4,
+    SoftwareSvtAv1 = 5,
+}
+
+impl EncoderWireTag {
+    pub fn from_backend(backend: super::encoder_backend::Backend) -> Self {
+        use super::encoder_backend::Backend;
+        match backend {
+            Backend::Nvenc => Self::Nvenc,
+            Backend::Amf => Self::Amf,
+            Backend::Qsv => Self::Qsv,
+            Backend::Vaapi => Self::Vaapi,
+            Backend::Software => Self::SoftwareSvtAv1,
+        }
+    }
+}
+
+/// Write a keyframe's bitstream into `out` with Decibell's codec-standard
+/// encoder metadata embedded (H.264 `user_data_unregistered` SEI before the
+/// first VCL NAL, HEVC Suffix `user_data_unregistered` SEI at the end, or
+/// AV1 `OBU_METADATA` ITU-T T.35 after `OBU_SEQUENCE_HEADER`).
+///
+/// Returns `true` if `out` was populated with the tagged bitstream, or `false`
+/// if `data` should be sent unchanged (unknown codec or unexpected framing).
+pub fn inject_keyframe_encoder_tag(
+    codec: u8,
+    hevc_length_prefixed: bool,
+    tag: EncoderWireTag,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    match codec {
+        CODEC_H264_HW | CODEC_H264_SW => {
+            let Some(insert_at) = find_h264_first_vcl_start(data) else {
+                return false;
+            };
+            // H.264 SEI NAL: start_code(4) + nal_hdr(0x06) + payloadType(0x05)
+            // + payloadSize(17 = 0x11) + UUID(16) + tag(1) + rbsp_trailing(0x80).
+            let mut sei = [0u8; 25];
+            sei[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            sei[4] = 0x06;
+            sei[5] = 0x05;
+            sei[6] = 0x11;
+            sei[7..23].copy_from_slice(&ENCODER_TAG_UUID);
+            sei[23] = tag as u8;
+            sei[24] = 0x80;
+            out.reserve(data.len() + sei.len());
+            out.extend_from_slice(&data[..insert_at]);
+            out.extend_from_slice(&sei);
+            out.extend_from_slice(&data[insert_at..]);
+            true
+        }
+        CODEC_H265 => {
+            if data.is_empty() {
+                return false;
+            }
+            // HEVC Suffix SEI (nal_unit_type = 40 -> 0x50, 0x01):
+            // prefix(4) + nal_hdr(2) + payloadType(0x05) + payloadSize(0x11)
+            // + UUID(16) + tag(1) + rbsp_trailing(0x80) = 26 bytes (22-byte NAL).
+            let mut sei = [0u8; 26];
+            if hevc_length_prefixed {
+                sei[0..4].copy_from_slice(&22u32.to_be_bytes());
+            } else {
+                sei[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            }
+            sei[4] = 0x50;
+            sei[5] = 0x01;
+            sei[6] = 0x05;
+            sei[7] = 0x11;
+            sei[8..24].copy_from_slice(&ENCODER_TAG_UUID);
+            sei[24] = tag as u8;
+            sei[25] = 0x80;
+            out.reserve(data.len() + sei.len());
+            out.extend_from_slice(data);
+            out.extend_from_slice(&sei);
+            true
+        }
+        CODEC_AV1 => {
+            let Some(insert_at) = find_av1_after_sequence_header(data) else {
+                return false;
+            };
+            // AV1 OBU_METADATA (obu_type=5, has_size=1 -> 0x2A), obu_size=20 (0x14),
+            // metadata_type=4 (ITUT_T35), country_code=0xB5, UUID(16), tag(1),
+            // trailing_bits(0x80).
+            let mut obu = [0u8; 22];
+            obu[0] = 0x2A;
+            obu[1] = 0x14;
+            obu[2] = 0x04;
+            obu[3] = 0xB5;
+            obu[4..20].copy_from_slice(&ENCODER_TAG_UUID);
+            obu[20] = tag as u8;
+            obu[21] = 0x80;
+            out.reserve(data.len() + obu.len());
+            out.extend_from_slice(&data[..insert_at]);
+            out.extend_from_slice(&obu);
+            out.extend_from_slice(&data[insert_at..]);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Byte offset of the Annex B start code of the first H.264 VCL NAL unit
+/// (`nal_unit_type` in `1..=5`), so an SEI NAL inserted here sits cleanly
+/// after SPS/PPS and before the first slice per ITU-T H.264 §7.4.1.2.3.
+fn find_h264_first_vcl_start(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let len = data.len();
+    while i + 4 <= len {
+        let (sc_start, nal_pos) = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            (i, i + 3)
+        } else if i + 5 <= len
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            (i, i + 4)
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_type = data[nal_pos] & 0x1F;
+        if (1..=5).contains(&nal_type) {
+            return Some(sc_start);
+        }
+        i = nal_pos + 1;
+    }
+    None
+}
+
+/// Byte offset immediately after the first `OBU_SEQUENCE_HEADER` in an AV1
+/// low-overhead bitstream temporal unit, so an `OBU_METADATA` inserted here
+/// never appends behind a size-less final `OBU_FRAME`.
+fn find_av1_after_sequence_header(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < data.len() {
+        let header = data[i];
+        let obu_type = (header >> 3) & 0x0F;
+        let has_ext = (header & 0x04) != 0;
+        let has_size = (header & 0x02) != 0;
+        i += 1 + has_ext as usize;
+        if !has_size {
+            return None;
+        }
+        let (mut size, mut shift) = (0usize, 0u32);
+        loop {
+            let &b = data.get(i)?;
+            i += 1;
+            size |= ((b & 0x7F) as usize) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+            if shift > 28 {
+                return None;
+            }
+        }
+        let end = i.checked_add(size)?;
+        if end > data.len() {
+            return None;
+        }
+        if obu_type == 1 {
+            return Some(end);
+        }
+        i = end;
+    }
+    None
+}
+
 #[repr(C, packed)]
 #[derive(Clone)]
 pub struct UdpVideoPacket {
@@ -753,5 +939,50 @@ mod tests {
         let short_lying = &lying[..NACK_HEADER_SIZE + 5];
         let parsed = NackFragment::parse(short_lying).expect("short lying clamped");
         assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![2, 5]);
+    }
+
+    #[test]
+    fn inject_keyframe_encoder_tag_places_metadata_per_codec_spec() {
+        let mut out = Vec::new();
+        // H.264 Annex B: SPS + PPS + IDR -> SEI inserted right before IDR.
+        let h264 = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        assert!(inject_keyframe_encoder_tag(CODEC_H264_HW, false, EncoderWireTag::Nvenc, &h264, &mut out));
+        assert_eq!(out.len(), h264.len() + 25);
+        assert_eq!(&out[..16], &h264[..16]);
+        assert_eq!(&out[16..23], &[0, 0, 0, 1, 0x06, 0x05, 0x11]);
+        assert_eq!(&out[23..39], &ENCODER_TAG_UUID);
+        assert_eq!(out[39], EncoderWireTag::Nvenc as u8);
+        assert_eq!(out[40], 0x80);
+        assert_eq!(&out[41..], &h264[16..]);
+
+        // HEVC Annex B: Suffix SEI appended with 4-byte start code.
+        let hevc = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01];
+        assert!(inject_keyframe_encoder_tag(CODEC_H265, false, EncoderWireTag::Qsv, &hevc, &mut out));
+        assert_eq!(out.len(), hevc.len() + 26);
+        assert_eq!(&out[..hevc.len()], &hevc);
+        assert_eq!(&out[hevc.len()..hevc.len() + 8], &[0, 0, 0, 1, 0x50, 0x01, 0x05, 0x11]);
+        assert_eq!(out[out.len() - 2], EncoderWireTag::Qsv as u8);
+        assert_eq!(out[out.len() - 1], 0x80);
+
+        // HEVC HVCC (Linux): Suffix SEI appended with 4-byte BE length 22 (0x16).
+        let hevc_lp = [0, 0, 0, 4, 0x26, 0x01, 0xAF, 0x01];
+        assert!(inject_keyframe_encoder_tag(CODEC_H265, true, EncoderWireTag::Vaapi, &hevc_lp, &mut out));
+        assert_eq!(&out[hevc_lp.len()..hevc_lp.len() + 4], &22u32.to_be_bytes());
+        assert_eq!(out[out.len() - 2], EncoderWireTag::Vaapi as u8);
+
+        // AV1: TD + SEQ_HDR + size-less FRAME -> OBU_METADATA inserted right after SEQ_HDR.
+        let av1 = [0x12, 0x00, 0x0A, 0x03, 1, 2, 3, 0x30, 9, 9];
+        assert!(inject_keyframe_encoder_tag(CODEC_AV1, false, EncoderWireTag::SoftwareSvtAv1, &av1, &mut out));
+        assert_eq!(out.len(), av1.len() + 22);
+        assert_eq!(&out[..7], &av1[..7]);
+        assert_eq!(&out[7..11], &[0x2A, 0x14, 0x04, 0xB5]);
+        assert_eq!(&out[11..27], &ENCODER_TAG_UUID);
+        assert_eq!(out[27], EncoderWireTag::SoftwareSvtAv1 as u8);
+        assert_eq!(out[28], 0x80);
+        assert_eq!(&out[29..], &av1[7..]);
     }
 }

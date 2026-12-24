@@ -96,6 +96,9 @@ pub struct EncoderCap {
     /// Software only: width × height × fps allowed; 0 = no limit beyond `max_*`.
     #[serde(default)]
     pub max_pixel_rate: u32,
+    /// Whether this encoder passed the hardware HEVC 4:4:4 (`rext`) probe.
+    #[serde(default)]
+    pub chroma_444: bool,
 }
 
 impl EncoderCap {
@@ -141,12 +144,15 @@ pub struct DecodeReport {
     pub probed: bool,
 }
 
-/// `ui.json` key of the encoder probe's cache (the renderer's
-/// `decibell.native_encoder_caps.v2`; v3 carries the backend, label and pixel-rate ceiling).
-pub const ENCODER_CAPS_KEY: &str = "native_encoder_caps.v3";
+/// `ui.json` key of the encoder probe's cache (v4 adds `chroma_444`).
+pub const ENCODER_CAPS_KEY: &str = "native_encoder_caps.v4";
 /// Earlier caches, removed when met: the decode caps (the video crate keeps its own probe
-/// result per GPU and driver now) and the encoder caps without their backends.
-pub const STALE_CAPS_KEYS: [&str; 2] = ["decoder_caps.v6", "native_encoder_caps.v2"];
+/// result per GPU and driver now) and older encoder cap versions.
+pub const STALE_CAPS_KEYS: [&str; 3] = [
+    "decoder_caps.v6",
+    "native_encoder_caps.v2",
+    "native_encoder_caps.v3",
+];
 
 /// The decode ceiling (spec §3.2, `DECODE_CEILING`); matches the core's encode ceilings so
 /// codec selection doesn't downgrade a 120 fps streamer when a viewer joins.
@@ -400,6 +406,8 @@ mod tests {
             watcher_count: 0,
             takeover_enabled: false,
             takeover_friends_only: false,
+            annotations_enabled: true,
+            annotations_friends_only: false,
         }
     }
 
@@ -442,6 +450,7 @@ mod tests {
             backend: "nvenc".into(),
             label: label.into(),
             max_pixel_rate: 0,
+            chroma_444: codec == VideoCodec::H265,
         }
     }
 

@@ -51,15 +51,16 @@ impl D3d11Uploader {
 
     fn upload_eight_bit(&mut self, picture: &SwPicture<'_>, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let (width, height) = (picture.width, picture.height);
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let chroma_full = picture.chroma_full_res;
+        let (chroma_width, chroma_height) = picture.chroma_size();
         let color = surface_color(picture.color);
         if self
             .slots
             .as_ref()
-            .is_none_or(|slots| slots.size != (width, height))
+            .is_none_or(|slots| slots.size != (width, height) || slots.chroma_full != chroma_full)
         {
             self.slots = None;
-            self.slots = Some(SlotRing::new(&self.device, width, height, color, false)?);
+            self.slots = Some(SlotRing::new(&self.device, width, height, color, false, chroma_full)?);
             self.chroma_scratch
                 .resize(chroma_width as usize * 2 * chroma_height as usize, 0);
         }

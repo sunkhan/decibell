@@ -114,6 +114,7 @@ impl GpuConvert {
         enc_w: u32,
         enc_h: u32,
         fps: u32,
+        chroma_444: bool,
     ) -> Result<Self, String> {
         let scale = unsafe { avfilter_get_by_name(c"scale_vaapi".as_ptr()) };
         let buffer = unsafe { avfilter_get_by_name(c"buffer".as_ptr()) };
@@ -194,8 +195,9 @@ impl GpuConvert {
             // BT.709 limited range out, as the encoder's VUI says (and as
             // NVENC's own BGRA conversion produces). Option names:
             // libavfilter/vf_scale_vaapi.c.
+            let out_fmt = if chroma_444 { "vuyx" } else { "nv12" };
             let args = CString::new(format!(
-                "w={enc_w}:h={enc_h}:format=nv12:out_color_matrix=bt709:out_range=tv:\
+                "w={enc_w}:h={enc_h}:format={out_fmt}:out_color_matrix=bt709:out_range=tv:\
                  out_color_primaries=bt709:out_color_transfer=bt709"
             ))
             .map_err(|e| e.to_string())?;
@@ -235,7 +237,14 @@ impl GpuConvert {
             // RGB -> NV12 in it says so: vaapi_vpp.c's config_output.
             let rc = avfilter_graph_config(graph, ptr::null_mut());
             if rc < 0 {
-                return fail(&mut graph, format!("the driver's video processor refused BGRA -> NV12: {}", averr(rc)));
+                return fail(
+                    &mut graph,
+                    format!(
+                        "the driver's video processor refused BGRA -> {}: {}",
+                        if chroma_444 { "VUYX (4:4:4)" } else { "NV12" },
+                        averr(rc)
+                    ),
+                );
             }
             if av_buffersink_get_hw_frames_ctx(sink).is_null() {
                 return fail(&mut graph, "scale_vaapi produced no hardware frames context".to_string());
@@ -261,6 +270,7 @@ pub(super) struct VaapiInput {
     enc_w: u32,
     enc_h: u32,
     fps: u32,
+    chroma_444: bool,
     /// The surface handed to the encoder; valid until the next frame.
     out: Frame,
     /// Reused shells: the upload surface, and a non-owning view of the
@@ -282,6 +292,7 @@ impl VaapiInput {
         src_w: u32,
         src_h: u32,
         fps: u32,
+        chroma_444: bool,
     ) -> Result<Self, String> {
         let node = match render_node {
             Some(n) => Some(CString::new(n).map_err(|e| e.to_string())?),
@@ -310,19 +321,24 @@ impl VaapiInput {
         };
 
         // DECIBELL_VAAPI_CONVERT=cpu forces the second tier (to compare, or
-        // to work around a broken video processor).
-        let force_cpu = std::env::var("DECIBELL_VAAPI_CONVERT").is_ok_and(|v| v.eq_ignore_ascii_case("cpu"));
+        // to work around a broken video processor). 4:4:4 requires GPU VPP.
+        let force_cpu = !chroma_444
+            && std::env::var("DECIBELL_VAAPI_CONVERT").is_ok_and(|v| v.eq_ignore_ascii_case("cpu"));
         let tier = if force_cpu {
             log::info!("[encoder/vaapi] DECIBELL_VAAPI_CONVERT=cpu: converting on the CPU");
             None
         } else {
-            match GpuConvert::build(&device, src_w, src_h, true, enc_w, enc_h, fps) {
+            match GpuConvert::build(&device, src_w, src_h, true, enc_w, enc_h, fps, chroma_444) {
                 Ok(g) => {
                     log::info!(
-                        "[encoder/vaapi] GPU convert: {src_w}x{src_h} {:?} surfaces -> scale_vaapi -> {enc_w}x{enc_h} NV12",
-                        g.sw_format
+                        "[encoder/vaapi] GPU convert: {src_w}x{src_h} {:?} surfaces -> scale_vaapi -> {enc_w}x{enc_h} {}",
+                        g.sw_format,
+                        if chroma_444 { "VUYX (4:4:4)" } else { "NV12" }
                     );
                     Some(Tier::Gpu(g))
+                }
+                Err(e) if chroma_444 => {
+                    return Err(format!("VAAPI 4:4:4 GPU conversion unavailable: {e}"));
                 }
                 Err(e) => {
                     log::warn!("[encoder/vaapi] GPU convert unavailable ({e}); converting to NV12 on the CPU");
@@ -351,7 +367,17 @@ impl VaapiInput {
                 Tier::Cpu { frames: r }
             },
         };
-        Ok(Self { tier, enc_w, enc_h, fps, out: Frame::alloc()?, hw: Frame::alloc()?, view: Frame::alloc()?, device })
+        Ok(Self {
+            tier,
+            enc_w,
+            enc_h,
+            fps,
+            chroma_444,
+            out: Frame::alloc()?,
+            hw: Frame::alloc()?,
+            view: Frame::alloc()?,
+            device,
+        })
     }
 
     /// Does the GPU convert (tier 1)? Otherwise the caller converts to NV12
@@ -404,7 +430,7 @@ impl VaapiInput {
         if rebuild {
             // The window was resized, or the first frame is not what the
             // open assumed (size / byte order).
-            let g = GpuConvert::build(&self.device, w, h, is_bgra, self.enc_w, self.enc_h, self.fps)?;
+            let g = GpuConvert::build(&self.device, w, h, is_bgra, self.enc_w, self.enc_h, self.fps, self.chroma_444)?;
             log::info!("[encoder/vaapi] capture is now {w}x{h} {:?}; conversion rebuilt", g.sw_format);
             self.tier = Tier::Gpu(g);
         }
@@ -489,7 +515,9 @@ mod tests {
     #[test]
     fn a_missing_render_node_is_a_plain_error() {
         ffmpeg_next::init().unwrap();
-        let err = VaapiInput::open(Some("/dev/dri/renderD999-none"), 640, 360, 640, 360, 30).err().expect("no such node");
+        let err = VaapiInput::open(Some("/dev/dri/renderD999-none"), 640, 360, 640, 360, 30, false)
+            .err()
+            .expect("no such node");
         assert!(err.contains("renderD999-none"), "{err}");
     }
 }

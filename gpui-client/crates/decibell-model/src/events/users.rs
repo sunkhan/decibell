@@ -206,6 +206,8 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::SoundboardConfigUpdateResponded(_)
         | E::SoundboardPlayEvent(_)
         | E::SoundboardPlayRejected(_)
-        | E::SoundboardUserPlaying(_) => {}
+        | E::SoundboardUserPlaying(_)
+        | E::StreamAnnotation(_)
+        | E::StreamAnnotationPolicy(_) => {}
     }
 }

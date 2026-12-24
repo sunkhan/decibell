@@ -325,6 +325,7 @@ pub struct CallStage {
     takeover_was_engaged: bool,
     zoom: StreamZoom,
     plugin_hover: crate::plugin_overlay::HoverState,
+    annotations: crate::annotations::AnnotationController,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -342,6 +343,7 @@ impl CallStage {
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&voice.annotations, |_, _, cx| cx.notify()),
             cx.observe(&model.plugins, move |this, _, cx| {
                 this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();
@@ -399,6 +401,7 @@ impl CallStage {
             takeover_was_engaged: false,
             zoom: StreamZoom::new(),
             plugin_hover: crate::plugin_overlay::HoverState::default(),
+            annotations: crate::annotations::AnnotationController::default(),
             _subs: subs,
             _watch: watch,
         };
@@ -703,6 +706,17 @@ impl Render for CallStage {
         .absolute()
         .size_full();
 
+        let focused_uid = self.focused.as_ref().map(|(u, _)| *u);
+        let show_call_annotate = live && crate::annotations::can_annotate_focused(focused_uid, cx);
+        let call_annotate_t = decibell_ui::motion::transition_flag(
+            window,
+            cx,
+            "call-dock-annotate-slot",
+            show_call_annotate,
+            crate::dock::SLOT_TRANSITION,
+        );
+        let call_annotate_active = model.live.voice.annotations.read(cx).active;
+
         let dock = |over_video: bool, volume: Option<AnyElement>, cx: &mut Context<Self>| -> AnyElement {
             let theme = cx.theme();
             let end_label = if status == CallStatus::Outgoing { "Cancel" } else { "Hang up" };
@@ -727,12 +741,46 @@ impl Render for CallStage {
                 .child(Icon::new(IconName::StageLeave).size(px(18.)).color(theme.color_on_error))
                 .when(!live, |this| this.child(Label::new(end_label).font(FontRole::Channel).size(13.).weight(600.).color(theme.color_on_error)));
             let audio_bounds = decibell_common::BoundsCell::new();
+            let annotate_slot = (over_video && call_annotate_t > 0.001)
+                .then(|| {
+                    let btn = if show_call_annotate {
+                        dock_button(
+                            "call-annotate",
+                            if call_annotate_active {
+                                "Stop annotating (Esc)"
+                            } else {
+                                "Annotate stream"
+                            },
+                            IconName::SettingsPencil,
+                            if call_annotate_active { Tone::On } else { Tone::Soft },
+                            over_video,
+                            cx,
+                            move |_, _, cx| {
+                                let model = Model::global(cx).clone();
+                                let turning_on = !model.live.voice.annotations.read(cx).active;
+                                if turning_on {
+                                    actions::takeover::viewer_set_engaged(false, cx);
+                                }
+                                model
+                                    .live
+                                    .voice
+                                    .annotations
+                                    .update(cx, |a, cx| a.toggle_active(cx));
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        crate::dock::departing_dock_button(IconName::SettingsPencil, Tone::Soft, cx)
+                            .into_any_element()
+                    };
+                    crate::dock::animated_slot(call_annotate_t, 40., btn)
+                })
+                .flatten();
             div()
                 .id(if over_video { "call-dock-video" } else { "call-dock" })
                 .occlude()
                 .flex()
                 .items_center()
-                .gap_1p5()
                 .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(border)
@@ -740,45 +788,61 @@ impl Render for CallStage {
                 .p_1p5()
                 .shadow(theme.shadow_float.clone())
                 .when(live, |this| {
-                    this.child(dock_button(
-                        "call-mute",
-                        if muted { "Unmute" } else { "Mute" },
-                        if muted { IconName::StageMicOff } else { IconName::StageMic },
-                        if muted { Tone::Danger } else { Tone::Soft },
-                        over_video,
-                        cx,
-                        |_, _, cx| actions::voice::toggle_mute(cx),
-                    ))
-                    .child(dock_button(
-                        "call-deafen",
-                        if deafened { "Undeafen" } else { "Deafen" },
-                        if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
-                        if deafened { Tone::Danger } else { Tone::Soft },
-                        over_video,
-                        cx,
-                        |_, _, cx| actions::voice::toggle_deafen(cx),
-                    ))
-                    .child(dock_divider(over_video, cx))
-                    .child(dock_button(
-                        "call-share",
-                        if streaming { "Stop sharing" } else { "Share your screen" },
-                        if streaming { IconName::StageStopShare } else { IconName::StageScreen },
-                        if streaming { Tone::On } else { Tone::Soft },
-                        over_video,
-                        cx,
-                        move |_, _, cx| {
-                            if streaming {
-                                actions::voice::stop_stream(cx);
-                            } else {
-                                crate::state::open_go_live(cx);
-                            }
-                        },
-                    ))
-                    .children(crate::dock::stream_audio_button("call-stream-audio", over_video, &audio_bounds, cx))
-                    .child(dock_divider(over_video, cx))
-                    .when_some(volume, |this, v| this.child(v).child(dock_divider(over_video, cx)))
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(dock_button(
+                                "call-mute",
+                                if muted { "Unmute" } else { "Mute" },
+                                if muted { IconName::StageMicOff } else { IconName::StageMic },
+                                if muted { Tone::Danger } else { Tone::Soft },
+                                over_video,
+                                cx,
+                                |_, _, cx| actions::voice::toggle_mute(cx),
+                            ))
+                            .child(dock_button(
+                                "call-deafen",
+                                if deafened { "Undeafen" } else { "Deafen" },
+                                if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
+                                if deafened { Tone::Danger } else { Tone::Soft },
+                                over_video,
+                                cx,
+                                |_, _, cx| actions::voice::toggle_deafen(cx),
+                            ))
+                            .child(dock_divider(over_video, cx))
+                            .child(dock_button(
+                                "call-share",
+                                if streaming { "Stop sharing" } else { "Share your screen" },
+                                if streaming { IconName::StageStopShare } else { IconName::StageScreen },
+                                if streaming { Tone::On } else { Tone::Soft },
+                                over_video,
+                                cx,
+                                move |_, _, cx| {
+                                    if streaming {
+                                        actions::voice::stop_stream(cx);
+                                    } else {
+                                        crate::state::open_go_live(cx);
+                                    }
+                                },
+                            ))
+                            .children(crate::dock::stream_audio_button("call-stream-audio", over_video, &audio_bounds, cx)),
+                    )
+                    .children(annotate_slot)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .pl_1p5()
+                            .gap_1p5()
+                            .child(dock_divider(over_video, cx))
+                            .when_some(volume, |this, v| this.child(v).child(dock_divider(over_video, cx))),
+                    )
                 })
-                .child(end)
+                .child(div().when(live, |d| d.pl_1p5()).child(end))
                 .into_any_element()
         };
 
@@ -844,10 +908,14 @@ impl Render for CallStage {
             let plugin_pills = crate::plugin_overlay::render_scrim_pills(&model, cx);
             let has_plugin_pills = !plugin_pills.is_empty();
             let stats_top = if has_plugin_pills { 48. } else { 12. };
+            let own_encoder = own
+                .then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone()))
+                .flatten();
             let stats = self.stats.then(|| {
-                info.as_ref().map(|i| div().absolute().left_3().top(px(stats_top)).child(stats_overlay(i, &viewer, self.rates, None, cx)))
+                info.as_ref().map(|i| div().absolute().left_3().top(px(stats_top)).child(stats_overlay(i, &viewer, self.rates, own_encoder.clone(), cx)))
             }).flatten();
-            let quality_capsule = info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, cx));
+            let chroma_444 = viewer.stream().stats().chroma_444;
+            let quality_capsule = info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, chroma_444, cx));
             let status_on_video = (live && stage_w >= STATUS_MIN_W).then(|| {
                 let theme = cx.theme();
                 scrim::scrim_lg(cx)
@@ -885,6 +953,15 @@ impl Render for CallStage {
             let kbm_engaged_now = takeover_kbm && takeover_engaged;
             if kbm_engaged_now {
                 self.zoom.reset_immediate();
+                self.annotations.cancel_active(Some(uid), cx);
+                if model.live.voice.annotations.read(cx).active {
+                    model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+                }
+            }
+            let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
+            let annotate_active = can_annotate && !kbm_engaged_now && model.live.voice.annotations.read(cx).active;
+            if !annotate_active && (self.annotations.is_dragging() || self.annotations.is_editing_text()) {
+                self.annotations.cancel_active(Some(uid), cx);
             }
             if kbm_engaged_now && !window.is_window_active() {
                 window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
@@ -971,6 +1048,21 @@ impl Render for CallStage {
                 })
                 .flatten();
             let video_content = self.zoom.video_element(&viewer, zoom_frame, Fit::Contain, None, viewport, picture_size);
+            let annotation_layer = (!preview_paused && has_picture)
+                .then(|| {
+                    crate::annotations::render_annotation_layer(
+                        uid,
+                        viewport,
+                        picture_size,
+                        &self.zoom,
+                        self.annotations.text_draft(),
+                        cx,
+                    )
+                })
+                .flatten();
+            let annotation_toolbar = (!kbm_engaged_now)
+                .then(|| crate::annotations::render_annotation_toolbar("call", uid, own, call_bottom_inset, window, cx))
+                .flatten();
             let takeover_btn = crate::takeover::viewer_action_button(
                 uid,
                 &label,
@@ -989,6 +1081,8 @@ impl Render for CallStage {
             let bounds_for_x2 = self.video_bounds.clone();
             let bounds_for_scroll = self.video_bounds.clone();
             let bounds_for_plugin = self.video_bounds.clone();
+            let bounds_for_ann_down = self.video_bounds.clone();
+            let bounds_for_ann_move = self.video_bounds.clone();
             let model_for_plugin = model.clone();
             let video_focus = self.video_focus.clone();
 
@@ -1004,7 +1098,10 @@ impl Render for CallStage {
                 .overflow_hidden()
                 .bg(black(1.))
                 .child(self.video_bounds.probe())
-                .when(!takeover_kbm && zoomed, |this| {
+                .when(!takeover_kbm && annotate_active && !self.annotations.space_held(), |this| {
+                    this.cursor_crosshair()
+                })
+                .when(!takeover_kbm && (!annotate_active || self.annotations.space_held()) && zoomed, |this| {
                     if dragging_zoom { this.cursor_grabbing() } else { this.cursor_grab() }
                 })
                 .when(!fullscreen, |this| {
@@ -1017,17 +1114,25 @@ impl Render for CallStage {
                             }
                         })
                         // The keyboard's way to the same menu (audit 2, D-7).
-                        .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                        .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
                             if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
                                 cx.stop_propagation();
+                                return;
+                            }
+                            if annotate_active && this.annotations.on_key_down(uid, e, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
                                 return;
                             }
                             if decibell_ui::opens_context_menu(&e.keystroke) {
                                 cx.stop_propagation();
                                 crate::state::open_stream_menu(uid, bounds.get().center(), cx);
                             }
-                        })
+                        }))
                         .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            if this.annotations.take_click_suppressed() || annotate_active {
+                                return;
+                            }
                             if this.zoom.take_drag_click_suppressed() {
                                 return;
                             }
@@ -1049,12 +1154,20 @@ impl Render for CallStage {
                                 cx.stop_propagation();
                             }
                         })
-                        .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                        .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
                             if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
                                 cx.stop_propagation();
+                                return;
                             }
-                        })
+                            if annotate_active && this.annotations.on_key_down(uid, e, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            if this.annotations.take_click_suppressed() || annotate_active {
+                                return;
+                            }
                             if this.zoom.take_drag_click_suppressed() {
                                 return;
                             }
@@ -1070,11 +1183,15 @@ impl Render for CallStage {
                             }
                         }))
                 })
-                .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
+                .on_key_up(cx.listener(move |this, e: &gpui::KeyUpEvent, _, cx| {
+                    if e.keystroke.key == "space" && this.annotations.space_held() {
+                        this.annotations.set_space_held(false);
+                        cx.notify();
+                    }
                     if crate::takeover::handle_viewer_key_up(uid, e, cx) {
                         cx.stop_propagation();
                     }
-                })
+                }))
                 .on_modifiers_changed(move |e: &gpui::ModifiersChangedEvent, _, cx| {
                     if crate::takeover::handle_viewer_modifiers_changed(uid, e, cx) {
                         cx.stop_propagation();
@@ -1086,16 +1203,29 @@ impl Render for CallStage {
                         cx.stop_propagation();
                         return;
                     }
+                    if annotate_active && !preview_paused && has_picture
+                        && this.annotations.on_mouse_down(uid, e.position, bounds_for_ann_down.get(), picture_size, &this.zoom, cx)
+                    {
+                        window.focus(&video_focus, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if this.zoom.begin_pan(e.position) {
                         cx.stop_propagation();
                         cx.notify();
                     }
                 }))
-                .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
                         cx.stop_propagation();
+                        return;
                     }
-                })
+                    if this.zoom.begin_pan(e.position) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), move |e: &MouseDownEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x1.get(), stream_w, stream_h, e, cx) {
                         cx.stop_propagation();
@@ -1106,11 +1236,16 @@ impl Render for CallStage {
                         cx.stop_propagation();
                     }
                 })
-                .on_mouse_up(MouseButton::Left, move |e: &gpui::MouseUpEvent, _, cx| {
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, e: &gpui::MouseUpEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
                         cx.stop_propagation();
+                        return;
                     }
-                })
+                    if this.annotations.on_mouse_up(uid, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_up(MouseButton::Right, move |e: &gpui::MouseUpEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
                         cx.stop_propagation();
@@ -1136,7 +1271,13 @@ impl Render for CallStage {
                 }))
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                     crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
-                    let suppressed = kbm_engaged_now || this.zoom.is_dragging() || preview_paused || !has_picture;
+                    if this.annotations.is_dragging() {
+                        if this.annotations.on_mouse_move(uid, e.position, bounds_for_ann_move.get(), picture_size, &this.zoom, cx) {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    let suppressed = kbm_engaged_now || annotate_active || this.zoom.is_dragging() || preview_paused || !has_picture;
                     if this.plugin_hover.update_pointer(
                         e.position,
                         bounds_for_plugin.get(),
@@ -1150,8 +1291,11 @@ impl Render for CallStage {
                     }
                     this.poke(cx)
                 }))
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if !*hovered {
+                        if this.annotations.on_mouse_up(uid, cx) {
+                            cx.notify();
+                        }
                         if this.plugin_hover.clear() {
                             cx.notify();
                         }
@@ -1168,10 +1312,12 @@ impl Render for CallStage {
                     stream_h,
                 ))
                 .child(video_content)
+                .children(annotation_layer)
                 .when(preview_paused, |this| this.child(scrim::preview_paused(false, cx)))
                 .when(!preview_paused && stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
                 .children(minimap)
+                .children(annotation_toolbar)
                 .children((!kbm_engaged_now && !dragging_zoom && !preview_paused && has_picture)
                     .then(|| crate::plugin_overlay::render_tooltip_card(&self.plugin_hover, viewport, cx))
                     .flatten())

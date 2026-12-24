@@ -252,6 +252,10 @@ core_events! {
     TakeoverStateChanged(crate::remote_input::TakeoverSnapshot) => TAKEOVER_STATE_CHANGED;
     /// Decrypted generic stream plugin sideband payload (`STREAM_PLUGIN_DATA` / `CallSignal::PLUGIN_DATA`).
     StreamPluginData(StreamPluginDataPayload) => STREAM_PLUGIN_DATA;
+    /// Decrypted E2EE live stream annotation payload (`STREAM_ANNOTATION` / `CallSignal::ANNOTATION`).
+    StreamAnnotation(StreamAnnotationPayload) => STREAM_ANNOTATION;
+    /// DM call live annotation policy toggle from peer (`CallSignal::ANNOTATION` with `policy_update`).
+    StreamAnnotationPolicy(StreamAnnotationPolicyPayload) => STREAM_ANNOTATION_POLICY;
 
     // ── DMs ──
     /// The DM conversation list with last-message previews (decrypted).

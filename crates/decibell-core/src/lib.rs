@@ -16,6 +16,7 @@
 //! tokio runtime: it runs on the host's.
 
 pub mod activity;
+pub mod annotations;
 pub mod api;
 pub mod config;
 pub mod e2ee;

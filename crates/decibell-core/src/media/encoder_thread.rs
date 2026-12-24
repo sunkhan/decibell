@@ -100,6 +100,8 @@ pub struct EncoderThreadConfig {
     pub adaptive_bitrate: bool,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
+    /// Unsubsampled 4:4:4 chroma mode (HEVC Range Extensions).
+    pub chroma_444: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
     /// every frame.
     pub local_username: Arc<str>,
@@ -152,6 +154,7 @@ impl EncoderThread {
             cfg.fps,
             cfg.bitrate_kbps.get(),
             cfg.detail,
+            cfg.chroma_444,
         )?;
         // One flag for the stream's whole life: the loop forwards it to
         // whichever encoder is open (a fallthrough replaces the encoder).
@@ -266,6 +269,9 @@ fn run_encode_loop(
     // The codec on the wire and the encoder's identity: they change if the
     // software encoder takes over.
     let wire_codec = Cell::new(cfg.codec_wire_byte);
+    let wire_encoder_tag = Cell::new(super::video_packet::EncoderWireTag::from_backend(
+        cfg.candidate.backend,
+    ));
     let mut current = (cfg.candidate, cfg.codec);
     let mut encoder_name = cfg.encoder_name.clone();
     let mut encoder_keyframe = encoder.force_keyframe_handle();
@@ -296,12 +302,29 @@ fn run_encode_loop(
     // GOP keyframe re-syncs the receiver clock.
     let stream_start = Instant::now();
 
+    // Reusable scratch buffer for injecting our codec-standard encoder tag
+    // into keyframes (delta frames bypass it completely with zero copies).
+    let mut tagged_key: Vec<u8> = Vec::new();
     // Every encoded packet — from the per-frame drain and from the drain
     // send_bgra does when the encoder input is full — goes through here.
     let mut on_packet = |data: &[u8], is_key: bool, pkt_pts: i64| {
         // Wire: packetise + UDP send.
         proven.set(true);
-        cfg.video_sender.send_frame_paced(wire_codec.get(), is_key, data);
+        let codec_byte = wire_codec.get();
+        let payload: &[u8] = if is_key
+            && super::video_packet::inject_keyframe_encoder_tag(
+                codec_byte,
+                false,
+                wire_encoder_tag.get(),
+                data,
+                &mut tagged_key,
+            )
+        {
+            &tagged_key
+        } else {
+            data
+        };
+        cfg.video_sender.send_frame_paced(codec_byte, is_key, payload);
         // Self-preview: ship same encoded bytes to renderer via per-
         // stream Buffer TSFN keyed by local username. Convert
         // packet pts (in time_base = 1/fps units) back to microseconds.
@@ -316,10 +339,10 @@ fn run_encode_loop(
             let timestamp_us = pkt_pts.saturating_mul(1_000_000) / cfg.fps.max(1) as i64;
             events::send_stream_frame(events::StreamFrame {
                 key: cfg.local_username.clone(),
-                codec: wire_codec.get(),
+                codec: codec_byte,
                 keyframe: is_key,
                 timestamp: timestamp_us,
-                data: super::frame_pool::take_copy(data),
+                data: super::frame_pool::take_copy(payload),
                 description: None,
                 discontinuity: false,
             });
@@ -416,7 +439,7 @@ fn run_encode_loop(
         if early && cfg.software_fallback && current.0.backend != Backend::Software {
             let why = failure.clone().unwrap_or_default();
             super::encoder_probe::note_failed(current.0, current.1, &why);
-            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail) {
+            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail, false) {
                 Ok(software) => {
                     log::warn!(
                         "[encoder] {encoder_name} failed before its first packet ({why}); continuing with {SOFTWARE_ENCODER}"
@@ -426,6 +449,7 @@ fn run_encode_loop(
                     encoder_name = SOFTWARE_ENCODER.to_string();
                     current = (Candidate { backend: Backend::Software, adapter: None }, CodecKind::Av1);
                     wire_codec.set(CodecKind::Av1 as u8);
+                    wire_encoder_tag.set(super::video_packet::EncoderWireTag::SoftwareSvtAv1);
                     consecutive_failures = 0;
                     continue;
                 }
@@ -489,7 +513,7 @@ fn run_encode_loop(
                         let diverged = new_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
                         let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
                         if diverged && cooled {
-                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, new_kbps, cfg.detail) {
+                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, new_kbps, cfg.detail, cfg.chroma_444) {
                                 Ok(reopened) => {
                                     *encoder = reopened;
                                     encoder_keyframe = encoder.force_keyframe_handle();

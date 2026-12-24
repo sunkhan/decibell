@@ -596,15 +596,18 @@ pub(crate) struct FrameInfo {
     pub linesize: [c_int; 3],
 }
 
-/// A software-decoded 4:2:0 picture: where its planes are in memory. 8-bit (`color.depth`), or
-/// deeper with two bytes a sample (native order).
+/// A software-decoded 4:2:0 or 4:4:4 picture: where its planes are in memory. 8-bit
+/// (`color.depth`), or deeper with two bytes a sample (native order).
 pub(crate) struct SwPicture<'a> {
     pub width: u32,
     pub height: u32,
     pub color: ColorInfo,
     /// A deep picture's samples have their code in the high bits (P010); else in the low bits
-    /// (yuv420p10).
+    /// (yuv420p10 / yuv444p10).
     pub high_bits: bool,
+    /// True when the chroma planes are full `(width, height)` resolution (4:4:4); false for
+    /// half-size 4:2:0 `(width.div_ceil(2), height.div_ceil(2))`.
+    pub chroma_full_res: bool,
     pub luma: Plane<'a>,
     pub chroma: Chroma<'a>,
 }
@@ -630,6 +633,15 @@ pub(crate) enum Chroma<'a> {
 }
 
 impl SwPicture<'_> {
+    /// Chroma plane dimensions: full `(width, height)` for 4:4:4, half-size rounded up for 4:2:0.
+    pub fn chroma_size(&self) -> (u32, u32) {
+        if self.chroma_full_res {
+            (self.width, self.height)
+        } else {
+            (self.width.div_ceil(2), self.height.div_ceil(2))
+        }
+    }
+
     /// Bytes per sample in the planes.
     pub fn sample_bytes(&self) -> usize {
         if self.color.depth > 8 { 2 } else { 1 }
@@ -672,18 +684,22 @@ pub(crate) struct Narrow {
 impl Narrow {
     pub fn picture<'a>(&'a mut self, deep: &SwPicture<'_>) -> SwPicture<'a> {
         let (width, height) = (deep.width as usize, deep.height as usize);
-        let (half, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let (cw, ch) = deep.chroma_size();
+        let (chroma_w, chroma_h) = (cw as usize, ch as usize);
         let shift = deep.narrow_shift();
         self.luma.resize(width * height, 0);
-        self.chroma.resize(half * 2 * chroma_height, 0);
+        self.chroma.resize(chroma_w * 2 * chroma_h, 0);
         for (y, out) in self.luma.chunks_exact_mut(width).enumerate() {
             narrow_row(out, deep.luma.row(y, width * 2), shift);
         }
-        for (y, out) in self.chroma.chunks_exact_mut(half * 2).enumerate() {
+        for (y, out) in self.chroma.chunks_exact_mut(chroma_w * 2).enumerate() {
             match &deep.chroma {
-                Chroma::Interleaved(plane) => narrow_row(out, plane.row(y, half * 4), shift),
+                Chroma::Interleaved(plane) => narrow_row(out, plane.row(y, chroma_w * 4), shift),
                 Chroma::Planar(u, v) => {
-                    let (u, v) = (u.row(y, half * 2).as_chunks::<2>().0, v.row(y, half * 2).as_chunks::<2>().0);
+                    let (u, v) = (
+                        u.row(y, chroma_w * 2).as_chunks::<2>().0,
+                        v.row(y, chroma_w * 2).as_chunks::<2>().0,
+                    );
                     for ((pair, u), v) in out.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
                         pair[0] = (u16::from_ne_bytes(*u) >> shift) as u8;
                         pair[1] = (u16::from_ne_bytes(*v) >> shift) as u8;
@@ -696,8 +712,9 @@ impl Narrow {
             height: deep.height,
             color: ColorInfo { depth: 8, ..deep.color },
             high_bits: false,
+            chroma_full_res: deep.chroma_full_res,
             luma: Plane { bytes: &self.luma, stride: width },
-            chroma: Chroma::Interleaved(Plane { bytes: &self.chroma, stride: half * 2 }),
+            chroma: Chroma::Interleaved(Plane { bytes: &self.chroma, stride: chroma_w * 2 }),
         }
     }
 }
@@ -954,6 +971,7 @@ impl SoftwareDecoder {
             height: info.height,
             color,
             high_bits: interleaved_deep,
+            chroma_full_res: false,
             luma: plane(0, height, width * sample),
             chroma: if interleaved {
                 Chroma::Interleaved(plane(1, chroma_height, chroma_width * 2 * sample))
@@ -965,22 +983,53 @@ impl SoftwareDecoder {
             },
         };
         cx.counters.set_size(info.width, info.height);
+        cx.counters.set_chroma_444(false);
         self.uploader.upload(&picture, cx)
     }
 
-    /// A 4:2:2 / 4:4:0 / 4:4:4 picture: its luma as decoded, its chroma brought to 4:2:0
-    /// ([`ChromaDown`]), then uploaded as any 4:2:0 picture of its depth.
+    /// A 4:2:2 / 4:4:0 / 4:4:4 picture:
+    /// - True 4:4:4 (`shift_w == 0 && shift_h == 0`): handed over at full `(width, height)`
+    ///   chroma resolution with `chroma_centered = true` (`chroma_offset = [0, 0]`) so crisp
+    ///   colored text, code, and art never get subsampled.
+    /// - 4:2:2 / 4:4:0 (video files): chroma brought to 4:2:0 ([`ChromaDown`]), then uploaded as
+    ///   any 4:2:0 picture of its depth.
     fn hand_over_wide(&mut self, info: &FrameInfo, wide: WideChroma, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let (width, height) = (info.width as usize, info.height as usize);
         if width == 0 || height == 0 || info.linesize.iter().any(|&stride| stride <= 0) {
             return Err(DecodeError::decoder("the decoder returned an empty picture"));
         }
         let sample = if wide.depth > 8 { 2 } else { 1 };
-        let Self { uploader, chroma, .. } = self;
-        let (u, v) = chroma.get_or_insert_with(ChromaDown::default).convert(info, wide)?;
+        let is_444 = wide.shift_w == 0 && wide.shift_h == 0;
         let mut color = info.color;
         color.full_range |= wide.jpeg;
         color.depth = wide.depth;
+        if is_444 {
+            color.chroma_centered = true;
+            let plane = |index: usize| unsafe {
+                let stride = info.linesize[index] as usize;
+                Plane {
+                    bytes: std::slice::from_raw_parts(
+                        info.data[index],
+                        stride * (height - 1) + width * sample,
+                    ),
+                    stride,
+                }
+            };
+            let picture = SwPicture {
+                width: info.width,
+                height: info.height,
+                color,
+                high_bits: false,
+                chroma_full_res: true,
+                luma: plane(0),
+                chroma: Chroma::Planar(plane(1), plane(2)),
+            };
+            cx.counters.set_size(info.width, info.height);
+            cx.counters.set_chroma_444(true);
+            return self.uploader.upload(&picture, cx);
+        }
+        let Self { uploader, chroma, .. } = self;
+        let (u, v) = chroma.get_or_insert_with(ChromaDown::default).convert(info, wide)?;
         color.chroma_centered = wide.shift_w == 0;
         let stride = info.linesize[0] as usize;
         let picture = SwPicture {
@@ -988,6 +1037,7 @@ impl SoftwareDecoder {
             height: info.height,
             color,
             high_bits: false,
+            chroma_full_res: false,
             // Safety: as `hand_over`'s planes.
             luma: Plane {
                 bytes: unsafe { std::slice::from_raw_parts(info.data[0], stride * (height - 1) + width * sample) },
@@ -996,6 +1046,7 @@ impl SoftwareDecoder {
             chroma: Chroma::Planar(u, v),
         };
         cx.counters.set_size(info.width, info.height);
+        cx.counters.set_chroma_444(false);
         uploader.upload(&picture, cx)
     }
 }
@@ -1162,5 +1213,46 @@ mod tests {
                 assert!(v.iter().all(|&s| s == want), "row {y}: {v:?}");
             }
         }
+    }
+
+    #[test]
+    fn narrow_preserves_full_res_444_chroma() {
+        let (w, h) = (8usize, 4usize);
+        let y_plane: Vec<u8> = (0..w * h).flat_map(|i| ((i as u16) << 2).to_ne_bytes()).collect();
+        // Alternating 1-pixel U/V stripes: would be averaged away if mistakenly halved to 4:2:0.
+        let u_plane: Vec<u8> = (0..w * h)
+            .flat_map(|i| (if i % 2 == 0 { 100u16 << 2 } else { 220u16 << 2 }).to_ne_bytes())
+            .collect();
+        let v_plane: Vec<u8> = (0..w * h)
+            .flat_map(|i| (if i % 2 == 0 { 200u16 << 2 } else { 40u16 << 2 }).to_ne_bytes())
+            .collect();
+        let deep = SwPicture {
+            width: w as u32,
+            height: h as u32,
+            color: ColorInfo {
+                matrix: Matrix::Bt709,
+                full_range: false,
+                chroma_centered: true,
+                depth: 10,
+                transfer: Transfer::Sdr,
+            },
+            high_bits: false,
+            chroma_full_res: true,
+            luma: Plane { bytes: &y_plane, stride: w * 2 },
+            chroma: Chroma::Planar(
+                Plane { bytes: &u_plane, stride: w * 2 },
+                Plane { bytes: &v_plane, stride: w * 2 },
+            ),
+        };
+        assert_eq!(deep.chroma_size(), (w as u32, h as u32));
+        let mut narrow = Narrow::default();
+        let out = narrow.picture(&deep);
+        assert!(out.chroma_full_res);
+        assert_eq!(out.chroma_size(), (w as u32, h as u32));
+        let Chroma::Interleaved(uv) = out.chroma else { panic!("expected interleaved chroma") };
+        assert_eq!(uv.stride, w * 2);
+        // Every pixel kept its alternating (U, V) pair without 2x2 subsampling.
+        let row0 = uv.row(0, w * 2);
+        assert_eq!(&row0[0..4], &[100, 200, 220, 40]);
     }
 }

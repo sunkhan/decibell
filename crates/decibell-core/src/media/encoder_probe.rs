@@ -250,7 +250,7 @@ fn probe_picture(w: u32, h: u32, stride: usize, tick: u32) -> Vec<u8> {
 }
 
 #[cfg(target_os = "linux")]
-fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind) -> ProbeResult {
+fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind, chroma_444: bool) -> ProbeResult {
     use super::encoder_linux::{EncoderConfig, H264Encoder};
     let target = target_for(candidate, adapters);
     let config = EncoderConfig {
@@ -260,6 +260,7 @@ fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind) -> 
         bitrate_kbps: PROBE_KBPS,
         keyframe_interval_secs: 2,
         detail: false,
+        chroma_444,
         source_size: (PROBE_W, PROBE_H),
     };
     let mut encoder = H264Encoder::open(&target, codec, &config)?;
@@ -289,7 +290,7 @@ fn check_probe_output(packets: usize, first_is_key: Option<bool>) -> ProbeResult
 }
 
 #[cfg(target_os = "windows")]
-fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind) -> ProbeResult {
+fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind, chroma_444: bool) -> ProbeResult {
     use super::encoder::StreamEncoder;
     use super::gpu_pipeline::GpuDevice;
     let name = candidate
@@ -300,7 +301,7 @@ fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind) -> 
     // The device the stream itself would use: the backend's vendor's
     // adapter (the default adapter for software).
     let gpu = GpuDevice::create_for_vendor(vendor_id)?;
-    let mut encoder = StreamEncoder::open(&gpu, name, PROBE_W, PROBE_H, PROBE_FPS, PROBE_KBPS, false)?;
+    let mut encoder = StreamEncoder::open(&gpu, name, PROBE_W, PROBE_H, PROBE_FPS, PROBE_KBPS, false, chroma_444)?;
     let texture = probe_texture(&gpu)?;
     let mut packets = 0usize;
     let mut first_is_key = None;
@@ -442,23 +443,24 @@ fn log_report(probed: &Probed, source: &str) {
     }
     for c in &probed.report.caps {
         log::info!(
-            "[encoder-probe] {:?}: {} via {} up to {}x{}@{} ({source})",
+            "[encoder-probe] {:?}: {} via {} up to {}x{}@{}{} ({source})",
             c.codec,
             c.label,
             c.encoder_name,
             c.max_width,
             c.max_height,
-            c.max_fps
+            c.max_fps,
+            if c.chroma_444 { " [4:4:4]" } else { "" },
         );
     }
 }
 
 fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String) -> Probed {
     let started = std::time::Instant::now();
-    let report = backend::run_probe(os(), &order, &adapters, logical_cpus(), |candidate, codec| {
+    let mut report = backend::run_probe(os(), &order, &adapters, logical_cpus(), |candidate, codec| {
         let t = std::time::Instant::now();
         // A panic inside a driver's bindings must not take the caller down.
-        let result = std::panic::catch_unwind(|| test_encode(candidate, &adapters, codec))
+        let result = std::panic::catch_unwind(|| test_encode(candidate, &adapters, codec, false))
             .unwrap_or_else(|_| Err("the test encode panicked".to_string()));
         log::debug!(
             "[encoder-probe] {} {:?}: {} in {:?}",
@@ -469,6 +471,34 @@ fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String
         );
         result
     });
+    // Probe hardware HEVC 4:4:4 (RExt) on any 4:4:4-capable hardware candidate
+    // that passed HEVC (or if the primary HEVC winner is AMF on a hybrid GPU
+    // box, check the next 4:4:4-capable hardware backend such as NVENC/QSV).
+    let candidate_444 = order.iter().copied().find(|c| {
+        c.backend.supports_chroma_444_probe()
+            && !report.skipped.iter().any(|s| {
+                let vid = c.adapter.and_then(|i| adapters.get(i)).map_or(0, |a| a.vendor_id);
+                s.backend == c.backend && s.vendor_id == vid && s.codec == CodecKind::H265
+            })
+    });
+    if let (Some(hevc_cap), Some(candidate)) = (
+        report.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware),
+        candidate_444,
+    ) {
+        let t = std::time::Instant::now();
+        let result = std::panic::catch_unwind(|| test_encode(candidate, &adapters, CodecKind::H265, true))
+            .unwrap_or_else(|_| Err("the 4:4:4 test encode panicked".to_string()));
+        hevc_cap.chroma_444 = result.is_ok();
+        log::debug!(
+            "[encoder-probe] {} H265 4:4:4: {} in {:?}",
+            describe(candidate, &adapters),
+            match &result {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("unsupported ({e})"),
+            },
+            t.elapsed()
+        );
+    }
     let probed = Probed { adapters, order, report, fingerprint };
     log_report(&probed, &format!("probed in {:?}", started.elapsed()));
     store_cache_file(&probed);
@@ -522,6 +552,11 @@ pub fn auto_codec(report: &ProbeReport) -> CodecKind {
 /// What a stream start opens, in order (`encoder_backend::start_plan`).
 pub fn plan(probed: &Probed, codec: CodecKind, codec_locked: bool) -> Vec<StartCandidate> {
     backend::start_plan(&probed.order, &probed.adapters, &probed.report, codec, codec_locked)
+}
+
+/// What a 4:4:4 (`Crisp 4:4:4`) stream start opens, in order.
+pub fn plan_444(probed: &Probed) -> Vec<StartCandidate> {
+    backend::start_plan_444(&probed.order, &probed.adapters, &probed.report)
 }
 
 fn update(apply: impl FnOnce(&mut Probed)) {

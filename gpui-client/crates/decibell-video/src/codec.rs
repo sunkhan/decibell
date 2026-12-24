@@ -178,6 +178,57 @@ impl DecodeBackend {
     }
 }
 
+/// The streamer's encoder backend, parsed from Decibell's in-band keyframe
+/// metadata tag (H.264 SEI, HEVC Suffix SEI, or AV1 `OBU_METADATA`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EncodeBackend {
+    Nvenc,
+    Amf,
+    Qsv,
+    Vaapi,
+    SoftwareSvtAv1,
+}
+
+impl EncodeBackend {
+    pub fn from_wire_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Nvenc),
+            2 => Some(Self::Amf),
+            3 => Some(Self::Qsv),
+            4 => Some(Self::Vaapi),
+            5 => Some(Self::SoftwareSvtAv1),
+            _ => None,
+        }
+    }
+
+    pub fn wire_tag(self) -> u8 {
+        match self {
+            Self::Nvenc => 1,
+            Self::Amf => 2,
+            Self::Qsv => 3,
+            Self::Vaapi => 4,
+            Self::SoftwareSvtAv1 => 5,
+        }
+    }
+
+    pub fn is_hardware(self) -> bool {
+        !matches!(self, Self::SoftwareSvtAv1)
+    }
+
+    /// Human-readable path + API for the stream details overlay:
+    /// `"Hardware (NVENC)"`, `"Hardware (AMF)"`, `"Hardware (Quick Sync)"`,
+    /// `"Hardware (VA-API)"`, `"Software (SVT-AV1)"`.
+    pub fn display_path(self) -> &'static str {
+        match self {
+            Self::Nvenc => "Hardware (NVENC)",
+            Self::Amf => "Hardware (AMF)",
+            Self::Qsv => "Hardware (Quick Sync)",
+            Self::Vaapi => "Hardware (VA-API)",
+            Self::SoftwareSvtAv1 => "Software (SVT-AV1)",
+        }
+    }
+}
+
 /// A decoder that was tried for a codec and is not used: why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkippedBackend {

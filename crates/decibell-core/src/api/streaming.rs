@@ -55,11 +55,13 @@ pub struct StartScreenShareArgs {
     /// native capture paths (XDG portal cursor_mode / wlr overlay_cursor /
     /// Windows WGC SetIsCursorCaptureEnabled). Defaults to true (show).
     pub include_cursor: Option<bool>,
-    /// A 5 fps stream (the Slides preset, or 5 fps under Advanced): tune the
-    /// native encoder for detail over motion (quality preset, a keyframe a
-    /// minute, a 4K ceiling for H.264; see bitrate_preset::detail_opts).
-    /// Absent = false; streams at other frame rates are unchanged.
+    /// A 5 fps stream (5 fps under Advanced): tune the native encoder for
+    /// detail over motion (quality preset, a keyframe a minute, a 4K ceiling
+    /// for H.264; see bitrate_preset::detail_opts). Absent = false.
     pub detail: Option<bool>,
+    /// Unsubsampled 4:4:4 chroma mode (`Crisp 4:4:4`, HEVC Range Extensions)
+    /// for crisp colored text, code, and art/design. Absent = false.
+    pub chroma_444: Option<bool>,
     /// Share-audio application filter: mode (`selected` | `all_except` |
     /// `all`) and the ticked app identities. Both absent → the filter last
     /// stored on AppState (`set_stream_audio_filter`) applies; otherwise
@@ -72,6 +74,10 @@ pub struct StartScreenShareArgs {
     /// When true (and `takeover_enabled` is true), only accepted friends can
     /// send remote control requests. Absent = false.
     pub takeover_friends_only: Option<bool>,
+    /// Allow viewers to draw live annotations on this stream. Absent = true.
+    pub annotations_enabled: Option<bool>,
+    /// When true, only accepted friends may annotate this stream. Absent = false.
+    pub annotations_friends_only: Option<bool>,
     /// Auto bitrate mode: when true (default when absent), uses the perceptual
     /// sweet-spot ceiling for `(resolution, fps, codec)` and enables AIMD
     /// adaptive congestion control underneath it. When false (Manual mode),
@@ -107,6 +113,9 @@ fn start_stream_packet(
     chosen_codec: u8,
     target_bitrate_kbps: u32,
 ) -> Vec<u8> {
+    let annotations_enabled = args.annotations_enabled.unwrap_or(true);
+    let annotations_friends_only = args.annotations_friends_only.unwrap_or(false);
+    crate::annotations::set_host_policy(annotations_enabled, annotations_friends_only);
     build_packet(
         packet::Type::StartStreamReq,
         packet::Payload::StartStreamReq(StartStreamRequest {
@@ -121,6 +130,8 @@ fn start_stream_packet(
             takeover_enabled: args.takeover_enabled.unwrap_or(false)
                 && matches!(crate::remote_input::host_support(), crate::remote_input::HostSupport::Supported),
             takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
+            annotations_enabled,
+            annotations_friends_only,
         }),
         None,
     )
@@ -137,6 +148,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
         // test-encodes on real hardware (hundreds of ms); its result is
         // cached for the process and on disk, so this only probes (off the
         // runtime) the first time on a machine, or after a driver change.
+        let chroma_444 = args.chroma_444.unwrap_or(false);
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let native_plan = if native_linux || (cfg!(target_os = "windows") && args.native_encode.unwrap_or(true)) {
             let probed = crate::rt::spawn_blocking(crate::media::encoder_probe::cached)
@@ -145,7 +157,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             // A plan that could not be made (nothing encodes the codec) is
             // reported where the encoder used to be picked: after the
             // session checks below, so their errors still come first.
-            Some(native_start_plan(&probed, args.initial_codec, args.enforced_codec))
+            Some(native_start_plan(&probed, args.initial_codec, args.enforced_codec, chroma_444))
         } else {
             None
         };
@@ -293,6 +305,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                         args.video_bitrate_kbps,
                         auto_bitrate,
                         detail,
+                        chroma_444,
                         args.include_cursor.unwrap_or(true),
                     )
                     .map_err(CoreError::other)?;
@@ -385,6 +398,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     args.video_bitrate_kbps,
                     auto_bitrate,
                     args.detail.unwrap_or(false),
+                    chroma_444,
                     args.include_cursor.unwrap_or(true),
                     args.takeover_enabled.unwrap_or(false),
                 )
@@ -580,20 +594,27 @@ fn native_start_plan(
     probed: &crate::media::encoder_probe::Probed,
     initial: u8,
     enforced: u8,
+    chroma_444: bool,
 ) -> Result<Vec<PlannedEncoder>, CoreError> {
     use crate::media::encoder_backend::{backend_label, hardware_ceiling, software_limits, Backend, Os};
-    let codec = match initial {
-        0 => crate::media::encoder_probe::auto_codec(&probed.report),
-        1 => CodecKind::H264Hw,
-        2 => CodecKind::H264Sw,
-        3 => CodecKind::H265,
-        4 => CodecKind::Av1,
-        other => return Err(CoreError::invalid(format!("unknown codec {other}"))),
-    };
     let os = if cfg!(target_os = "windows") { Os::Windows } else { Os::Linux };
-    let plan = crate::media::encoder_probe::plan(probed, codec, enforced != 0);
+    let plan = if chroma_444 {
+        crate::media::encoder_probe::plan_444(probed)
+    } else {
+        let codec = match initial {
+            0 => crate::media::encoder_probe::auto_codec(&probed.report),
+            1 => CodecKind::H264Hw,
+            2 => CodecKind::H264Sw,
+            3 => CodecKind::H265,
+            4 => CodecKind::Av1,
+            other => return Err(CoreError::invalid(format!("unknown codec {other}"))),
+        };
+        crate::media::encoder_probe::plan(probed, codec, enforced != 0)
+    };
     if plan.is_empty() {
-        return Err(CoreError::other(if probed.report.caps.is_empty() {
+        return Err(CoreError::other(if chroma_444 {
+            "Hardware HEVC 4:4:4 encoding is not supported on this GPU".to_string()
+        } else if probed.report.caps.is_empty() {
             "No hardware encoder available — install your GPU's video drivers".to_string()
         } else {
             format!("Codec {initial} not available on this hardware")
@@ -781,6 +802,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
 
             // Announce the stream in the new channel — the old channel's stream was
             // stopped server-side when we left it.
+            let (annotations_enabled, annotations_friends_only) = crate::annotations::host_policy();
             s.communities.get(&args.server_id).and_then(|client| {
                 client.connection_write_tx().map(|tx| {
                     let pkt = build_packet(
@@ -796,6 +818,8 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             enforced_codec: args.enforced_codec as i32,
                             takeover_enabled: crate::remote_input::snapshot().host_enabled,
                             takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
+                            annotations_enabled,
+                            annotations_friends_only,
                         }),
                         None,
                     );
@@ -1293,6 +1317,8 @@ pub struct NativeEncoderCap {
     /// Go Live UI greys those combinations out. 0 for hardware (no limit
     /// beyond `max_*`).
     pub max_pixel_rate: u32,
+    /// Whether this encoder passed the hardware HEVC 4:4:4 (`rext`) probe.
+    pub chroma_444: bool,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1310,6 +1336,7 @@ fn native_caps(report: &crate::media::encoder_probe::ProbeReport) -> Vec<NativeE
             backend: c.backend.id().to_string(),
             label: c.label.clone(),
             max_pixel_rate: c.max_pixel_rate.min(u32::MAX as u64) as u32,
+            chroma_444: c.chroma_444,
         })
         .collect()
 }

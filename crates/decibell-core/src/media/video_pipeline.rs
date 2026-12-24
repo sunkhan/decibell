@@ -1072,6 +1072,20 @@ pub fn optimal_stream_bitrate_kbps(
     codec_wire: u8,
     saver: bool,
 ) -> u32 {
+    optimal_stream_bitrate_kbps_with_chroma(width, height, fps, codec_wire, saver, false)
+}
+
+/// Same as [`optimal_stream_bitrate_kbps`], accounting for unsubsampled 4:4:4
+/// chroma (`+35 %` headroom, capped at 30 Mbps so scrolling text and canvas
+/// pans never starve luma while static frames stay well below the ceiling).
+pub fn optimal_stream_bitrate_kbps_with_chroma(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec_wire: u8,
+    saver: bool,
+    chroma_444: bool,
+) -> u32 {
     let (w, h) = if width == 0 || height == 0 {
         (2560u64, 1440u64)
     } else {
@@ -1123,6 +1137,9 @@ pub fn optimal_stream_bitrate_kbps(
     let mut kbps = (base_h264 * codec_num + 50) / 100;
     if saver {
         kbps = (kbps * 65 + 50) / 100;
+    }
+    if chroma_444 {
+        kbps = ((kbps * 135 + 50) / 100).min(30_000);
     }
     // Round to nearest 100 kbps and enforce a sensible floor.
     let rounded = ((kbps + 50) / 100) * 100;
@@ -1917,5 +1934,11 @@ mod tests {
 
         // Floor prevents degenerate tiny targets (e.g. 720p5 AV1 saver).
         assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 5, 4, true), 800);
+
+        // 4:4:4 HEVC gets +35% headroom (e.g. 1440p30 HEVC 6.0 Mbps -> 8.1 Mbps; 4K30 9.0 -> 12.2 Mbps).
+        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(2560, 1440, 30, 3, false, true), 8_100);
+        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 30, 3, false, true), 12_200);
+        // Never exceeds the 30 Mbps cap.
+        assert!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 120, 3, false, true) <= 30_000);
     }
 }

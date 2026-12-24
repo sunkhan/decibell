@@ -19,10 +19,10 @@ fn main() -> std::io::Result<()> {
         ("voice-mini", Scene::Mini),
         ("go-live", Scene::GoLive { preset: "smooth", advanced: false, software: false }),
         ("go-live-sharp", Scene::GoLive { preset: "sharp", advanced: false, software: false }),
-        ("go-live-slides", Scene::GoLive { preset: "slides", advanced: false, software: false }),
+        ("go-live-crisp444", Scene::GoLive { preset: "crisp444", advanced: false, software: false }),
         ("go-live-saver", Scene::GoLive { preset: "saver", advanced: false, software: false }),
         ("go-live-advanced", Scene::GoLive { preset: "smooth", advanced: true, software: false }),
-        ("go-live-software", Scene::GoLive { preset: "slides", advanced: true, software: true }),
+        ("go-live-software", Scene::GoLive { preset: "saver", advanced: true, software: true }),
         ("call-incoming", Scene::CallIncoming),
         ("call-stage", Scene::CallStage),
     ];

@@ -37,6 +37,7 @@ pub struct OverlayTab {
     scroll: ScrollHandle,
     close: CloseLink,
     shown: OverlaySettings,
+    annotation_overlay_enabled: bool,
     _watch: Watch,
 }
 
@@ -46,13 +47,21 @@ impl OverlayTab {
         let mut watch = Watch::new();
         watch.store_if(&model.settings, cx, |this: &mut OverlayTab, s, _| {
             let next = s.get().overlay.clamped();
-            std::mem::replace(&mut this.shown, next.clone()) != next
+            let next_ann = s.get().annotation_overlay_enabled;
+            let changed = this.shown != next || this.annotation_overlay_enabled != next_ann;
+            this.shown = next;
+            this.annotation_overlay_enabled = next_ann;
+            changed
         });
-        let shown = model.settings.read(cx).get().overlay.clamped();
+        let (shown, annotation_overlay_enabled) = {
+            let cfg = model.settings.read(cx).get();
+            (cfg.overlay.clamped(), cfg.annotation_overlay_enabled)
+        };
         Self {
             scroll: ScrollHandle::new(),
             close,
             shown,
+            annotation_overlay_enabled,
             _watch: watch,
         }
     }
@@ -664,6 +673,20 @@ impl Render for OverlayTab {
                 )
                 .disabled(controls_disabled)
                 .on_toggle(move |on, _, cx| change(cx, |o| o.suppress_os_notifications = *on)),
+            )
+            .child(
+                ToggleRow::new(
+                    "overlay-stream-annotations",
+                    "Show viewer annotations on shared screen",
+                    "Display viewers' laser pointers, drawings, and callouts directly over your captured monitor or window in a transparent click-through overlay (excluded from screen capture on Windows).",
+                    self.annotation_overlay_enabled,
+                )
+                .disabled(!supported)
+                .on_toggle(|on, _, cx| {
+                    let on = *on;
+                    let settings = Model::global(cx).settings.clone();
+                    settings.update(cx, |st, cx| st.change(|cfg| cfg.annotation_overlay_enabled = on, cx));
+                }),
             );
 
         let voice_disabled = controls_disabled || !s.voice.enabled;

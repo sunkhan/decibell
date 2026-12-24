@@ -89,6 +89,13 @@ impl Backend {
         self != Backend::Software
     }
 
+    /// Whether this backend can be probed for hardware HEVC 4:4:4 (`rext`)
+    /// encoding. AMD AMF and software SVT-AV1 are 4:2:0-only and skipped
+    /// without opening a test session.
+    pub fn supports_chroma_444_probe(self) -> bool {
+        matches!(self, Backend::Nvenc | Backend::Qsv | Backend::Vaapi)
+    }
+
     /// Does this backend exist on `os`? (VAAPI is Linux's AMD / Intel path,
     /// AMF and Quick Sync are Windows'.)
     pub fn exists_on(self, os: Os) -> bool {
@@ -291,6 +298,9 @@ pub struct EncoderCap {
     pub max_pixel_rate: u64,
     /// Linux VAAPI: the render node it runs on.
     pub render_node: Option<String>,
+    /// Whether this encoder passed the HEVC 4:4:4 (`rext`) test encode.
+    #[serde(default)]
+    pub chroma_444: bool,
 }
 
 /// A backend the probe tried and did not take, with the reason.
@@ -492,6 +502,7 @@ pub fn run_probe(
                             .adapter
                             .and_then(|i| adapters.get(i))
                             .and_then(|a| a.render_node.clone()),
+                        chroma_444: false,
                     });
                     break;
                 }
@@ -525,7 +536,34 @@ pub fn software_cap(logical_cpus: usize) -> EncoderCap {
         max_fps: limits.max_fps,
         max_pixel_rate: limits.max_pixel_rate,
         render_node: None,
+        chroma_444: false,
     }
+}
+
+/// What a 4:4:4 (`Crisp 4:4:4`) stream start tries, in order: only hardware
+/// HEVC candidates whose backend can attempt HEVC RExt 4:4:4 and did not fail
+/// HEVC in the probe. Never includes software SVT-AV1 (4:2:0-only).
+pub fn start_plan_444(
+    order: &[Candidate],
+    adapters: &[Adapter],
+    report: &ProbeReport,
+) -> Vec<StartCandidate> {
+    let failed = |c: Candidate| {
+        let vendor_id = vendor_of(c, adapters);
+        report
+            .skipped
+            .iter()
+            .any(|s| s.backend == c.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265)
+    };
+    let mut plan = Vec::new();
+    for &candidate in order.iter().filter(|c| c.backend.supports_chroma_444_probe()) {
+        if let Some(encoder_name) = candidate.backend.encoder_name(CodecKind::H265) {
+            if !failed(candidate) {
+                plan.push(StartCandidate { candidate, codec: CodecKind::H265, encoder_name });
+            }
+        }
+    }
+    plan
 }
 
 /// One encoder a stream start may open.
@@ -627,6 +665,7 @@ impl ProbeReport {
                 max_fps,
                 max_pixel_rate: 0,
                 render_node: candidate.adapter.and_then(|i| adapters.get(i)).and_then(|a| a.render_node.clone()),
+                chroma_444: false,
             }
         };
         if cap.hardware {
@@ -644,7 +683,7 @@ impl ProbeReport {
 /// the forced backend, and the build (crate version + which encoders the
 /// linked FFmpeg has). Any change re-probes.
 pub fn fingerprint(os: Os, adapters: &[Adapter], forced: Option<Backend>, build: &str) -> String {
-    let mut s = format!("v1|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
+    let mut s = format!("v2|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
     for a in adapters {
         s.push_str(&format!(
             "|{:04x}:{:04x}:{}:{}:{}",
@@ -995,5 +1034,21 @@ mod tests {
         assert_ne!(base, fingerprint(Os::Linux, &a, Some(Backend::Software), "b1"));
         assert_ne!(base, fingerprint(Os::Linux, &a, None, "b2"));
         assert_ne!(base, fingerprint(Os::Linux, &[], None, "b1"));
+    }
+
+    #[test]
+    fn start_plan_444_picks_only_444_capable_hardware_hevc_backends() {
+        use CodecKind::*;
+        let (nv, amd, intel) = (VENDOR_NVIDIA, VENDOR_AMD, VENDOR_INTEL);
+        let adapters = [gpu(amd, true, None), gpu(nv, false, None), gpu(intel, false, None)];
+        let works = [
+            (Backend::Amf, amd, H265),
+            (Backend::Nvenc, nv, H265),
+            (Backend::Qsv, intel, H265),
+        ];
+        let (order, report, _) = probe(Os::Windows, &adapters, &works);
+        // AMF is skipped (4:2:0-only); NVENC and QSV remain; software is excluded.
+        let plan = start_plan_444(&order, &adapters, &report);
+        assert_eq!(plan_ids(&plan), ["hevc_nvenc:3", "hevc_qsv:3"]);
     }
 }

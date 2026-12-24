@@ -17,6 +17,7 @@
 //! a speaking ring redraws its tile only; no timer without a live reason; a watched stream costs
 //! one present per picture.
 
+pub mod annotations;
 pub mod calls;
 pub mod codecs;
 pub mod dock;

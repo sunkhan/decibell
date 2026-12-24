@@ -239,11 +239,12 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
     }
     voice.session.update(cx, |s, _| s.prev_stream_owners = Some(owners.clone()));
     let gone: Vec<Uid> = voice.watching.read(cx).list().iter().copied().filter(|w| !owners.contains(w)).collect();
+    let focused_before = voice.watching.read(cx).focused;
     voice.watching.update(cx, |w, cx| {
         // The focus as it was before the removals (the renderer read it first).
         let focused = w.focused;
-        for uid in gone {
-            w.remove(uid, cx);
+        for uid in &gone {
+            w.remove(*uid, cx);
         }
         if focused.is_some_and(|f| !owners.contains(&f)) {
             w.set_focused(None, cx);
@@ -254,6 +255,10 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
             w.add(me, cx);
         }
     });
+    for uid in gone {
+        voice.annotations.update(cx, |a, cx| a.clear_stream(uid, focused_before, cx));
+    }
+    crate::actions::annotations::enforce_focused_permission(model, cx);
     act::fetch_missing_thumbnails(model, cx);
 }
 

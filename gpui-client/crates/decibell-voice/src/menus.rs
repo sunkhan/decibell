@@ -128,6 +128,52 @@ pub fn user_menu_mute(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     Some(div().px(px(5.)).py_1().child(row).into_any_element())
 }
 
+/// Global per-user "Block annotations" toggle (`px-[5px] py-1`): none for ourselves.
+/// Persists globally across all communities and DM calls, clears their existing
+/// annotations when toggled on during a live stream, and smoothly hides/shows
+/// their Annotate button in real time.
+pub fn user_menu_block_annotations(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
+    if own {
+        return None;
+    }
+    let settings = Model::global(cx).settings.read(cx).get();
+    let blocked = actions::annotations::is_user_blocked(settings, uid);
+    let theme = cx.theme();
+    let (fg, bg) = if blocked {
+        (theme.color_error, theme.color_error.opacity(0.1))
+    } else {
+        (theme.color_text_secondary, gpui::transparent_black())
+    };
+    let (hover_bg, hover_fg) = (theme.color_surface_hover, theme.color_text_primary);
+    let row = div()
+        .id("user-menu-block-annotations")
+        .relative()
+        .children(decibell_shell::probes::probe("user-menu:user-menu-block-annotations"))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .bg(bg)
+        .px_2p5()
+        .py_2()
+        .when(!blocked, |this| this.hover(move |s| s.bg(hover_bg).text_color(hover_fg)))
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| actions::annotations::toggle_block_annotations(uid, cx))
+        .child(
+            Icon::new(if blocked { IconName::SettingsBan } else { IconName::SettingsPencil })
+                .size(px(16.))
+                .color(if blocked { theme.color_error } else { theme.color_text_muted }),
+        )
+        .child(
+            Label::new(if blocked { "Unblock annotations" } else { "Block annotations" })
+                .size(13.)
+                .weight(500.),
+        );
+    Some(div().px(px(5.)).py_1().child(row).into_any_element())
+}
+
 /// "USER VOLUME" with Reset, a linear `0%–300%` perceptual loudness slider (tick at 100%,
 /// within 3% of 100% snaps to it; every move applies at once) and the percent / dB readout
 /// (`px-3.5 py-3`): none for ourselves.

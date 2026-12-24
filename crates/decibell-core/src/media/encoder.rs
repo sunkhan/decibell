@@ -124,10 +124,14 @@ impl Encoder {
         fps: u32,
         bitrate_kbps: u32,
         detail: bool,
+        chroma_444: bool,
     ) -> Result<Self, String> {
         let is_qsv = encoder_name.ends_with("_qsv");
         if !(encoder_name.contains("nvenc") || encoder_name.contains("_amf") || is_qsv) {
             return Err(format!("encoder '{}' is not a D3D11 hardware encoder", encoder_name));
+        }
+        if chroma_444 && !matches!(encoder_name, "hevc_nvenc" | "hevc_qsv") {
+            return Err(format!("encoder '{}' does not support hardware HEVC 4:4:4", encoder_name));
         }
         let fps = fps.max(1);
 
@@ -210,7 +214,15 @@ impl Encoder {
                 let r = BufferRef(r);
                 let frames_ctx = (*r.as_ptr()).data as *mut AVHWFramesContext;
                 (*frames_ctx).format = AVPixelFormat::AV_PIX_FMT_D3D11;
-                (*frames_ctx).sw_format = AVPixelFormat::AV_PIX_FMT_NV12;
+                (*frames_ctx).sw_format = if chroma_444 {
+                    if is_qsv {
+                        AVPixelFormat::AV_PIX_FMT_VUYX
+                    } else {
+                        AVPixelFormat::AV_PIX_FMT_BGRA
+                    }
+                } else {
+                    AVPixelFormat::AV_PIX_FMT_NV12
+                };
                 (*frames_ctx).width = width as i32;
                 (*frames_ctx).height = height as i32;
                 // NVENC / AMF: the fixed pool of 6 they have always had.
@@ -304,9 +316,9 @@ impl Encoder {
 
         // GOP: a periodic keyframe every STREAM_KEYFRAME_SECS (it was 4 s;
         // the constant says why) plus on-demand via force_keyframe (a
-        // `detail` stream: once a minute, see DETAIL_KEYFRAME_SECS).
+        // `detail` or 4:4:4 stream: once a minute, see DETAIL_KEYFRAME_SECS).
         let gop = fps
-            * if detail {
+            * if detail || chroma_444 {
                 super::bitrate_preset::DETAIL_KEYFRAME_SECS
             } else {
                 super::bitrate_preset::STREAM_KEYFRAME_SECS
@@ -387,6 +399,11 @@ impl Encoder {
                 opts.set(k, v);
             }
         }
+        if chroma_444 {
+            for (k, v) in super::bitrate_preset::chroma_444_opts(encoder_name) {
+                opts.set(k, v);
+            }
+        }
         // On failure `context` is freed inside open_with (dropping its hw
         // refs); our own refs drop with the BufferRef guards.
         let context = context
@@ -423,7 +440,7 @@ impl Encoder {
             );
         }
 
-        let video_processor = VideoProcessor::new(&gpu.device, width, height, fps)?;
+        let video_processor = VideoProcessor::new_with_rgb(&gpu.device, width, height, fps, chroma_444 && !is_qsv)?;
 
         Ok(Self {
             encoder_name: encoder_name.to_string(),
@@ -515,7 +532,7 @@ impl Encoder {
                 }
             }
         };
-        if let Err(e) = self.video_processor.blit_into(bgra, &nv12_texture) {
+        if let Err(e) = self.video_processor.copy_or_blit_into(bgra, &nv12_texture) {
             return Ok(FrameOutcome::Dropped(e));
         }
 
@@ -783,11 +800,15 @@ impl StreamEncoder {
         fps: u32,
         bitrate_kbps: u32,
         detail: bool,
+        chroma_444: bool,
     ) -> Result<Self, String> {
         if encoder_name == SOFTWARE_ENCODER {
+            if chroma_444 {
+                return Err("software SVT-AV1 encoder does not support 4:4:4 chroma".into());
+            }
             SoftwarePath::open(gpu, width, height, fps, bitrate_kbps, detail).map(StreamEncoder::Software)
         } else {
-            Encoder::open(gpu, encoder_name, width, height, fps, bitrate_kbps, detail).map(StreamEncoder::Hardware)
+            Encoder::open(gpu, encoder_name, width, height, fps, bitrate_kbps, detail, chroma_444).map(StreamEncoder::Hardware)
         }
     }
 
@@ -906,7 +927,7 @@ mod tests {
             return Ok(None);
         };
         let gpu = GpuDevice::create_for_vendor(vendor_id)?;
-        let mut encoder = match StreamEncoder::open(&gpu, name, W, H, FPS, KBPS, false) {
+        let mut encoder = match StreamEncoder::open(&gpu, name, W, H, FPS, KBPS, false, false) {
             Ok(e) => e,
             Err(e) => {
                 println!("{label} {name}: cannot run here: {e}");
@@ -1004,5 +1025,112 @@ mod tests {
         assert!(failures.is_empty(), "{} FAILED: {}", b.id(), failures.join("; "));
         assert!(passed > 0, "{}: no codec could be opened on this machine (reasons above)", b.id());
         println!("{}: {passed} codec(s) verified", b.id());
+    }
+
+    /// Probes the local GPU for HEVC 4:4:4 support and, if available, runs a
+    /// real 720p30 4:4:4 encode and verifies FFmpeg's HEVC software decoder
+    /// outputs 8-bit 4:4:4 (`YUV444P` / `YUVJ444P`) for every frame.
+    #[test]
+    #[ignore]
+    fn hevc_chroma_444_hardware_stream_is_sound() {
+        let probed = crate::media::encoder_probe::probe();
+        for c in &probed.report.caps {
+            println!("cap: codec={:?} backend={:?} hw={} chroma_444={} label={}", c.codec, c.backend, c.hardware, c.chroma_444, c.label);
+        }
+        let plan = crate::media::encoder_probe::plan_444(&probed);
+        let Some(entry) = plan.first() else {
+            println!("no HEVC 4:4:4 hardware encoder available on this machine — skipping encode check");
+            return;
+        };
+        let vendor_id = entry.candidate.adapter.map_or(0, |i| probed.adapters[i].vendor_id);
+        let gpu = GpuDevice::create_for_vendor(vendor_id).expect("create D3D11 device");
+        let mut encoder = StreamEncoder::open(&gpu, &entry.encoder_name, W, H, FPS, KBPS, true, true)
+            .expect("open 4:4:4 hardware HEVC encoder");
+        let screen = Screen::new(W, H, 3);
+        let mut pixels = vec![0u8; screen.frame_bytes()];
+        let texture = bgra_texture(&gpu).expect("create BGRA texture");
+        let mut packets: Vec<Packet> = Vec::new();
+        let mut sink = |data: &[u8], key: bool, pts: i64| {
+            packets.push(Packet { data: data.to_vec(), key, pts, description: None });
+        };
+        const N: usize = 30;
+        for n in 0..N {
+            screen.render(n as u32, &mut pixels);
+            unsafe {
+                gpu.context.UpdateSubresource(
+                    &texture,
+                    0,
+                    None,
+                    pixels.as_ptr() as *const std::ffi::c_void,
+                    screen.stride as u32,
+                    0,
+                );
+            }
+            let mut tries = 0;
+            loop {
+                match encoder.send_bgra(&texture, n as i64, &mut sink).expect("send_bgra") {
+                    FrameOutcome::Submitted => break,
+                    FrameOutcome::Dropped(why) => {
+                        tries += 1;
+                        assert!(tries <= 500, "frame {n} kept being dropped: {why}");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        encoder.for_each_packet(&mut sink).expect("for_each_packet");
+                    }
+                }
+            }
+            encoder.for_each_packet(&mut sink).expect("for_each_packet");
+        }
+        encoder.finish(&mut sink).expect("finish");
+        assert_eq!(packets.len(), N, "expected {N} packets");
+        assert!(packets[0].key, "first packet must be a keyframe");
+        // Verify our in-band HEVC Suffix SEI encoder tag embeds cleanly and
+        // decodes without error alongside the 4:4:4 RExt bitstream.
+        let mut tagged = Vec::new();
+        assert!(crate::media::video_packet::inject_keyframe_encoder_tag(
+            crate::media::video_packet::CODEC_H265,
+            false,
+            crate::media::video_packet::EncoderWireTag::from_backend(entry.candidate.backend),
+            &packets[0].data,
+            &mut tagged,
+        ));
+        packets[0].data = tagged;
+
+        // Decode with FFmpeg's HEVC software decoder and verify 4:4:4 output.
+        ffmpeg_next::init().expect("ffmpeg init");
+        let codec = ffmpeg_next::decoder::find_by_name("hevc").expect("hevc software decoder");
+        let mut dec = ffmpeg_next::codec::context::Context::new_with_codec(codec)
+            .decoder()
+            .video()
+            .expect("open hevc decoder");
+        let mut frame = ffmpeg_next::frame::Video::empty();
+        let mut decoded = 0usize;
+        let mut saw_format = None;
+        let mut drain = |dec: &mut ffmpeg_next::decoder::Video| {
+            while dec.receive_frame(&mut frame).is_ok() {
+                let fmt = frame.format();
+                saw_format = Some(fmt);
+                assert!(
+                    matches!(fmt, ffmpeg_next::format::Pixel::YUV444P | ffmpeg_next::format::Pixel::YUVJ444P),
+                    "expected 4:4:4 output (YUV444P / YUVJ444P), got {fmt:?}"
+                );
+                assert_eq!((frame.width(), frame.height()), (W, H));
+                decoded += 1;
+            }
+        };
+        for p in &packets {
+            let mut pkt = ffmpeg_next::Packet::copy(&p.data);
+            pkt.set_pts(Some(p.pts));
+            pkt.set_dts(Some(p.pts));
+            dec.send_packet(&pkt).expect("send_packet");
+            drain(&mut dec);
+        }
+        dec.send_eof().expect("send_eof");
+        drain(&mut dec);
+        assert_eq!(decoded, N, "all {N} 4:4:4 frames should decode");
+        println!(
+            "{} 4:4:4 {W}x{H}@{FPS}: encoded {N} packets, decoded {decoded}/{N} as {:?} — OK",
+            entry.encoder_name,
+            saw_format.unwrap()
+        );
     }
 }

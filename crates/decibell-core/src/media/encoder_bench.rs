@@ -105,6 +105,7 @@ pub fn encode(job: &Job) -> Result<Encoded, String> {
         bitrate_kbps: job.kbps,
         keyframe_interval_secs: job.gop_secs,
         detail: job.detail,
+        chroma_444: false,
         source_size: (job.width, job.height),
     };
     let mut encoder = H264Encoder::open(&job.target, job.codec, &config)?;
@@ -543,6 +544,7 @@ fn colours_round_trip(b: Backend, codec: CodecKind) -> Result<Option<String>, St
         bitrate_kbps: 4000,
         keyframe_interval_secs: 2,
         detail: false,
+        chroma_444: false,
         source_size: (W, H),
     };
     let name = b.encoder_name(codec).unwrap_or("?");

@@ -277,6 +277,8 @@ pub(crate) struct SlotRing {
     pub size: (u32, u32),
     /// 16-bit planes (a 10 / 12-bit picture).
     pub deep: bool,
+    /// Full-resolution `(width, height)` chroma image (4:4:4); false for 4:2:0 half-size.
+    pub chroma_full: bool,
 }
 
 impl SlotRing {
@@ -290,6 +292,7 @@ impl SlotRing {
         color: SurfaceColor,
         exportable: bool,
         deep: bool,
+        chroma_full: bool,
     ) -> DecodeResult<Self> {
         let device = &work.device;
         // 8-bit planes, or 16-bit ones for a 10 / 12-bit picture (its code in the high bits).
@@ -308,7 +311,11 @@ impl SlotRing {
                 wgpu::TextureFormat::Rg8Unorm,
             )
         };
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let (chroma_width, chroma_height) = if chroma_full {
+            (width, height)
+        } else {
+            (width.div_ceil(2), height.div_ceil(2))
+        };
         let mut images: Vec<[(vk::Image, vk::DeviceMemory, u64); 2]> =
             Vec::with_capacity(SLOT_COUNT);
         // Safety: raw image creation and one layout-change submission, on a live device; on
@@ -398,6 +405,7 @@ impl SlotRing {
                 slots,
                 size: (width, height),
                 deep,
+                chroma_full,
             })
         }
     }

@@ -22,7 +22,7 @@ pub struct PresetOptions {
     pub opts: &'static [(&'static str, &'static str)],
 }
 
-/// Overrides for a 5 fps stream (`detail`: Slides, or 5 fps under Advanced),
+/// Overrides for a 5 fps stream (`detail`: 5 fps under Advanced),
 /// laid over `preset_for` here and over the Linux encoder's own options: each
 /// encoder's quality preset in place of its fastest. At 5 fps a frame has
 /// 200 ms to encode; zero B-frames and the low-latency rate control stay.
@@ -35,6 +35,22 @@ pub fn detail_opts(encoder_name: &str) -> &'static [(&'static str, &'static str)
         // VAAPI has no portable quality knob (compression_level means a
         // different scale per driver): the driver's default stays. Software
         // picks its preset in `software_opts`.
+        _ => &[],
+    }
+}
+
+/// Overrides for an unsubsampled 4:4:4 chroma stream (`Crisp 4:4:4`, HEVC
+/// Range Extensions), laid over `preset_for` / `nvenc_linux_opts` / `vaapi_opts`:
+///  - `hevc_nvenc`: `profile=rext` + `rgb_mode=yuv444` (FFmpeg 8
+///    `libavcodec/nvenc_hevc.c` / `nvenc.c`: converts packed `BGRA` input
+///    directly to YUV 4:4:4 on the GPU instead of downsampling to 4:2:0).
+///  - `hevc_qsv` / `hevc_vaapi`: `profile=rext` (paired with `AV_PIX_FMT_VUYX`
+///    / `DXGI_FORMAT_AYUV` 4:4:4 input surfaces on Intel Gen12/Xe/Arc+).
+/// Every other encoder (AMF, H.264, AV1, software) returns empty.
+pub fn chroma_444_opts(encoder_name: &str) -> &'static [(&'static str, &'static str)] {
+    match encoder_name {
+        "hevc_nvenc" => &[("profile", "rext"), ("rgb_mode", "yuv444")],
+        "hevc_qsv" | "hevc_vaapi" => &[("profile", "rext")],
         _ => &[],
     }
 }
@@ -724,5 +740,22 @@ mod tests {
     fn periodic_keyframes_are_the_safety_net() {
         assert_eq!(STREAM_KEYFRAME_SECS, 10);
         assert!(DETAIL_KEYFRAME_SECS >= STREAM_KEYFRAME_SECS);
+    }
+
+    #[test]
+    fn chroma_444_opts_use_verified_ffmpeg_8_rext_and_rgb_mode_spellings() {
+        assert_eq!(chroma_444_opts("hevc_nvenc"), &[("profile", "rext"), ("rgb_mode", "yuv444")]);
+        assert_eq!(chroma_444_opts("hevc_qsv"), &[("profile", "rext")]);
+        assert_eq!(chroma_444_opts("hevc_vaapi"), &[("profile", "rext")]);
+        for name in ["h264_nvenc", "av1_nvenc", "hevc_amf", "h264_qsv", "av1_qsv", "h264_vaapi", "libsvtav1"] {
+            assert!(chroma_444_opts(name).is_empty(), "{name} should not claim 4:4:4 opts");
+        }
+        // No collision with base HEVC preset keys on Windows or Linux.
+        let win_keys: Vec<&str> = preset_for("hevc_nvenc").opts.iter().map(|(k, _)| *k).collect();
+        let lin_keys: Vec<&str> = nvenc_linux_opts("hevc_nvenc", 2560, 1440, 30).iter().map(|(k, _)| *k).collect();
+        for (k, _) in chroma_444_opts("hevc_nvenc") {
+            assert!(!win_keys.contains(k), "Windows hevc_nvenc duplicate key {k}");
+            assert!(!lin_keys.contains(k), "Linux hevc_nvenc duplicate key {k}");
+        }
     }
 }

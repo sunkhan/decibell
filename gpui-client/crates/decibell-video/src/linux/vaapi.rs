@@ -442,8 +442,9 @@ impl VaapiDecoder {
             .is_none_or(|slots| slots.size != (width, height))
         {
             self.slots = None;
-            self.slots = Some(SlotRing::new(&self.work, width, height, color, false, false)?);
+            self.slots = Some(SlotRing::new(&self.work, width, height, color, false, false, false)?);
             cx.counters.set_size(width, height);
+            cx.counters.set_chroma_444(false);
         }
         let Some(slot) = self.slots.as_mut().and_then(|slots| slots.free(color)) else {
             cx.counters

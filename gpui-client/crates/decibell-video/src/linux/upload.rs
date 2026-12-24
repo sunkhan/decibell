@@ -43,7 +43,8 @@ impl VulkanUploader {
 
     fn upload_inner(&mut self, picture: &SwPicture<'_>, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let (width, height) = (picture.width, picture.height);
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let chroma_full = picture.chroma_full_res;
+        let (chroma_width, chroma_height) = picture.chroma_size();
         // A 10 / 12-bit picture goes into 16-bit planes where the device has them; else its 8
         // most significant bits into the ordinary ones.
         let source_sample = picture.sample_bytes();
@@ -61,13 +62,19 @@ impl VulkanUploader {
         let chroma_offset = luma_bytes.next_multiple_of(4);
         let chroma_row = chroma_width as usize * 2 * sample;
         let needed = chroma_offset + chroma_row * chroma_height as usize;
-        if self
-            .slots
-            .as_ref()
-            .is_none_or(|slots| slots.size != (width, height) || slots.deep != deep)
-        {
+        if self.slots.as_ref().is_none_or(|slots| {
+            slots.size != (width, height) || slots.deep != deep || slots.chroma_full != chroma_full
+        }) {
             self.slots = None;
-            self.slots = Some(SlotRing::new(&self.work, width, height, color, false, deep)?);
+            self.slots = Some(SlotRing::new(
+                &self.work,
+                width,
+                height,
+                color,
+                false,
+                deep,
+                chroma_full,
+            )?);
         }
         if self
             .staging
@@ -265,6 +272,7 @@ pub(crate) struct WgpuUploader {
     context: WgpuContext,
     slots: Vec<WgpuSlot>,
     slot_size: (u32, u32),
+    slot_chroma_full: bool,
     /// Planar chroma interleaved before the upload; reused.
     chroma_scratch: Vec<u8>,
     /// A 10 / 12-bit picture's 8-bit copy (this path has 8-bit textures only).
@@ -278,16 +286,22 @@ impl WgpuUploader {
             context,
             slots: Vec::new(),
             slot_size: (0, 0),
+            slot_chroma_full: false,
             chroma_scratch: Vec::new(),
             narrow: Default::default(),
             surface,
         }
     }
 
-    fn create_slots(&mut self, width: u32, height: u32, color: SurfaceColor) {
+    fn create_slots(&mut self, width: u32, height: u32, chroma_full: bool, color: SurfaceColor) {
         self.slots.clear();
         self.slot_size = (width, height);
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        self.slot_chroma_full = chroma_full;
+        let (chroma_width, chroma_height) = if chroma_full {
+            (width, height)
+        } else {
+            (width.div_ceil(2), height.div_ceil(2))
+        };
         self.chroma_scratch
             .resize((chroma_width * 2 * chroma_height) as usize, 0);
         let texture = |format, width, height| {
@@ -353,9 +367,10 @@ impl Uploader for WgpuUploader {
 impl WgpuUploader {
     fn upload_eight_bit(&mut self, picture: &SwPicture<'_>, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let (width, height) = (picture.width, picture.height);
+        let chroma_full = picture.chroma_full_res;
         let color = surface_color(picture.color);
-        if self.slot_size != (width, height) {
-            self.create_slots(width, height, color);
+        if self.slot_size != (width, height) || self.slot_chroma_full != chroma_full {
+            self.create_slots(width, height, chroma_full, color);
         }
         let Some(slot) = self
             .slots
@@ -365,7 +380,7 @@ impl WgpuUploader {
             cx.counters.no_slot.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let (chroma_width, chroma_height) = picture.chroma_size();
         let write = |texture: &wgpu::Texture, data: &[u8], stride: usize, width, height| {
             self.context.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -487,6 +502,7 @@ pub(crate) fn still_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<cr
         height,
         color: ColorInfo { matrix: Matrix::Bt709, full_range: false, chroma_centered: true, depth: 8, transfer: Transfer::Sdr },
         high_bits: false,
+        chroma_full_res: false,
         luma: Plane { bytes: &luma, stride: w },
         chroma: Chroma::Planar(Plane { bytes: &u, stride: cw }, Plane { bytes: &v, stride: cw }),
     };

@@ -133,6 +133,7 @@ impl Dock {
             // and friendship changes (no-op when not focusing a stream).
             .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, _| this.focused.is_some())
             .store_if(&model.live.voice.takeover, cx, |this: &mut Self, _, _| this.focused.is_some())
+            .store_if(&model.live.voice.annotations, cx, |this: &mut Self, _, _| this.focused.is_some())
             .store_if(&model.live.friends, cx, |this: &mut Self, _, _| this.focused.is_some())
             // The stream-audio button follows "share sound" (and the dock's size with it);
             // the spatial button highlights when spatial audio is enabled.
@@ -193,7 +194,7 @@ impl Dock {
 
 /// Non-interactive visual twin of [`dock_button`] drawn while a slot retracts to 0 px so
 /// departing controls fade and close smoothly without staying clickable or probed.
-fn departing_dock_button(icon: IconName, tone: Tone, cx: &App) -> impl IntoElement + use<> {
+pub(crate) fn departing_dock_button(icon: IconName, tone: Tone, cx: &App) -> impl IntoElement + use<> {
     let (bg, _, fg, _) = tone_colors(tone, false, cx);
     div()
         .flex()
@@ -209,7 +210,7 @@ fn departing_dock_button(icon: IconName, tone: Tone, cx: &App) -> impl IntoEleme
 /// Smoothly extends or retracts a dock control slot (including its leading [`GAP`]).
 ///
 /// Unmounted (0 px) when `t <= 0.001`; unclipped at rest (`t >= 0.999`) so focus rings never clip.
-fn animated_slot(t: f32, item_w: f32, child: impl IntoElement) -> Option<impl IntoElement> {
+pub(crate) fn animated_slot(t: f32, item_w: f32, child: impl IntoElement) -> Option<impl IntoElement> {
     if t <= 0.001 {
         return None;
     }
@@ -239,62 +240,37 @@ fn animated_slot(t: f32, item_w: f32, child: impl IntoElement) -> Option<impl In
     )
 }
 
+/// Which optional slots are currently active in [`Dock`], shared between layout sizing and render.
+#[derive(Clone, Copy)]
+struct DockSlots {
+    streaming: bool,
+    show_share: bool,
+    show_audio: bool,
+    show_stop: bool,
+    show_annotate: bool,
+    show_mid_divider: bool,
+    takeover_mode: ViewerTakeoverMode,
+    show_takeover_divider: bool,
+    show_req_kbm: bool,
+    show_req_pad: bool,
+    show_cursor_lock: bool,
+    show_mouse_3d: bool,
+    show_sens_3d: bool,
+    show_release: bool,
+}
+
 impl Dock {
-    /// The dock's settled size at rest: `p-1.5` and a 1 px border around 40 px buttons, `gap-1.5`,
-    /// dividers of 1 px with `mx-0.5`, the 56 px Leave.
-    pub fn size(&self, cx: &App) -> gpui::Size<gpui::Pixels> {
+    fn slots(&self, cx: &App) -> (DockSlots, Option<crate::takeover::ViewerDockTakeover>) {
         let model = Model::global(cx);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
         let me = model.auth.read(cx).uid;
         let show_share = self.can_stream || streaming;
-        let show_stop_watching = self.focused.is_some_and(|u| u != me);
-        let mut items: Vec<f32> = vec![BUTTON, BUTTON, BUTTON];
-        if show_share || show_stop_watching {
-            items.push(DIVIDER);
-            if show_share {
-                items.push(BUTTON);
-                if streaming_audio_button_shown(cx) {
-                    items.push(BUTTON);
-                }
-            }
-            if show_stop_watching {
-                items.push(BUTTON);
-            }
-        }
-        items.extend([DIVIDER, LEAVE]);
-        let width = items.iter().sum::<f32>() + GAP * (items.len() - 1) as f32 + 2. * 6. + 2. * 1.;
-        gpui::size(px(width), px(BUTTON + 2. * 6. + 2. * 1.))
-    }
-}
-
-/// The stream-audio button shows ([`stream_audio_button`]'s rule).
-fn streaming_audio_button_shown(cx: &App) -> bool {
-    let model = Model::global(cx);
-    model.live.voice.own_stream.read(cx).is_live()
-        && StreamSettings::of(model.settings.read(cx).get()).share_audio
-        && actions::voice::can_pick_stream_audio_apps()
-}
-
-impl Render for Dock {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::trace("Dock");
-        let model = Model::global(cx).clone();
-        let (muted, deafened, muted_speaking) = {
-            let s = model.live.voice.session.read(cx);
-            (s.muted, s.deafened, s.muted_speaking)
-        };
-        let speak_blocked = decibell_shell::speak_blocked(&model, cx);
-        let show_muted_bubble = self.fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked);
-        decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
-        let streaming = model.live.voice.own_stream.read(cx).is_live();
-        let me = model.auth.read(cx).uid;
-        let show_share = self.can_stream || streaming;
         let show_audio = show_share && streaming_audio_button_shown(cx);
-        let focused = self.focused;
-        let show_stop = focused.is_some_and(|u| u != me);
-        let show_mid_divider = show_share || show_stop;
+        let show_stop = self.focused.is_some_and(|u| u != me);
+        let show_annotate = crate::annotations::can_annotate_focused(self.focused, cx);
+        let show_mid_divider = show_share || show_stop || show_annotate;
 
-        let takeover_state = viewer_dock_state(focused, cx);
+        let takeover_state = viewer_dock_state(self.focused, cx);
         let takeover_mode = takeover_state
             .as_ref()
             .map(|s| s.mode)
@@ -319,10 +295,100 @@ impl Render for Dock {
         );
         let show_release = matches!(takeover_mode, ViewerTakeoverMode::Granted { .. });
 
+        (
+            DockSlots {
+                streaming,
+                show_share,
+                show_audio,
+                show_stop,
+                show_annotate,
+                show_mid_divider,
+                takeover_mode,
+                show_takeover_divider,
+                show_req_kbm,
+                show_req_pad,
+                show_cursor_lock,
+                show_mouse_3d,
+                show_sens_3d,
+                show_release,
+            },
+            takeover_state,
+        )
+    }
+
+    /// The dock's settled size at rest: `p-1.5` and a 1 px border around 40 px buttons, `gap-1.5`,
+    /// dividers of 1 px with `mx-0.5`, dynamic stream/takeover controls, and the 56 px Leave.
+    pub fn size(&self, cx: &App) -> gpui::Size<gpui::Pixels> {
+        let (slots, _) = self.slots(cx);
+        // Outer border (2) + horizontal padding (12) + leading 3 buttons with 2 gaps
+        // + trailing gap, divider, gap, and Leave button.
+        let mut width = (2. * 6. + 2. * 1.) + (3. * BUTTON + 2. * GAP) + (GAP + DIVIDER + GAP + LEAVE);
+        for (shown, item_w) in [
+            (slots.show_mid_divider, DIVIDER),
+            (slots.show_share, BUTTON),
+            (slots.show_audio, BUTTON),
+            (slots.show_stop, BUTTON),
+            (slots.show_annotate, BUTTON),
+            (slots.show_takeover_divider, DIVIDER),
+            (slots.show_req_kbm, BUTTON),
+            (slots.show_req_pad, BUTTON),
+            (slots.show_cursor_lock, BUTTON),
+            (slots.show_mouse_3d, BUTTON),
+            (slots.show_sens_3d, DOCK_SENS_WIDTH),
+            (slots.show_release, BUTTON),
+        ] {
+            if shown {
+                width += GAP + item_w;
+            }
+        }
+        gpui::size(px(width), px(BUTTON + 2. * 6. + 2. * 1.))
+    }
+}
+
+/// The stream-audio button shows ([`stream_audio_button`]'s rule).
+fn streaming_audio_button_shown(cx: &App) -> bool {
+    let model = Model::global(cx);
+    model.live.voice.own_stream.read(cx).is_live()
+        && StreamSettings::of(model.settings.read(cx).get()).share_audio
+        && actions::voice::can_pick_stream_audio_apps()
+}
+
+impl Render for Dock {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::trace("Dock");
+        let model = Model::global(cx).clone();
+        let (muted, deafened, muted_speaking) = {
+            let s = model.live.voice.session.read(cx);
+            (s.muted, s.deafened, s.muted_speaking)
+        };
+        let speak_blocked = decibell_shell::speak_blocked(&model, cx);
+        let show_muted_bubble = self.fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked);
+        decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
+        let me = model.auth.read(cx).uid;
+        let focused = self.focused;
+        let (slots, takeover_state) = self.slots(cx);
+        let DockSlots {
+            streaming,
+            show_share,
+            show_audio,
+            show_stop,
+            show_annotate,
+            show_mid_divider,
+            takeover_mode,
+            show_takeover_divider,
+            show_req_kbm,
+            show_req_pad,
+            show_cursor_lock,
+            show_mouse_3d,
+            show_sens_3d,
+            show_release,
+        } = slots;
+
         let mid_divider_t = motion::transition_flag(window, cx, "voice-dock-mid-divider", show_mid_divider, SLOT_TRANSITION);
         let share_t = motion::transition_flag(window, cx, "voice-dock-share-slot", show_share, SLOT_TRANSITION);
         let audio_t = motion::transition_flag(window, cx, "voice-dock-audio-slot", show_audio, SLOT_TRANSITION);
         let stop_t = motion::transition_flag(window, cx, "voice-dock-stop-slot", show_stop, SLOT_TRANSITION);
+        let annotate_t = motion::transition_flag(window, cx, "voice-dock-annotate-slot", show_annotate, SLOT_TRANSITION);
         let takeover_div_t = motion::transition_flag(window, cx, "voice-dock-takeover-divider", show_takeover_divider, SLOT_TRANSITION);
         let req_kbm_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-kbm", show_req_kbm, SLOT_TRANSITION);
         let req_pad_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-pad", show_req_pad, SLOT_TRANSITION);
@@ -381,6 +447,39 @@ impl Render for Dock {
                 departing_dock_button(IconName::StageEyeOff, Tone::Danger, cx).into_any_element()
             };
             animated_slot(stop_t, BUTTON, btn)
+        }).flatten();
+        let annotate_active = model.live.voice.annotations.read(cx).active;
+        let annotate_slot = (annotate_t > 0.001).then(|| {
+            let btn = if show_annotate {
+                dock_button(
+                    "dock-annotate",
+                    if annotate_active {
+                        "Stop annotating (Esc)"
+                    } else {
+                        "Annotate stream"
+                    },
+                    IconName::SettingsPencil,
+                    if annotate_active { Tone::On } else { Tone::Soft },
+                    false,
+                    cx,
+                    move |_, _, cx| {
+                        let model = Model::global(cx).clone();
+                        let turning_on = !model.live.voice.annotations.read(cx).active;
+                        if turning_on {
+                            actions::takeover::viewer_set_engaged(false, cx);
+                        }
+                        model
+                            .live
+                            .voice
+                            .annotations
+                            .update(cx, |a, cx| a.toggle_active(cx));
+                    },
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::SettingsPencil, Tone::Soft, cx).into_any_element()
+            };
+            animated_slot(annotate_t, BUTTON, btn)
         }).flatten();
 
         let takeover_div_slot = animated_slot(takeover_div_t, DIVIDER, dock_divider(false, cx));
@@ -630,6 +729,7 @@ impl Render for Dock {
             .children(share_slot)
             .children(audio_slot)
             .children(stop_slot)
+            .children(annotate_slot)
             .children(takeover_div_slot)
             .children(req_kbm_slot)
             .children(req_pad_slot)

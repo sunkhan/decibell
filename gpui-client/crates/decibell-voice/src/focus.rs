@@ -19,11 +19,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_common::{NicknameWatch, Watch, display_name, user_name};
+use decibell_model::live::voice::codecs::VideoCodec;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
-use decibell_video::{Fit, StatsSampler, StreamRates, VideoHub, VideoView, Viewer};
+use decibell_video::{Codec, DecodeBackend, DecodePath, Fit, StatsSampler, StreamRates, StreamStats, VideoHub, VideoView, Viewer};
 use gpui::{
     App, ClickEvent, Context, IntoElement, MouseButton, MouseDownEvent, Render, SharedString, Subscription, Task,
     Window, canvas, div, prelude::*, px,
@@ -71,6 +72,7 @@ pub struct FocusView {
     takeover_was_engaged: bool,
     zoom: StreamZoom,
     plugin_hover: crate::plugin_overlay::HoverState,
+    annotations: crate::annotations::AnnotationController,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -104,6 +106,7 @@ impl FocusView {
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&voice.annotations, |_, _, cx| cx.notify()),
             cx.observe(&model.plugins, move |this, _, cx| {
                 this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();
@@ -140,6 +143,7 @@ impl FocusView {
             takeover_was_engaged: false,
             zoom: StreamZoom::new(),
             plugin_hover: crate::plugin_overlay::HoverState::default(),
+            annotations: crate::annotations::AnnotationController::default(),
             _subs: subs,
             _watch: watch,
         };
@@ -506,29 +510,94 @@ pub fn overlay_button(
         .child(Icon::new(icon).size(px(15.)).color(fg))
 }
 
+/// Format the active chroma subsampling for the stream stats overlay.
+fn format_chroma(stats: &StreamStats) -> &'static str {
+    if stats.chroma_444 {
+        "4:4:4"
+    } else if stats.width > 0 {
+        "4:2:0"
+    } else {
+        "—"
+    }
+}
+
+/// Format the local decode path and API (e.g. `"Hardware (D3D11VA)"`,
+/// `"Hardware (Vulkan Video)"`, `"Software (FFmpeg)"`, `"Software (dav1d)"`).
+fn format_decode_path(stats: &StreamStats) -> String {
+    if let Some(backend) = stats.backend {
+        let codec = stats.codec.unwrap_or(Codec::H264);
+        match backend {
+            DecodeBackend::Software => backend.display_name(codec).to_string(),
+            _ => format!("Hardware ({})", backend.display_name(codec)),
+        }
+    } else if let Some(path) = stats.path {
+        match path {
+            DecodePath::Hardware => "Hardware".into(),
+            DecodePath::Software => "Software".into(),
+        }
+    } else {
+        "—".into()
+    }
+}
+
+/// Format the streamer's encode path and API (e.g. `"Hardware (NVENC)"`,
+/// `"Software (SVT-AV1)"`). Prefers the live in-band keyframe tag so remote
+/// viewers see the exact path & API without server changes, falling back to
+/// our own `LiveStream::encoder` label before the first keyframe arrives.
+fn format_encode_path(stats: &StreamStats, own_encoder: Option<&str>, current_codec: VideoCodec) -> String {
+    if let Some(enc) = stats.encode_backend {
+        return enc.display_path().to_string();
+    }
+    if let Some(label) = own_encoder.map(str::trim).filter(|s| !s.is_empty()) {
+        if label.starts_with("NVENC") {
+            return "Hardware (NVENC)".into();
+        }
+        if label.starts_with("AMF") {
+            return "Hardware (AMF)".into();
+        }
+        if label.starts_with("Quick Sync") {
+            return "Hardware (Quick Sync)".into();
+        }
+        if label.starts_with("VAAPI") || label.starts_with("VA-API") {
+            return "Hardware (VA-API)".into();
+        }
+        return label.to_string();
+    }
+    if current_codec == VideoCodec::H264Sw {
+        return "Software".into();
+    }
+    "—".into()
+}
+
 /// `StreamStatsOverlay`: diagnostic stats card over video in the shared obsidian HUD surface.
-/// One row more than the renderer's: how the stream is decoded (hardware / software), and for our
-/// own stream the encoder, which the native client reports (the owner's "report which path is in use").
+/// Shows codec, chroma subsampling (4:4:4 vs 4:2:0), resolution, frame rates, queue/drops,
+/// and both the streamer's encode path/API and our local decode path/API.
 pub fn stats_overlay(info: &StreamInfo, viewer: &Viewer, rates: Option<StreamRates>, encoder: Option<SharedString>, cx: &App) -> impl IntoElement {
     let stats = viewer.stream().stats();
     let theme = cx.theme();
-    let codec = stats.codec.map(|c| c.label()).unwrap_or_else(|| scrim::short_codec(info.current_codec).unwrap_or("—"));
+    let codec = stats
+        .codec
+        .map(|c| c.label())
+        .unwrap_or_else(|| scrim::short_codec(info.current_codec).unwrap_or("—"))
+        .to_string();
+    let chroma = format_chroma(&stats).to_string();
     let resolution = if stats.width > 0 { format!("{}×{}", stats.width, stats.height) } else { "—".into() };
     let rates = rates.unwrap_or_default();
-    let mut rows: Vec<(&str, String, bool)> = vec![
-        ("Codec", codec.to_string(), false),
+    let encode_path = format_encode_path(&stats, encoder.as_deref(), info.current_codec);
+    let decode_path = format_decode_path(&stats);
+    let rows: Vec<(&str, String, bool)> = vec![
+        ("Codec", codec, false),
+        ("Chroma", chroma, false),
         ("Resolution", resolution, false),
         ("Input", format!("{} fps", rates.input_fps.round()), false),
         ("Decode", format!("{} fps", rates.decoded_fps.round()), false),
         ("Queue", stats.queue.to_string(), stats.queue > 3),
         ("Dropped", decibell_model::regional::Regional::get().group(stats.dropped), stats.dropped > 0),
-        ("Path", stats.path.map(|p| p.label().to_string()).unwrap_or_else(|| "—".into()), false),
+        ("Encode path", encode_path, false),
+        ("Decode path", decode_path, false),
     ];
-    if let Some(encoder) = encoder.filter(|e| !e.is_empty()) {
-        rows.push(("Encoder", encoder.to_string(), false));
-    }
     div()
-        .min_w(px(156.))
+        .min_w(px(210.))
         .rounded(px(7.))
         .border_1()
         .border_color(scrim::hud_border())
@@ -724,8 +793,17 @@ impl Render for FocusView {
         };
         let kbm_engaged_now = takeover_kbm && takeover_engaged;
         if kbm_engaged_now {
-            // Remote control uses exact unzoomed stream coordinates.
+            // Remote control uses exact unzoomed stream coordinates and disables annotations.
             self.zoom.reset_immediate();
+            self.annotations.cancel_active(Some(uid), cx);
+            if model.live.voice.annotations.read(cx).active {
+                model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+            }
+        }
+        let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
+        let annotate_active = can_annotate && !kbm_engaged_now && model.live.voice.annotations.read(cx).active;
+        if !annotate_active && (self.annotations.is_dragging() || self.annotations.is_editing_text()) {
+            self.annotations.cancel_active(Some(uid), cx);
         }
         if kbm_engaged_now && !window.is_window_active() {
             window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
@@ -766,6 +844,8 @@ impl Render for FocusView {
         let bounds_for_key = self.bounds.clone();
         let bounds_for_scroll = self.bounds.clone();
         let bounds_for_plugin = self.bounds.clone();
+        let bounds_for_ann_down = self.bounds.clone();
+        let bounds_for_ann_move = self.bounds.clone();
         let model_for_plugin = model.clone();
         let focus_handle = self.focus.clone();
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
@@ -842,11 +922,27 @@ impl Render for FocusView {
             viewport,
             picture_size,
         );
+        let annotation_layer = (!growing && !preview_paused && has_picture)
+            .then(|| {
+                crate::annotations::render_annotation_layer(
+                    uid,
+                    viewport,
+                    picture_size,
+                    &self.zoom,
+                    self.annotations.text_draft(),
+                    cx,
+                )
+            })
+            .flatten();
+        let annotation_toolbar = (!growing && !kbm_engaged_now)
+            .then(|| crate::annotations::render_annotation_toolbar("focus", uid, own, bottom_inset, window, cx))
+            .flatten();
         let plugin_pills = (!growing)
             .then(|| crate::plugin_overlay::render_scrim_pills(&model, cx))
             .unwrap_or_default();
         let has_plugin_pills = !plugin_pills.is_empty();
-        let quality_capsule = scrim::quality_pill(&info, true, cx);
+        let chroma_444 = viewer.stream().stats().chroma_444;
+        let quality_capsule = scrim::quality_pill(&info, true, chroma_444, cx);
         let stats_top = if has_plugin_pills { top_inset + 36. } else { top_inset };
         let theme = cx.theme();
 
@@ -875,7 +971,10 @@ impl Render for FocusView {
                     this.track_focus(&self.focus)
                 }
             })
-            .when(!takeover_kbm && zoomed, |this| {
+            .when(!takeover_kbm && annotate_active && !self.annotations.space_held(), |this| {
+                this.cursor_crosshair()
+            })
+            .when(!takeover_kbm && (!annotate_active || self.annotations.space_held()) && zoomed, |this| {
                 if dragging_zoom { this.cursor_grabbing() } else { this.cursor_grab() }
             })
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
@@ -885,18 +984,26 @@ impl Render for FocusView {
                 }
             })
             // The keyboard's way to the same menu (audit 2, D-7).
-            .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
                 if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                if annotate_active && this.annotations.on_key_down(uid, e, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if decibell_ui::opens_context_menu(&e.keystroke) {
                     cx.stop_propagation();
                     crate::state::open_stream_menu(uid, bounds_for_key.get().center(), cx);
                 }
-            })
+            }))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 cx.stop_propagation();
+                if this.annotations.take_click_suppressed() || annotate_active {
+                    return;
+                }
                 if this.zoom.take_drag_click_suppressed() {
                     return;
                 }
@@ -910,11 +1017,15 @@ impl Render for FocusView {
                     unfocus_to_grid(cx)
                 }
             }))
-            .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
+            .on_key_up(cx.listener(move |this, e: &gpui::KeyUpEvent, _, cx| {
+                if e.keystroke.key == "space" && this.annotations.space_held() {
+                    this.annotations.set_space_held(false);
+                    cx.notify();
+                }
                 if crate::takeover::handle_viewer_key_up(uid, e, cx) {
                     cx.stop_propagation();
                 }
-            })
+            }))
             .on_modifiers_changed(move |e: &gpui::ModifiersChangedEvent, _, cx| {
                 if crate::takeover::handle_viewer_modifiers_changed(uid, e, cx) {
                     cx.stop_propagation();
@@ -926,16 +1037,35 @@ impl Render for FocusView {
                     cx.stop_propagation();
                     return;
                 }
+                if !growing && annotate_active && !preview_paused && has_picture {
+                    let mut inner = bounds_for_ann_down.get();
+                    if !fullscreen {
+                        inner.origin += gpui::point(px(1.), px(1.));
+                        inner.size.width = (inner.size.width - px(2.)).max(px(0.));
+                        inner.size.height = (inner.size.height - px(2.)).max(px(0.));
+                    }
+                    if this.annotations.on_mouse_down(uid, e.position, inner, picture_size, &this.zoom, cx) {
+                        window.focus(&focus_handle, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
                 if !growing && this.zoom.begin_pan(e.position) {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }))
-            .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
                     cx.stop_propagation();
+                    return;
                 }
-            })
+                if !growing && this.zoom.begin_pan(e.position) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), move |e: &MouseDownEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x1.get(), stream_w, stream_h, e, cx) {
                     cx.stop_propagation();
@@ -946,11 +1076,16 @@ impl Render for FocusView {
                     cx.stop_propagation();
                 }
             })
-            .on_mouse_up(MouseButton::Left, move |e: &gpui::MouseUpEvent, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(move |this, e: &gpui::MouseUpEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
                     cx.stop_propagation();
+                    return;
                 }
-            })
+                if this.annotations.on_mouse_up(uid, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(MouseButton::Right, move |e: &gpui::MouseUpEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
                     cx.stop_propagation();
@@ -982,10 +1117,22 @@ impl Render for FocusView {
             }))
             .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                 crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
+                if this.annotations.is_dragging() {
+                    let mut inner = bounds_for_ann_move.get();
+                    if !fullscreen {
+                        inner.origin += gpui::point(px(1.), px(1.));
+                        inner.size.width = (inner.size.width - px(2.)).max(px(0.));
+                        inner.size.height = (inner.size.height - px(2.)).max(px(0.));
+                    }
+                    if this.annotations.on_mouse_move(uid, e.position, inner, picture_size, &this.zoom, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !kbm_engaged_now {
                     this.poke(cx);
                 }
-                let suppressed = growing || kbm_engaged_now || this.zoom.is_dragging() || preview_paused || !has_picture;
+                let suppressed = growing || kbm_engaged_now || annotate_active || this.zoom.is_dragging() || preview_paused || !has_picture;
                 let mut inner = bounds_for_plugin.get();
                 if !fullscreen {
                     inner.origin += gpui::point(px(1.), px(1.));
@@ -1004,8 +1151,11 @@ impl Render for FocusView {
                     cx.notify();
                 }
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered {
+                    if this.annotations.on_mouse_up(uid, cx) {
+                        cx.notify();
+                    }
                     if this.plugin_hover.clear() {
                         cx.notify();
                     }
@@ -1023,6 +1173,7 @@ impl Render for FocusView {
             ))
             .child(record)
             .child(div().size_full().when(!growing, |this| this.child(video_content)))
+            .children(annotation_layer)
             .children(grow_layer)
             .when(preview_paused && !growing, |this| {
                 this.child(scrim::preview_paused(false, cx).when(!fullscreen, |d| d.rounded(radius - px(1.))))
@@ -1043,6 +1194,7 @@ impl Render for FocusView {
             })
             .children(takeover_chip)
             .children(minimap)
+            .children(annotation_toolbar)
             .children((!growing && !kbm_engaged_now && !dragging_zoom && !preview_paused && has_picture)
                 .then(|| crate::plugin_overlay::render_tooltip_card(&self.plugin_hover, viewport, cx))
                 .flatten())
@@ -1242,5 +1394,57 @@ mod tests {
         assert_eq!(gain.set(0), Some(0.0));
         assert_eq!(gain.preview(true), Some(0.0));
         assert_eq!(gain.release(), Some(0.0));
+    }
+
+    #[test]
+    fn stats_overlay_formats_chroma_and_encode_decode_paths() {
+        use super::{format_chroma, format_decode_path, format_encode_path};
+        use decibell_model::live::voice::codecs::VideoCodec;
+        use decibell_video::{Codec, DecodeBackend, DecodePath, EncodeBackend, StreamStats};
+
+        let empty = StreamStats::default();
+        assert_eq!(format_chroma(&empty), "—");
+        assert_eq!(format_decode_path(&empty), "—");
+        assert_eq!(format_encode_path(&empty, None, VideoCodec::H265), "—");
+        assert_eq!(format_encode_path(&empty, None, VideoCodec::H264Sw), "Software");
+        assert_eq!(format_encode_path(&empty, Some("NVENC (NVIDIA)"), VideoCodec::H265), "Hardware (NVENC)");
+        assert_eq!(format_encode_path(&empty, Some("VAAPI (AMD)"), VideoCodec::H265), "Hardware (VA-API)");
+        assert_eq!(format_encode_path(&empty, Some("Software (SVT-AV1)"), VideoCodec::Av1), "Software (SVT-AV1)");
+
+        let crisp_444 = StreamStats {
+            codec: Some(Codec::Hevc),
+            path: Some(DecodePath::Software),
+            backend: Some(DecodeBackend::Software),
+            width: 2560,
+            height: 1440,
+            chroma_444: true,
+            encode_backend: Some(EncodeBackend::Nvenc),
+            ..StreamStats::default()
+        };
+        assert_eq!(format_chroma(&crisp_444), "4:4:4");
+        assert_eq!(format_encode_path(&crisp_444, None, VideoCodec::H265), "Hardware (NVENC)");
+        assert_eq!(format_decode_path(&crisp_444), "Software (FFmpeg)");
+
+        let hw_av1 = StreamStats {
+            codec: Some(Codec::Av1),
+            path: Some(DecodePath::Hardware),
+            backend: Some(DecodeBackend::D3d11va),
+            width: 1920,
+            height: 1080,
+            chroma_444: false,
+            encode_backend: Some(EncodeBackend::SoftwareSvtAv1),
+            ..StreamStats::default()
+        };
+        assert_eq!(format_chroma(&hw_av1), "4:2:0");
+        assert_eq!(format_encode_path(&hw_av1, None, VideoCodec::Av1), "Software (SVT-AV1)");
+        assert_eq!(format_decode_path(&hw_av1), "Hardware (D3D11VA)");
+
+        let sw_av1 = StreamStats {
+            codec: Some(Codec::Av1),
+            path: Some(DecodePath::Software),
+            backend: Some(DecodeBackend::Software),
+            ..hw_av1
+        };
+        assert_eq!(format_decode_path(&sw_av1), "Software (dav1d)");
     }
 }

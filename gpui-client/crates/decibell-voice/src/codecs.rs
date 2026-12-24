@@ -9,7 +9,7 @@
 //! Live views, and can be pinned to a fake answer by tests and screens.
 
 use decibell_model::live::voice::VideoCodec;
-use decibell_model::live::voice::go_live::{StreamResolution, StreamSettings};
+use decibell_model::live::voice::go_live::{StreamPreset, StreamResolution, StreamSettings};
 use decibell_model::{Model, actions};
 use gpui::{App, AppContext as _, Context, Entity, Global};
 
@@ -78,6 +78,22 @@ impl Encoders {
     /// are greyed out.
     pub fn software_only(&self) -> bool {
         !self.caps.is_empty() && self.caps.iter().all(|c| !c.hardware)
+    }
+
+    /// Whether this machine probed a working hardware HEVC 4:4:4 (`rext`) encoder.
+    /// Returns `false` until caps finish loading so unsupported GPUs aren't offered 4:4:4.
+    pub fn supports_chroma_444(&self) -> bool {
+        self.loaded
+            && self
+                .caps
+                .iter()
+                .any(|c| c.codec == VideoCodec::H265 && c.hardware && c.chroma_444)
+    }
+
+    /// Whether this machine can encode `preset` (checks both pixel-rate ceiling and 4:4:4 support).
+    pub fn can_encode_preset(&self, preset: &StreamPreset) -> bool {
+        self.can_encode(preset.resolution, preset.fps)
+            && (!preset.chroma_444 || self.supports_chroma_444())
     }
 
     /// Whether this machine can encode `resolution` at `fps` in any probed codec. "Source" is
@@ -155,6 +171,7 @@ mod tests {
             max_height: 2160,
             max_fps: if hardware { 120 } else { 60 },
             max_pixel_rate: rate,
+            chroma_444: hardware && codec == VideoCodec::H265,
         }
     }
 
@@ -167,12 +184,16 @@ mod tests {
         assert!(e.software_only());
         assert!(!e.can_encode(StreamResolution::P1080, 60), "Smooth");
         assert!(!e.can_encode(StreamResolution::Source, 30), "Sharp (judged at 1440p)");
-        assert!(e.can_encode(StreamResolution::Source, 5), "Slides");
+        assert!(e.can_encode(StreamResolution::Source, 5), "5 fps detail");
+        assert!(!e.supports_chroma_444(), "software SVT-AV1 has no 4:4:4");
         assert!(e.can_encode(StreamResolution::P720, 30), "Data saver");
         assert!(!e.can_encode(StreamResolution::P720, 120), "past the software encoder's fps");
         e.caps.push(cap(VideoCodec::H264Hw, true, 0));
         assert!(!e.software_only());
+        assert!(!e.supports_chroma_444(), "H.264 alone has no HEVC 4:4:4");
         assert!(e.can_encode(StreamResolution::P1080, 120));
+        e.caps.push(cap(VideoCodec::H265, true, 0));
+        assert!(e.supports_chroma_444(), "hardware HEVC with chroma_444 enables 4:4:4");
     }
 
     #[test]

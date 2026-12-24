@@ -113,8 +113,8 @@ fn join_user_menu(cx: &mut gpui::App) {
 
     use decibell_home::menu::{Above, MenuSection, UserMenuExtension, order, register_user_menu};
     use decibell_voice::menus::{
-        MenuKit, user_menu_moderation, user_menu_mute, user_menu_soundboard_mute, user_menu_soundboard_volume,
-        user_menu_volume, watch_user_menu,
+        MenuKit, user_menu_block_annotations, user_menu_moderation, user_menu_mute, user_menu_soundboard_mute,
+        user_menu_soundboard_volume, user_menu_volume, watch_user_menu,
     };
     use gpui::IntoElement as _;
 
@@ -136,6 +136,10 @@ fn join_user_menu(cx: &mut gpui::App) {
                 sections.extend(user_menu_volume(target.uid, target.own, cx).map(|volume| MenuSection::new(Above::Inset, volume)));
                 sections.extend(user_menu_soundboard_mute(target.uid, target.own, cx).map(|mute| MenuSection::new(Above::Rule, mute)));
                 sections.extend(user_menu_soundboard_volume(target.uid, target.own, cx).map(|volume| MenuSection::new(Above::Inset, volume)));
+                sections.extend(
+                    user_menu_block_annotations(target.uid, target.own, cx)
+                        .map(|block| MenuSection::new(Above::Rule, block)),
+                );
                 sections
             }),
         },

@@ -4,6 +4,8 @@
 //! removes them immediately when idle, focused (when `hide_when_focused` is set), manually hidden,
 //! or disabled. Phase 4 plugs the full-output interactive edit canvas into `plan.show_edit_canvas`.
 
+use std::time::{Duration, Instant};
+
 use decibell_core::config::{OverlayPlacement, OverlaySettings, RegisteredGame};
 use decibell_core::hotkeys::Action;
 use decibell_model::Model;
@@ -13,8 +15,12 @@ use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingCh
 use decibell_model::live::{DesktopNotification, OverlayCommand};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
-    OverlayWindowOptions, Pixels, Size, Subscription, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions,
+    OverlayWindowOptions, Pixels, Size, Subscription, Task, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions,
+};
+
+use crate::annotation_overlay::{
+    AnnotationOverlayView, CaptureTarget, resolve_capture_target, should_show_annotation_overlay,
 };
 
 use crate::edit_canvas::EditCanvasView;
@@ -41,6 +47,21 @@ struct ManagedWindow {
     visible: bool,
 }
 
+/// Active streamer desktop annotation overlay window (always click-through and
+/// capture-excluded; exists strictly while streaming with visible marks).
+struct AnnotationWindow {
+    handle: AnyWindowHandle,
+    display_id: DisplayId,
+    last_bounds: Bounds<Pixels>,
+    is_window: bool,
+    source_id: Option<String>,
+    fallback_monitor: Option<String>,
+    last_resolved: Instant,
+}
+
+/// Minimum interval between Windows `window:` bounds re-queries while tracking.
+const ANNOTATION_WINDOW_TRACK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Keeps `OverlayManager` alive for the lifetime of the app session.
 struct OverlayManagerGlobal(#[allow(dead_code)] Entity<OverlayManager>);
 impl gpui::Global for OverlayManagerGlobal {}
@@ -54,6 +75,8 @@ pub struct OverlayManager {
     quick_actions_window: Option<ManagedWindow>,
     stream_window: Option<ManagedWindow>,
     edit_window: Option<ManagedWindow>,
+    annotation_window: Option<AnnotationWindow>,
+    annotation_track_task: Option<Task<()>>,
     saved_cursor_hide_mode: Option<gpui::CursorHideMode>,
     game_watcher: Option<GameWatcher>,
     last_registered_games: Vec<RegisteredGame>,
@@ -91,6 +114,15 @@ impl OverlayManager {
             }));
             subs.push(cx.observe(&model.live.voice.streams, |this: &mut Self, _, cx| {
                 this.reconcile(cx);
+            }));
+            subs.push(cx.observe(&model.live.voice.own_stream, |this: &mut Self, _, cx| {
+                this.reconcile_annotations(cx);
+            }));
+            subs.push(cx.observe(&model.live.voice.watching, |this: &mut Self, _, cx| {
+                this.reconcile_annotations(cx);
+            }));
+            subs.push(cx.observe(&model.live.voice.annotations, |this: &mut Self, _, cx| {
+                this.reconcile_annotations(cx);
             }));
             subs.push(cx.observe(&model.live.calls, |this: &mut Self, _, cx| this.reconcile(cx)));
 
@@ -191,6 +223,8 @@ impl OverlayManager {
                 quick_actions_window: None,
                 stream_window: None,
                 edit_window: None,
+                annotation_window: None,
+                annotation_track_task: None,
                 saved_cursor_hide_mode: None,
                 game_watcher: None,
                 last_registered_games: Vec::new(),
@@ -220,6 +254,7 @@ impl OverlayManager {
         close_window(&mut self.quick_actions_window, cx);
         close_window(&mut self.stream_window, cx);
         close_window(&mut self.edit_window, cx);
+        self.close_annotation_overlay(cx);
         if let Some(model) = cx.try_global::<Model>().cloned() {
             model
                 .live
@@ -376,6 +411,7 @@ impl OverlayManager {
             hide_window(&mut self.notif_window, cx);
             hide_window(&mut self.quick_actions_window, cx);
             hide_window(&mut self.stream_window, cx);
+            self.close_annotation_overlay(cx);
             let runtime = self.runtime.clone();
             let main_window = self.main_window;
             sync_edit_canvas_window(
@@ -491,6 +527,150 @@ impl OverlayManager {
         } else {
             close_window(&mut self.stream_window, cx);
         }
+
+        self.reconcile_annotations(cx);
+    }
+
+    fn close_annotation_overlay(&mut self, cx: &mut App) {
+        self.annotation_track_task = None;
+        if let Some(managed) = self.annotation_window.take() {
+            let _ = managed.handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    /// Reconciles the streamer's transparent, click-through, capture-excluded
+    /// desktop annotation overlay independently from the gaming HUD widgets.
+    fn reconcile_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.main_window.update(cx, |_, _, _| ()).is_err() {
+            self.close_annotation_overlay(cx);
+            return;
+        }
+        let supported = cx.supports_native_overlay();
+        let model = Model::global(cx).clone();
+        let app_settings = model.settings.read(cx).get().clone();
+        let my_uid = model.auth.read(cx).uid;
+        let (own_live, source_id) = {
+            let own = model.live.voice.own_stream.read(cx);
+            (own.is_live(), own.source_id.clone())
+        };
+
+        let has_visible_marks = if own_live && my_uid > 0 {
+            let now = Instant::now();
+            model.live.voice.annotations.update(cx, |a, _| {
+                let _ = a.prune(my_uid, now);
+            });
+            model
+                .live
+                .voice
+                .annotations
+                .read(cx)
+                .board(my_uid)
+                .is_some_and(|b| !b.is_empty() && !b.hidden_locally)
+        } else {
+            false
+        };
+
+        let edit_canvas_open = self.edit_window.as_ref().is_some_and(|w| w.visible);
+        let self_preview_focused = self.runtime.read(cx).main_window_focused
+            && my_uid > 0
+            && model.live.voice.watching.read(cx).focused == Some(my_uid);
+
+        if !should_show_annotation_overlay(
+            supported,
+            app_settings.annotation_overlay_enabled,
+            own_live,
+            has_visible_marks,
+            edit_canvas_open,
+            self_preview_focused,
+        ) {
+            self.close_annotation_overlay(cx);
+            return;
+        }
+
+        let fallback_monitor = app_settings.overlay.monitor.clone();
+        let now = Instant::now();
+        // Fast path: avoid re-querying OS displays/DWM at 30 Hz on every laser tick.
+        if let Some(managed) = self.annotation_window.as_ref()
+            && managed.source_id == source_id
+            && managed.fallback_monitor == fallback_monitor
+            && managed.handle.update(cx, |_, _, _| ()).is_ok()
+        {
+            if !managed.is_window {
+                return;
+            }
+            if now.saturating_duration_since(managed.last_resolved)
+                < Duration::from_millis(80)
+            {
+                return;
+            }
+        }
+
+        let Some(target) = resolve_capture_target(
+            source_id.as_deref(),
+            fallback_monitor.as_deref(),
+            cx,
+        ) else {
+            // Captured window is minimized/hidden/closed: hide the overlay cleanly,
+            // but keep the lightweight window tracker alive if we are still sharing a window
+            // so restoring the window brings the overlay right back.
+            if let Some(managed) = self.annotation_window.take() {
+                let _ = managed.handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            let tracking_window = matches!(
+                source_id
+                    .as_deref()
+                    .and_then(crate::annotation_overlay::parse_source_id),
+                Some(crate::annotation_overlay::SourceTarget::Window(_))
+            );
+            if tracking_window {
+                self.ensure_annotation_track_task(cx);
+            } else {
+                self.annotation_track_task = None;
+            }
+            return;
+        };
+
+        sync_annotation_window(
+            &mut self.annotation_window,
+            target,
+            source_id,
+            fallback_monitor,
+            now,
+            cx,
+        );
+
+        if target.is_window && self.annotation_window.is_some() {
+            self.ensure_annotation_track_task(cx);
+        } else {
+            self.annotation_track_task = None;
+        }
+    }
+
+    fn ensure_annotation_track_task(&mut self, cx: &mut Context<Self>) {
+        if self.annotation_track_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(ANNOTATION_WINDOW_TRACK_INTERVAL)
+                    .await;
+                let keep_going = this
+                    .update(cx, |mgr, cx| {
+                        mgr.reconcile_annotations(cx);
+                        mgr.annotation_track_task.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.annotation_track_task = Some(task);
     }
 }
 
@@ -810,6 +990,114 @@ fn build_overlay_window_options(
         is_resizable: false,
         is_minimizable: false,
         window_background,
+        ..Default::default()
+    }
+}
+
+fn sync_annotation_window(
+    slot: &mut Option<AnnotationWindow>,
+    target: CaptureTarget,
+    source_id: Option<String>,
+    fallback_monitor: Option<String>,
+    now: Instant,
+    cx: &mut App,
+) {
+    if let Some(managed) = slot.as_mut()
+        && managed.display_id == target.display_id
+    {
+        if managed.last_bounds == target.bounds {
+            managed.source_id = source_id;
+            managed.fallback_monitor = fallback_monitor;
+            managed.is_window = target.is_window;
+            managed.last_resolved = now;
+            return;
+        }
+        let ok = managed
+            .handle
+            .update(cx, |_, window, _| {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    window.set_window_bounds(target.bounds);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    window.resize(target.bounds.size);
+                }
+            })
+            .is_ok();
+        if ok {
+            managed.source_id = source_id;
+            managed.fallback_monitor = fallback_monitor;
+            managed.is_window = target.is_window;
+            managed.last_resolved = now;
+            managed.last_bounds = target.bounds;
+            return;
+        }
+        *slot = None;
+    }
+
+    if let Some(old) = slot.take() {
+        let _ = old.handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+
+    let options = build_annotation_window_options(target.display_id, target.bounds);
+    match cx.open_window(options, |_, cx| cx.new(AnnotationOverlayView::new)) {
+        Ok(handle) => {
+            *slot = Some(AnnotationWindow {
+                handle: handle.into(),
+                display_id: target.display_id,
+                last_bounds: target.bounds,
+                is_window: target.is_window,
+                source_id,
+                fallback_monitor,
+                last_resolved: now,
+            });
+        }
+        Err(err) => {
+            log::warn!("[overlay] failed to open annotation overlay: {err:#}");
+        }
+    }
+}
+
+fn build_annotation_window_options(
+    display_id: DisplayId,
+    bounds: Bounds<Pixels>,
+) -> WindowOptions {
+    #[cfg(target_os = "linux")]
+    let layer_shell = {
+        use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+        LayerShellOptions {
+            namespace: "decibell-overlay-annotations".to_string(),
+            layer: Layer::Overlay,
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: Some(gpui::px(-1.0)),
+            exclusive_edge: None,
+            margin: None,
+            keyboard_interactivity: KeyboardInteractivity::None,
+        }
+    };
+
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: Some(display_id),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::Overlay(OverlayWindowOptions {
+            click_through: true,
+            no_activate: true,
+            // Always exclude annotations from screen capture so they never
+            // feedback-loop back into the outgoing stream.
+            exclude_from_capture: true,
+            #[cfg(target_os = "linux")]
+            layer_shell,
+        }),
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     }
 }

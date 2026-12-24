@@ -88,6 +88,7 @@ fn run(r: &Run) -> Result<Output, String> {
         bitrate_kbps: r.bitrate_kbps,
         keyframe_interval_secs: if r.detail { super::bitrate_preset::DETAIL_KEYFRAME_SECS } else { 2 },
         detail: r.detail,
+        chroma_444: false,
         source_size: (src_w, src_h),
     };
     let mut encoder = H264Encoder::open(&r.target, r.codec, &config)?;
@@ -376,6 +377,7 @@ fn software_converts_with_bt709() {
         bitrate_kbps: 2000,
         keyframe_interval_secs: 2,
         detail: false,
+        chroma_444: false,
         source_size: (W, H),
     };
     // Both byte orders: an RGBA capture is converted by the same scaler.

@@ -160,6 +160,8 @@ pub struct LinuxEncoderThreadConfig {
     pub adaptive_bitrate: bool,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
+    /// Unsubsampled 4:4:4 chroma mode (HEVC Range Extensions).
+    pub chroma_444: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
     /// every frame.
     pub local_username: Arc<str>,
@@ -179,12 +181,13 @@ impl LinuxEncoderThread {
             height: cfg.height,
             fps: cfg.fps,
             bitrate_kbps: cfg.bitrate_kbps.get(),
-            keyframe_interval_secs: if cfg.detail {
+            keyframe_interval_secs: if cfg.detail || cfg.chroma_444 {
                 super::bitrate_preset::DETAIL_KEYFRAME_SECS
             } else {
                 KEYFRAME_INTERVAL_SECS
             },
             detail: cfg.detail,
+            chroma_444: cfg.chroma_444,
             source_size: (0, 0),
         };
         // DMA-BUF frames are not consumed (the capture never sends any).
@@ -255,7 +258,7 @@ impl LinuxEncoderThread {
                 if exit == LoopExit::Stopped {
                     let mut frames_sent = 0;
                     for ef in encoder.flush() {
-                        emit_encoded(ef, current.codec as u8, &cfg, stream_start, &mut frames_sent);
+                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, stream_start, &mut frames_sent);
                     }
                 }
             });
@@ -392,12 +395,26 @@ fn open_next(
 /// description prefix) and the renderer self-preview TSFN. Takes the frame:
 /// the preview gets the encoder's own buffer once the wire is done with it.
 fn emit_encoded(
-    ef: EncodedFrame,
+    mut ef: EncodedFrame,
     codec: u8,
+    backend: Backend,
     cfg: &LinuxEncoderThreadConfig,
     stream_start: Instant,
     frames_sent: &mut u32,
 ) {
+    if ef.is_keyframe {
+        let mut tagged = Vec::new();
+        let hevc_lp = codec == 3 && ef.avcc_description.is_some();
+        if super::video_packet::inject_keyframe_encoder_tag(
+            codec,
+            hevc_lp,
+            super::video_packet::EncoderWireTag::from_backend(backend),
+            &ef.data,
+            &mut tagged,
+        ) {
+            ef.data = tagged;
+        }
+    }
 
     // Wire: HEVC(3)/AV1(4) keyframes carry an out-of-band decoder
     // description (hvcC / av1C). Prefix it with the magic tag + BE length
@@ -599,7 +616,7 @@ fn run_encode_loop<E: FrameEncoder>(
                         proven = true;
                         super::encoder_probe::note_working(current.candidate, current.codec);
                     }
-                    emit_encoded(ef, current.codec as u8, cfg, stream_start, &mut frames_sent);
+                    emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, stream_start, &mut frames_sent);
                     next = encoder.receive_pending();
                 }
                 trial_failure = trial_verdict(proven, consecutive_failures, frames_in, cfg.fps, None);
@@ -802,6 +819,7 @@ mod tests {
             bitrate_kbps: 2000,
             keyframe_interval_secs: 2,
             detail: false,
+            chroma_444: false,
             source_size: (width, height),
         }
     }

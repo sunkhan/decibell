@@ -386,10 +386,13 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
                 native_encode: Some(false),
                 include_cursor: None,
                 detail: None,
+                chroma_444: None,
                 audio_mode: None,
                 audio_apps: None,
                 takeover_enabled: None,
                 takeover_friends_only: None,
+                annotations_enabled: None,
+                annotations_friends_only: None,
                 auto_bitrate: Some(false),
             };
             let started = streaming::start_screen_share(args).await.map_err(|e| format!("stream-file: {e}"))?;

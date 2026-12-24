@@ -663,6 +663,8 @@ impl CommunityClient {
                 enforced_codec,
                 takeover_enabled: false,
                 takeover_friends_only: false,
+                annotations_enabled: true,
+                annotations_friends_only: false,
             }),
             None,
         );
@@ -1813,6 +1815,8 @@ impl CommunityClient {
                             watcher_count: s.watcher_count,
                             takeover_enabled: s.takeover_enabled,
                             takeover_friends_only: s.takeover_friends_only,
+                            annotations_enabled: s.annotations_enabled,
+                            annotations_friends_only: s.annotations_friends_only,
                         })
                         .collect();
                     events::emit_stream_presence_updated(
@@ -1857,6 +1861,9 @@ impl CommunityClient {
                 }
                 Some(packet::Payload::StreamPluginData(msg)) => {
                     crate::api::plugin_sideband::handle_inbound_community(&state, msg).await;
+                }
+                Some(packet::Payload::StreamAnnotation(msg)) => {
+                    crate::api::annotations::handle_inbound_community(&state, msg).await;
                 }
                 Some(packet::Payload::SoundboardListRes(resp)) => {
                     let config = resp

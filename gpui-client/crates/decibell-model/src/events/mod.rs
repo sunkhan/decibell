@@ -104,8 +104,14 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             let threshold = std::time::Duration::from_secs(u64::from(p.threshold_seconds));
             model.live.presence.auto_away.update(cx, |a, cx| a.pushed(p.idle, threshold, cx));
         }
-        E::FriendListReceived(p) => todo::m3::friend_list_received(model, &p, cx),
-        E::FriendActionResponded(p) => todo::m3::friend_action_responded(model, &p, cx),
+        E::FriendListReceived(p) => {
+            todo::m3::friend_list_received(model, &p, cx);
+            crate::actions::annotations::enforce_focused_permission(model, cx);
+        }
+        E::FriendActionResponded(p) => {
+            todo::m3::friend_action_responded(model, &p, cx);
+            crate::actions::annotations::enforce_focused_permission(model, cx);
+        }
 
         // ── Members + moderation ──
         E::MemberListReceived(p) => servers::member_list_received(model, &p, cx),
@@ -191,6 +197,8 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::CapsRefreshed => todo::m3::caps_refreshed(model, cx),
         E::TakeoverStateChanged(p) => model.live.voice.takeover.update(cx, |t, cx| t.set(p, cx)),
         E::StreamPluginData(p) => model.plugins.update(cx, |pl, cx| pl.on_inbound_sideband(&p, cx)),
+        E::StreamAnnotation(p) => crate::actions::annotations::on_inbound_annotation(model, &p, cx),
+        E::StreamAnnotationPolicy(p) => crate::actions::annotations::on_inbound_call_policy(model, &p, cx),
 
         // ── DMs ──
         E::DmConversationsReceived(p) => todo::m2::dm_conversations_received(model, p, cx),

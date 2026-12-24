@@ -51,6 +51,16 @@ const PAD_BOTTOM: f32 = 24.;
 
 /// Slide + fade curve for the floating top header and bottom control dock on hover.
 const CHROME_TRANSITION: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+/// Horizontal inset (`left_4` / `right_4`) of the floating bottom dock bar.
+const DOCK_BAR_INSET: f32 = 16.;
+/// Hard minimum gap between the main voice dock and the right utility island (matches `gap_3`).
+const DOCK_MIN_GAP: f32 = 12.;
+/// Breathing room threshold at which the main dock glides left so it never crowds the utility island.
+const DOCK_SHIFT_GAP: f32 = 16.;
+/// Extra width required before gliding back to center, preventing flicker near the breakpoint.
+const DOCK_SHIFT_HYSTERESIS: f32 = 24.;
+/// Smooth horizontal glide when the main dock shifts left to clear the utility island and back.
+const DOCK_ALIGN_TRANSITION: Transition = Transition::new(300, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 /// Smooth shrink animation when unfocusing a stream back into the grid.
 const UNFOCUS_DURATION: Duration = Duration::from_millis(260);
 const UNFOCUS_EASE: CubicBezier = CubicBezier::new(0.22, 1.0, 0.36, 1.0);
@@ -99,6 +109,13 @@ pub struct VoicePane {
     /// Window-space origin of `#voice-pane`, so in-tree unfocus animations align pixel-exact
     /// beneath the floating header and bottom control dock.
     pane_origin: Rc<Cell<Option<gpui::Point<Pixels>>>>,
+    /// Last laid-out width of `#voice-pane` (measured across all modes, including focused streams,
+    /// so the bottom dock shifts left gracefully when narrow and returns to center when wide).
+    pane_width: Rc<Cell<f32>>,
+    /// Whether the main bottom dock is currently left-aligned to avoid colliding with the right
+    /// utility island (updated with hysteresis once `pane_width` has been measured).
+    dock_align_left: bool,
+    dock_align_seeded: bool,
     /// Last laid-out window bounds of the stage `body` area (seeded into newly mounted `FocusView`
     /// instances so tile-focus zoom starts immediately with zero flash).
     body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -193,6 +210,9 @@ impl VoicePane {
             _subs: subs,
             measured: Rc::new(Cell::new((0., 0.))),
             pane_origin: Rc::new(Cell::new(None)),
+            pane_width: Rc::new(Cell::new(0.)),
+            dock_align_left: false,
+            dock_align_seeded: false,
             body_bounds: Rc::new(Cell::new(None)),
             size: (0., 0.),
             shown: Shown {
@@ -627,9 +647,19 @@ impl Render for VoicePane {
         .size_full();
 
         let pane_origin_cell = self.pane_origin.clone();
+        let pane_width_cell = self.pane_width.clone();
+        let this_for_width = cx.entity().downgrade();
         let pane_origin_probe = canvas(
-            move |bounds, _, _| {
+            move |bounds, window, cx| {
                 pane_origin_cell.set(Some(bounds.origin));
+                let w = f32::from(bounds.size.width).floor().max(0.);
+                if (pane_width_cell.get() - w).abs() >= 1. {
+                    pane_width_cell.set(w);
+                    let this = this_for_width.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                }
             },
             |_, _, _, _| {},
         )
@@ -802,9 +832,10 @@ impl Render for VoicePane {
                 )
                 .into_any_element(),
         };
-        // Floating bottom control bar: main voice dock centered, plus a matching bottom-right
-        // utility island (fullscreen toggle always visible, plus smoothly extending stream volume
-        // slider whenever a stream with audio is focused).
+        // Floating bottom control bar: main voice dock centered (gliding smoothly to the left when
+        // the pane is too narrow to keep it clear of the right utility island), plus a matching
+        // bottom-right utility island (fullscreen toggle always visible, plus smoothly extending
+        // stream volume slider whenever a stream with audio is focused).
         let show_volume = s.focused.is_some_and(|uid| {
             let model = Model::global(cx);
             let me = model.auth.read(cx).uid;
@@ -824,14 +855,41 @@ impl Render for VoicePane {
             uid != me && has_audio
         });
         let vol_slot_t = motion::transition_flag(window, cx, "voice-utility-volume-slot", show_volume, SLOT_TRANSITION);
+        // Utility island base (40 px fullscreen button + 12 px padding + 2 px border = 54 px).
+        // VolumeControl (40 + 10 + 84 + 10 + 36 + 6 = 186) + gap (6) + divider (5) + gap (6) = 203 px.
+        const UTILITY_BASE_W: f32 = 40. + 2. * 6. + 2. * 1.;
+        const VOL_SLOT_W: f32 = 203.;
+        let vol_slot_w = if vol_slot_t > 0.001 {
+            if vol_slot_t >= 0.999 { VOL_SLOT_W } else { VOL_SLOT_W * vol_slot_t }
+        } else {
+            0.
+        };
+        let current_util_w = UTILITY_BASE_W + vol_slot_w;
+        let target_util_w = UTILITY_BASE_W + if show_volume { VOL_SLOT_W } else { 0. };
+        let target_dock_w = f32::from(self.dock.read(cx).size(cx).width);
+        let fs_bounds = s.fullscreen.then(|| decibell_ui::visible_window_bounds(window, cx));
+        let pane_w = fs_bounds
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or_else(|| self.pane_width.get());
+        let bar_w = (pane_w - 2. * DOCK_BAR_INSET).max(0.);
+        let align_left_t = if pane_w > 0. {
+            self.dock_align_left = resolve_dock_align_left(
+                self.dock_align_left,
+                self.dock_align_seeded,
+                bar_w,
+                target_dock_w,
+                target_util_w,
+            );
+            self.dock_align_seeded = true;
+            motion::transition_flag(window, cx, "voice-dock-align-left", self.dock_align_left, DOCK_ALIGN_TRANSITION)
+        } else {
+            0.
+        };
         let utility_dock = {
-            // VolumeControl (40 + 10 + 84 + 10 + 36 + 6 = 186) + gap (6) + divider (5) + gap (6) = 203 px.
-            const VOL_SLOT_W: f32 = 203.;
             let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
             let theme = cx.theme();
             let vol_slot = (vol_slot_t > 0.001).then(|| {
                 let settled = vol_slot_t >= 0.999;
-                let width = if settled { VOL_SLOT_W } else { VOL_SLOT_W * vol_slot_t };
                 let opacity = if settled { 1. } else { ((vol_slot_t - 0.14) / 0.86).clamp(0., 1.) };
                 let mut vc = VolumeControl::new("focus-volume", volume).dock_style(true);
                 if show_volume {
@@ -850,7 +908,7 @@ impl Render for VoicePane {
                     .items_center()
                     .justify_end()
                     .h_10()
-                    .w(px(width))
+                    .w(px(vol_slot_w))
                     .when(!settled, |this| this.overflow_hidden())
                     .child(
                         div()
@@ -893,18 +951,12 @@ impl Render for VoicePane {
         };
         let dock = (chrome_t > 0.).then(|| {
             let bottom_y = 16. - 28. * (1. - chrome_t);
-            div()
+            dock_bar_row(bar_w, target_dock_w, current_util_w, align_left_t, self.dock.clone(), utility_dock)
                 .absolute()
                 .left_4()
                 .right_4()
                 .bottom(px(bottom_y))
-                .flex()
-                .items_center()
-                .gap_3()
                 .opacity(chrome_t)
-                .child(div().flex_1().min_w_0())
-                .child(div().flex_none().child(self.dock.clone()))
-                .child(div().flex_1().min_w_0().flex().justify_end().child(utility_dock))
         });
         let takeover_banner = crate::takeover::host_banner(cx);
         let pane_bg = if s.fullscreen && s.focused.is_some() { black(1.) } else { bg };
@@ -936,12 +988,11 @@ impl Render for VoicePane {
             .children(unfocus_el)
             .children(header)
             .children(dock);
-        if s.fullscreen {
+        if let Some(bounds) = fs_bounds {
             // Discord-style voice fullscreen: the whole voice view (alone, grid, or focused
             // stream, plus floating header & docks) covers the entire window above the shell
             // chrome (layer 1), while popovers (2), context menus (4), tooltips (1+5), incoming
             // calls (7), modals (10), and toasts (1000) still paint cleanly above it.
-            let bounds = decibell_ui::visible_window_bounds(window, cx);
             return div()
                 .size_full()
                 .child(decibell_ui::layer(
@@ -1180,6 +1231,60 @@ impl VoicePane {
     }
 }
 
+/// Whether the main bottom dock should glide to the left edge to avoid crowding or overlapping the
+/// right utility island. Uses hysteresis once seeded so resizing near the breakpoint never flickers.
+fn resolve_dock_align_left(current: bool, seeded: bool, bar_w: f32, dock_w: f32, util_w: f32) -> bool {
+    let shift_threshold = dock_w + 2. * (util_w + DOCK_SHIFT_GAP);
+    if !seeded {
+        return bar_w < shift_threshold;
+    }
+    if current {
+        bar_w < shift_threshold + DOCK_SHIFT_HYSTERESIS
+    } else {
+        bar_w < shift_threshold
+    }
+}
+
+/// Flex row hosting the main voice dock and the right-pinned utility island.
+///
+/// `align_left_t = 0` centers `main_dock` across the full bar (using `current_util_w` to mirror the
+/// right island with zero frame lag as slots animate); `align_left_t = 1` pins `main_dock` to the
+/// left edge. Mapping `s = p / (2 - p)` for `p = 1 - align_left_t` moves `main_dock` linearly along
+/// the eased curve while keeping both flex-grow weights `>= 1` and letting the left spacer shrink
+/// down to 0 so the two islands never overlap even during sudden resizes.
+fn dock_bar_row(
+    bar_w: f32,
+    target_dock_w: f32,
+    current_util_w: f32,
+    align_left_t: f32,
+    main_dock: impl IntoElement,
+    utility_dock: impl IntoElement,
+) -> gpui::Div {
+    let min_gap = if bar_w > 0. {
+        (bar_w - target_dock_w - current_util_w).clamp(0., DOCK_MIN_GAP)
+    } else {
+        DOCK_MIN_GAP
+    };
+    let center_weight = (1. - align_left_t).clamp(0., 1.);
+    if center_weight <= 0.001 {
+        div()
+            .flex()
+            .items_center()
+            .child(div().flex_none().child(main_dock))
+            .child(div().flex_grow_1().flex_shrink_0().flex_basis(px(0.)).min_w(px(min_gap)))
+            .child(utility_dock)
+    } else {
+        let s = center_weight / (2. - center_weight);
+        div()
+            .flex()
+            .items_center()
+            .child(div().flex_grow_1().flex_shrink_1().flex_basis(px(current_util_w * s)).min_w_0())
+            .child(div().flex_none().child(main_dock))
+            .child(div().flex_grow(1. / s).flex_shrink_0().flex_basis(px(0.)).min_w(px(min_gap)))
+            .child(utility_dock)
+    }
+}
+
 /// Rows of at most `cols` tiles, each centred, `gap-3` both ways.
 pub fn rows(tiles: Vec<AnyElement>, cols: usize) -> impl IntoElement {
     let cols = cols.max(1);
@@ -1361,5 +1466,133 @@ mod badge_tests {
         let (label, title) = badge_words(&state(VoiceE2eePhase::Quarantine, ""), name);
         assert_eq!((label, title.as_ref()), ("Unverified member", "Not sending: u42, u43 could not be verified"));
         assert_eq!(badge_words(&state(VoiceE2eePhase::Failed, ""), name), ("Encryption failed", "Leave and rejoin the channel".into()));
+    }
+}
+
+#[cfg(test)]
+mod dock_bar_tests {
+    use super::*;
+
+    #[test]
+    fn align_left_switches_with_hysteresis() {
+        let dock_w = 425.;
+        let util_w = 257.;
+        // Shift threshold = 425 + 2 * (257 + 16) = 971.
+        assert!(resolve_dock_align_left(false, false, 970., dock_w, util_w));
+        assert!(!resolve_dock_align_left(false, false, 971., dock_w, util_w));
+        // Once left-aligned, stays left until bar_w >= 971 + 24 = 995.
+        assert!(resolve_dock_align_left(true, true, 975., dock_w, util_w));
+        assert!(resolve_dock_align_left(true, true, 994., dock_w, util_w));
+        assert!(!resolve_dock_align_left(true, true, 995., dock_w, util_w));
+        // Once centered, stays centered until bar_w < 971.
+        assert!(!resolve_dock_align_left(false, true, 971., dock_w, util_w));
+        assert!(resolve_dock_align_left(false, true, 970., dock_w, util_w));
+    }
+
+    struct DockBarProbe {
+        bar_w: f32,
+        dock_w: f32,
+        util_w: f32,
+        align_left_t: f32,
+        main_bounds: Rc<Cell<Bounds<Pixels>>>,
+        util_bounds: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for DockBarProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let main_cell = self.main_bounds.clone();
+            let util_cell = self.util_bounds.clone();
+            let main_dock = div()
+                .relative()
+                .flex_none()
+                .w(px(self.dock_w))
+                .h(px(54.))
+                .child(
+                    canvas(move |b, _, _| main_cell.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                );
+            let utility_dock = div()
+                .relative()
+                .flex_none()
+                .w(px(self.util_w))
+                .h(px(54.))
+                .child(
+                    canvas(move |b, _, _| util_cell.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                );
+            dock_bar_row(self.bar_w, self.dock_w, self.util_w, self.align_left_t, main_dock, utility_dock)
+                .w(px(self.bar_w))
+                .h(px(54.))
+        }
+    }
+
+    #[gpui::test]
+    fn dock_bar_centers_slides_left_and_never_overlaps(cx: &mut gpui::TestAppContext) {
+        let main_bounds = Rc::new(Cell::new(Bounds::default()));
+        let util_bounds = Rc::new(Cell::new(Bounds::default()));
+        let (view, cx) = cx.add_window_view(|_, _| DockBarProbe {
+            bar_w: 1100.,
+            dock_w: 425.,
+            util_w: 257.,
+            align_left_t: 0.,
+            main_bounds: main_bounds.clone(),
+            util_bounds: util_bounds.clone(),
+        });
+        cx.run_until_parked();
+
+        // 1. Wide bar, centered: main dock sits at exact center (1100 - 425) / 2 = 337.5.
+        let m = main_bounds.get();
+        let u = util_bounds.get();
+        assert!((f32::from(m.left()) - 337.5).abs() <= 1., "expected centered at 337.5, got {:?}", m);
+        assert!((f32::from(u.right()) - 1100.).abs() <= 1., "expected right-pinned at 1100, got {:?}", u);
+
+        // 2. Wide bar, mid-transition (align_left_t = 0.5): main dock sits halfway to left (168.75).
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.align_left_t = 0.5;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let m = main_bounds.get();
+        let u = util_bounds.get();
+        assert!((f32::from(m.left()) - 168.75).abs() <= 1., "expected mid-slide at 168.75, got {:?}", m);
+        assert!((f32::from(u.right()) - 1100.).abs() <= 1., "expected right-pinned at 1100, got {:?}", u);
+
+        // 3. Narrow bar, left-aligned (align_left_t = 1.0): main dock flush left, utility flush right.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bar_w = 880.;
+                v.align_left_t = 1.;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let m = main_bounds.get();
+        let u = util_bounds.get();
+        assert!(f32::from(m.left()).abs() <= 1., "expected flush left, got {:?}", m);
+        assert!((f32::from(u.right()) - 880.).abs() <= 1., "expected right-pinned at 880, got {:?}", u);
+        assert!(f32::from(m.right()) + DOCK_MIN_GAP <= f32::from(u.left()), "expected clear gap: {:?} vs {:?}", m, u);
+
+        // 4. Sudden narrow bar while still at align_left_t = 0.0: hard flex guard prevents overlap.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.bar_w = 820.;
+                v.align_left_t = 0.;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let m = main_bounds.get();
+        let u = util_bounds.get();
+        assert!(
+            f32::from(m.right()) + DOCK_MIN_GAP <= f32::from(u.left()) + 0.5,
+            "islands must never overlap: main={:?} util={:?}",
+            m,
+            u
+        );
+        assert!((f32::from(u.right()) - 820.).abs() <= 1., "expected right-pinned at 820, got {:?}", u);
     }
 }

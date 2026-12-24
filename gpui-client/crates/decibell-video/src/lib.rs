@@ -102,7 +102,7 @@ pub(crate) mod surface {
     };
 }
 
-pub use codec::{Codec, CodecSupport, DecodeBackend, DecodePath, SkippedBackend};
+pub use codec::{Codec, CodecSupport, DecodeBackend, DecodePath, EncodeBackend, SkippedBackend};
 #[cfg(feature = "core")]
 pub use core_glue::{POOL_BUFFER_BYTES, POOL_BUFFERS, POOLED_STREAMS, enable_frame_pool};
 pub use decode::{LumaRow, barcode, wide_chroma_depth};

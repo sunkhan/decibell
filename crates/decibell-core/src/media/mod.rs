@@ -1216,6 +1216,7 @@ impl VideoEngine {
         total_kbps: u32,
         auto_bitrate: bool,
         detail: bool,
+        chroma_444: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
         self.sender.set_frame_rate(fps);
@@ -1226,10 +1227,11 @@ impl VideoEngine {
         for (i, choice) in choices.iter().enumerate() {
             // The software encoder may take over inside the thread when it
             // comes later in the list (its size limits are checked there
-            // against the size this attempt encodes at).
-            let software_later = choices[i + 1..]
-                .iter()
-                .any(|c| c.candidate.backend == encoder_backend::Backend::Software);
+            // against the size this attempt encodes at). Never for 4:4:4.
+            let software_later = !chroma_444
+                && choices[i + 1..]
+                    .iter()
+                    .any(|c| c.candidate.backend == encoder_backend::Backend::Software);
             match self.start_windows_on(
                 &target,
                 choice,
@@ -1241,10 +1243,16 @@ impl VideoEngine {
                 initial_codec,
                 auto_bitrate,
                 detail,
+                chroma_444,
                 include_cursor,
             ) {
                 Ok((w, h, eff_total_kbps)) => {
-                    log::info!("[stream] encoding {:?} with {}", choice.codec, choice.label);
+                    log::info!(
+                        "[stream] encoding {:?}{} with {}",
+                        choice.codec,
+                        if chroma_444 { " 4:4:4" } else { "" },
+                        choice.label
+                    );
                     let started = encoder_backend::StartedEncoder {
                         codec: choice.codec,
                         backend: choice.candidate.backend,
@@ -1258,7 +1266,9 @@ impl VideoEngine {
                     errors.push(format!("{}: {why}", choice.label));
                 }
                 Err(WinStartError::Encoder(e)) => {
-                    encoder_probe::note_failed(choice.candidate, choice.codec, &e);
+                    if !chroma_444 {
+                        encoder_probe::note_failed(choice.candidate, choice.codec, &e);
+                    }
                     errors.push(format!("{}: {e}", choice.label));
                 }
             }
@@ -1282,6 +1292,7 @@ impl VideoEngine {
         initial_codec: u8,
         auto_bitrate: bool,
         detail: bool,
+        chroma_444: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, u32), WinStartError> {
         let encoder_name = choice.encoder_name.as_str();
@@ -1364,6 +1375,7 @@ impl VideoEngine {
             initial_codec,
             choice.codec as u8,
             requested_total_kbps,
+            chroma_444,
         );
         self.sender.set_total_bitrate(eff_total_kbps);
         let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
@@ -1392,6 +1404,7 @@ impl VideoEngine {
                 bitrate_kbps: picture_kbps,
                 adaptive_bitrate: auto_bitrate,
                 detail,
+                chroma_444,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
                 thumbnail_tx: thumb_tx,
@@ -1479,6 +1492,7 @@ impl VideoEngine {
         total_kbps: u32,
         auto_bitrate: bool,
         detail: bool,
+        chroma_444: bool,
         include_cursor: bool,
         couple_remote_desktop: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
@@ -1532,6 +1546,7 @@ impl VideoEngine {
             initial_codec,
             initial_codec,
             total_kbps,
+            chroma_444,
         );
         self.sender.set_total_bitrate(eff_total_kbps);
         let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
@@ -1550,6 +1565,7 @@ impl VideoEngine {
                 bitrate_kbps: picture_kbps,
                 adaptive_bitrate: auto_bitrate,
                 detail,
+                chroma_444,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
                 thumbnail_tx: thumb_tx,
@@ -1661,6 +1677,7 @@ fn resolve_stream_bitrate_kbps(
     initial_codec: u8,
     actual_codec: u8,
     requested_total_kbps: u32,
+    chroma_444: bool,
 ) -> u32 {
     if !auto_bitrate {
         return requested_total_kbps;
@@ -1668,10 +1685,23 @@ fn resolve_stream_bitrate_kbps(
     if orig_w != 0 && orig_h != 0 && actual_codec == initial_codec {
         return requested_total_kbps;
     }
-    let non_saver_initial =
-        video_pipeline::optimal_stream_bitrate_kbps(orig_w, orig_h, fps, initial_codec, false);
+    let non_saver_initial = video_pipeline::optimal_stream_bitrate_kbps_with_chroma(
+        orig_w,
+        orig_h,
+        fps,
+        initial_codec,
+        false,
+        chroma_444,
+    );
     let saver = requested_total_kbps < (non_saver_initial * 85) / 100;
-    video_pipeline::optimal_stream_bitrate_kbps(enc_w, enc_h, fps, actual_codec, saver)
+    video_pipeline::optimal_stream_bitrate_kbps_with_chroma(
+        enc_w,
+        enc_h,
+        fps,
+        actual_codec,
+        saver,
+        chroma_444,
+    )
 }
 
 /// AudioStreamEngine — owns the share-audio capture + encode + send

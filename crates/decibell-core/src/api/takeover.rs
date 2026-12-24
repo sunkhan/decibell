@@ -105,6 +105,7 @@ async fn send_signal_async(sig: OutboundSignal) {
                             to_uid: ac.peer_uid,
                             takeover: Some(proto_sig),
                             plugin_data: None,
+                            annotation: None,
                         }),
                         s.token.as_deref(),
                     );

@@ -1793,14 +1793,13 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     cx.log("Smooth was chosen and is greyed: Data saver chosen as the dialog opened");
     // Open Stream settings sub-view to adjust presets and Advanced controls.
     click_probe(&cx, "go-live-open-settings").await?;
-    wait_probe(&cx, "preset:slides").await?;
-    // Slides and Data saver encode in software: they switch.
-    for preset in ["slides", "saver"] {
-        click_probe(&cx, &format!("preset:{preset}")).await?;
-        let p = preset.to_string();
-        wait_for(&cx, Duration::from_secs(3), &format!("the {preset} preset"), move |cx| settings(cx).preset().is_some_and(|x| x.id == p)).await?;
-        cx.log(format_args!("{preset}: switched"));
-    }
+    wait_probe(&cx, "preset:crisp444").await?;
+    // Crisp 4:4:4 requires hardware HEVC 4:4:4: greyed on software-only caps, click changes nothing.
+    click_probe(&cx, "preset:crisp444").await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    let now = cx.update(|_, cx| settings(cx))?;
+    ensure!(now.preset().map(|p| p.id) == Some("saver"), "Crisp 4:4:4 switched although software has no 4:4:4");
+    cx.log("crisp444: greyed out (software-only caps), the click did nothing");
     // Smooth (1080p60) is past the software ceiling: greyed, a click changes nothing.
     click_probe(&cx, "preset:smooth").await?;
     cx.sleep(Duration::from_millis(300)).await;
@@ -3594,6 +3593,7 @@ fn software_caps() -> Vec<crate::codecs::EncoderCap> {
         max_height: 2160,
         max_fps: 60,
         max_pixel_rate: 1920 * 1080 * 30,
+        chroma_444: false,
     }]
 }
 
@@ -3607,6 +3607,7 @@ fn hardware_caps() -> Vec<crate::codecs::EncoderCap> {
         max_height: 2160,
         max_fps: 120,
         max_pixel_rate: 0,
+        chroma_444: false,
     }]
 }
 

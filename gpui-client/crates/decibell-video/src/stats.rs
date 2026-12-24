@@ -9,10 +9,10 @@
 
 use std::io::Write as _;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::codec::{Codec, DecodeBackend, DecodePath};
+use crate::codec::{Codec, DecodeBackend, DecodePath, EncodeBackend};
 
 const RELAXED: Ordering = Ordering::Relaxed;
 
@@ -141,6 +141,10 @@ pub(crate) struct Counters {
     pub bytes: AtomicU64,
     width: AtomicU32,
     height: AtomicU32,
+    /// True when the active stream is rendering full-resolution 4:4:4 chroma.
+    chroma_444: AtomicBool,
+    /// `EncodeBackend::wire_tag()` parsed from keyframes; 0 = unknown.
+    encode_backend: AtomicU8,
     /// `Codec::index() + 1`; 0: none yet.
     codec: AtomicU32,
     /// `DecodeBackend::index() + 1`; 0: no decoder.
@@ -177,6 +181,8 @@ impl Counters {
             bytes: AtomicU64::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            chroma_444: AtomicBool::new(false),
+            encode_backend: AtomicU8::new(0),
             codec: AtomicU32::new(0),
             backend: AtomicU32::new(0),
             fallback_reason: parking_lot::Mutex::new(None),
@@ -220,6 +226,15 @@ impl Counters {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width.load(RELAXED), self.height.load(RELAXED))
+    }
+
+    pub fn set_chroma_444(&self, chroma_444: bool) {
+        self.chroma_444.store(chroma_444, RELAXED);
+    }
+
+    pub fn set_encode_backend(&self, backend: Option<EncodeBackend>) {
+        self.encode_backend
+            .store(backend.map_or(0, EncodeBackend::wire_tag), RELAXED);
     }
 
     /// A frame left the queue for the decoder. Returns its serial (the tag its picture is
@@ -296,6 +311,8 @@ impl Counters {
             fallback_reason: self.fallback_reason.lock().clone(),
             width: self.width.load(RELAXED),
             height: self.height.load(RELAXED),
+            chroma_444: self.chroma_444.load(RELAXED),
+            encode_backend: EncodeBackend::from_wire_tag(self.encode_backend.load(RELAXED)),
             received: self.received.load(RELAXED),
             unwatched: self.unwatched.load(RELAXED),
             dropped: self.shed.load(RELAXED) + self.no_slot.load(RELAXED),
@@ -383,6 +400,11 @@ pub struct StreamStats {
     /// The picture's size (not the coded size).
     pub width: u32,
     pub height: u32,
+    /// True when the active stream is carrying unsubsampled 4:4:4 chroma.
+    pub chroma_444: bool,
+    /// Streamer's encoder backend parsed from keyframe metadata (None for
+    /// older clients or before the first keyframe arrives).
+    pub encode_backend: Option<EncodeBackend>,
     /// Frames that arrived while the stream was displayed.
     pub received: u64,
     /// Frames that arrived while nobody displayed it (ignored).

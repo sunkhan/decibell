@@ -325,6 +325,8 @@ pub const NATIVE_STREAM_FAILED: &str = "native_stream_failed";
 pub const CAPS_REFRESHED: &str = "caps_refreshed";
 pub const TAKEOVER_STATE_CHANGED: &str = "takeover_state_changed";
 pub const STREAM_PLUGIN_DATA: &str = "stream_plugin_data";
+pub const STREAM_ANNOTATION: &str = "stream_annotation";
+pub const STREAM_ANNOTATION_POLICY: &str = "stream_annotation_policy";
 pub const DM_CONVERSATIONS_RECEIVED: &str = "dm_conversations_received";
 pub const DM_HISTORY_RECEIVED: &str = "dm_history_received";
 /// Another device of ours read a DM conversation (DM_READ_SYNC).
@@ -1916,6 +1918,12 @@ pub struct StreamInfoPayload {
     /// True when the streamer only accepts takeover requests from accepted friends.
     #[serde(default)]
     pub takeover_friends_only: bool,
+    /// True when the streamer allows viewers to draw live annotations.
+    #[serde(default)]
+    pub annotations_enabled: bool,
+    /// True when only accepted friends may annotate this stream.
+    #[serde(default)]
+    pub annotations_friends_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2386,6 +2394,10 @@ pub struct CallStreamMetaPayload {
     pub takeover_enabled: bool,
     #[serde(default)]
     pub takeover_friends_only: bool,
+    #[serde(default)]
+    pub annotations_enabled: bool,
+    #[serde(default)]
+    pub annotations_friends_only: bool,
 }
 
 /// Mirror of proto `CallSignal` as the renderer sees it. `kind` is the
@@ -2794,6 +2806,30 @@ pub struct StreamPluginDataPayload {
 
 pub fn emit_stream_plugin_data(p: StreamPluginDataPayload) {
     emit(CoreEvent::StreamPluginData(p));
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamAnnotationPayload {
+    pub from_uid: i64,
+    pub stream_owner_uid: i64,
+    pub body: Vec<u8>,
+}
+
+pub fn emit_stream_annotation(p: StreamAnnotationPayload) {
+    emit(CoreEvent::StreamAnnotation(p));
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamAnnotationPolicyPayload {
+    pub owner_uid: i64,
+    pub enabled: bool,
+    pub friends_only: bool,
+}
+
+pub fn emit_stream_annotation_policy(p: StreamAnnotationPolicyPayload) {
+    emit(CoreEvent::StreamAnnotationPolicy(p));
 }
 
 // ── Community Soundboards ─────────────────────────────────────────

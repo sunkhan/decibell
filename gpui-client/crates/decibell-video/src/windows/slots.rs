@@ -132,6 +132,8 @@ fn view(
 pub(crate) struct SlotRing {
     /// The picture's size.
     pub size: (u32, u32),
+    /// Full-resolution `(width, height)` chroma plane (4:4:4); false for 4:2:0 half-size.
+    pub chroma_full: bool,
     slots: Vec<Slot>,
     device: Arc<GpuDevice>,
 }
@@ -144,6 +146,7 @@ impl SlotRing {
         height: u32,
         color: SurfaceColor,
         nv12: bool,
+        chroma_full: bool,
     ) -> DecodeResult<Self> {
         if width == 0 || height == 0 {
             return Err(DecodeError::decoder("the decoder returned an empty picture"));
@@ -187,11 +190,16 @@ impl SlotRing {
                     bind,
                     0,
                 )?;
+                let (chroma_width, chroma_height) = if chroma_full {
+                    (width, height)
+                } else {
+                    (width.div_ceil(2), height.div_ceil(2))
+                };
                 let chroma_texture = texture(
                     device,
                     DXGI_FORMAT_R8G8_UNORM,
-                    width.div_ceil(2),
-                    height.div_ceil(2),
+                    chroma_width,
+                    chroma_height,
                     D3D11_USAGE_DEFAULT,
                     bind,
                     0,
@@ -226,6 +234,7 @@ impl SlotRing {
         }
         Ok(Self {
             size: (width, height),
+            chroma_full,
             slots,
             device: device.clone(),
         })

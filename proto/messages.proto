@@ -390,6 +390,9 @@ message Packet {
     SOUNDBOARD_PLAY_REQ           = 236;  // client→community (in voice, USE_SOUNDBOARD + SPEAK)
     SOUNDBOARD_PLAY_EVENT         = 237;  // community→connected voice members
     SOUNDBOARD_PLAY_REJECTED      = 238;  // community→requester
+    // Live stream annotations: bidirectional E2EE overlay strokes/laser/notes
+    // between an active streamer and their current watchers (never persisted).
+    STREAM_ANNOTATION             = 239;  // participant↔community↔stream participants
   }
 
   Type type = 1;
@@ -669,6 +672,7 @@ message Packet {
     SoundboardPlayRequest         soundboard_play_req           = 236;
     SoundboardPlayEvent           soundboard_play_event         = 237;
     SoundboardPlayRejected        soundboard_play_rejected      = 238;
+    StreamAnnotation              stream_annotation             = 239;
   }
 }
 
@@ -1671,6 +1675,10 @@ message VideoStreamInfo {
   // True when the streamer only accepts takeover requests from accepted friends.
   // Defaults to false on older servers/clients.
   bool takeover_friends_only = 12;
+  // True when the streamer allows viewers to draw live annotations on this stream.
+  bool annotations_enabled = 13;
+  // True when only accepted friends may annotate this stream.
+  bool annotations_friends_only = 14;
 }
 
 message StreamPresenceUpdate {
@@ -1696,6 +1704,10 @@ message StartStreamRequest {
   bool takeover_enabled = 9;
   // True when the streamer only allows takeover requests from accepted friends.
   bool takeover_friends_only = 10;
+  // True when the streamer allows viewers to draw live annotations on this stream.
+  bool annotations_enabled = 11;
+  // True when only accepted friends may annotate this stream.
+  bool annotations_friends_only = 12;
 }
 
 message StopStreamRequest {
@@ -2896,6 +2908,8 @@ message CallStreamMeta {
   bool has_audio = 5;
   bool takeover_enabled = 6;
   bool takeover_friends_only = 7;
+  bool annotations_enabled = 8;
+  bool annotations_friends_only = 9;
 }
 
 // Remote game takeover (docs/superpowers/specs/2026-12-13-remote-game-takeover-design.md).
@@ -2939,6 +2953,20 @@ message StreamPluginData {
   bytes  sealed_payload = 5;  // E2EE ciphertext (<= 16384 bytes)
 }
 
+// Bidirectional E2EE live stream annotation relay (never persisted).
+// Relayed between an active streamer and their current watchers (voice channel)
+// or between peers in a DM call.
+message StreamAnnotation {
+  int64  from_uid         = 1;  // server-stamped; clients never trust sender value
+  int64  stream_owner_uid = 2;  // stream owner in community voice (0 in DM calls)
+  int64  target_uid       = 3;  // 0 = broadcast to stream participants; >0 = unicast (streamer->watcher)
+  uint64 seq              = 4;  // monotonic per-sender sequence number (AEAD nonce/AAD)
+  bytes  sealed_payload   = 5;  // E2EE ciphertext (<= 16384 bytes; may be empty on policy-only update)
+  bool   policy_update    = 6;  // streamer toggled annotations_enabled / annotations_friends_only mid-stream
+  bool   enabled          = 7;  // policy_update: new annotations_enabled flag
+  bool   friends_only     = 8;  // policy_update: new annotations_friends_only flag
+}
+
 message CallSignal {
   enum Kind {
     INVITE = 0;        // caller→callee: pub_key + candidates
@@ -2959,6 +2987,7 @@ message CallSignal {
     DECLINED_ELSEWHERE = 12;
     TAKEOVER = 13;     // either side in an answered call: remote game takeover control
     PLUGIN_DATA = 14;  // streamer→peer in an answered call: opaque stream plugin sideband
+    ANNOTATION = 15;   // either side in an answered call: E2EE live stream annotation
   }
   Kind kind = 1;
   string call_id = 2;                     // caller-minted UUID
@@ -2982,6 +3011,7 @@ message CallSignal {
   int64 to_uid = 12;                      // routes the signal; `to` is read only on an INVITE to a typed name
   TakeoverSignal takeover = 13;           // TAKEOVER only
   StreamPluginData plugin_data = 14;      // PLUGIN_DATA only
+  StreamAnnotation annotation = 15;       // ANNOTATION only
 }
 
 // --- End-to-end encrypted DMs ---

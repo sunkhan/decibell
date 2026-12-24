@@ -39,6 +39,7 @@ const MAX_CACHED_OUTPUT_VIEWS: usize = 16;
 pub struct VideoProcessor {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    base_context: ID3D11DeviceContext,
     /// ID3D11Multithread of the immediate context. Held (Enter/Leave,
     /// re-entrant) across view creation + Blt so the immediate-context
     /// sequence is atomic w.r.t. the encoder runtime's own threads.
@@ -46,6 +47,10 @@ pub struct VideoProcessor {
     out_w: u32,
     out_h: u32,
     fps: u32,
+    /// True when the destination pool texture is full-range sRGB BGRA (e.g.
+    /// `hevc_nvenc` 4:4:4 with `rgb_mode=yuv444`) rather than studio YCbCr
+    /// (`NV12` / `AYUV`).
+    output_rgb: bool,
     /// Built on the first frame and rebuilt when the input size changes.
     state: Option<ProcessorState>,
 }
@@ -85,9 +90,21 @@ impl Drop for MultithreadGuard {
 }
 
 impl VideoProcessor {
-    /// `out_w`×`out_h` is the encode size (the NV12 pool texture size).
+    /// `out_w`×`out_h` is the encode size (the NV12 / AYUV pool texture size).
     /// The input side is configured from the first source texture.
     pub fn new(device: &ID3D11Device, out_w: u32, out_h: u32, fps: u32) -> Result<Self, String> {
+        Self::new_with_rgb(device, out_w, out_h, fps, false)
+    }
+
+    /// Same as [`Self::new`], with `output_rgb = true` when writing scaled
+    /// full-range BGRA textures for `hevc_nvenc` 4:4:4.
+    pub fn new_with_rgb(
+        device: &ID3D11Device,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        output_rgb: bool,
+    ) -> Result<Self, String> {
         unsafe {
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -112,10 +129,12 @@ impl VideoProcessor {
             Ok(VideoProcessor {
                 video_device,
                 video_context,
+                base_context,
                 multithread,
                 out_w,
                 out_h,
                 fps: fps.max(1),
+                output_rgb,
                 state: None,
             })
         }
@@ -218,10 +237,9 @@ impl VideoProcessor {
             };
             vc.VideoProcessorSetOutputBackgroundColor(&processor, false, &black as *const D3D11_VIDEO_COLOR);
 
-            // Explicit color spaces for correct BGRA→NV12 conversion.
-            // WGC delivers BGRA/sRGB; the encoder expects studio-range
-            // YCbCr (Rec.709). Setting these prevents washed-out colour
-            // shifts that some Intel/AMD drivers produce by default.
+            // Explicit color spaces for correct BGRA→NV12/AYUV conversion (or
+            // full-range BGRA→BGRA scaling when `output_rgb` is set).
+            // WGC delivers BGRA/sRGB; YCbCr targets expect studio-range Rec.709.
             if let Ok(vc1) = vc.cast::<ID3D11VideoContext1>() {
                 vc1.VideoProcessorSetStreamColorSpace1(
                     &processor,
@@ -230,7 +248,11 @@ impl VideoProcessor {
                 );
                 vc1.VideoProcessorSetOutputColorSpace1(
                     &processor,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    if self.output_rgb {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    },
                 );
             }
 
@@ -257,7 +279,51 @@ impl VideoProcessor {
         Ok(())
     }
 
-    /// Blit a BGRA source texture into a caller-provided NV12 destination
+    /// Fast path for `output_rgb` (`hevc_nvenc` 4:4:4): when the captured BGRA
+    /// texture already matches the pool texture's size and format, issue a
+    /// single GPU `CopySubresourceRegion` instead of a VideoProcessor blit.
+    /// Falls back to [`Self::blit_into`] whenever scaling or color conversion
+    /// is needed.
+    pub fn copy_or_blit_into(
+        &mut self,
+        bgra_texture: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+    ) -> Result<(), String> {
+        if self.output_rgb {
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { bgra_texture.GetDesc(&mut src_desc) };
+            if src_desc.Width == self.out_w
+                && src_desc.Height == self.out_h
+                && src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            {
+                let _lock = MultithreadGuard::enter(self.multithread.clone());
+                let region = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: self.out_w,
+                    bottom: self.out_h,
+                    back: 1,
+                };
+                unsafe {
+                    self.base_context.CopySubresourceRegion(
+                        dst,
+                        0,
+                        0,
+                        0,
+                        0,
+                        bgra_texture,
+                        0,
+                        Some(&region),
+                    );
+                }
+                return Ok(());
+            }
+        }
+        self.blit_into(bgra_texture, dst)
+    }
+
+    /// Blit a BGRA source texture into a caller-provided destination texture
     /// (an FFmpeg hw_frames_ctx pool texture, recycled across frames).
     pub fn blit_into(
         &mut self,

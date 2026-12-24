@@ -127,7 +127,7 @@ fn unescape_rbsp(nal_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_hevc_hvcc(annexb_extradata: &[u8]) -> Option<Vec<u8>> {
+fn build_hevc_hvcc(annexb_extradata: &[u8], chroma_444: bool) -> Option<Vec<u8>> {
     let nals = parse_annexb_nals_hevc(annexb_extradata);
     let vps: Vec<&[u8]> = nals.iter().filter(|(t, _)| *t == 32).map(|(_, d)| *d).collect();
     let sps: Vec<&[u8]> = nals.iter().filter(|(t, _)| *t == 33).map(|(_, d)| *d).collect();
@@ -172,7 +172,7 @@ fn build_hevc_hvcc(annexb_extradata: &[u8]) -> Option<Vec<u8>> {
     hvcc.push(level_idc);
     hvcc.extend_from_slice(&[0xF0, 0x00]);        // reserved(4)=1111, min_spatial_segmentation_idc=0
     hvcc.push(0xFC);                              // reserved(6)=111111, parallelismType=0
-    hvcc.push(0xFD);                              // reserved(6)=111111, chroma_format_idc=1 (4:2:0)
+    hvcc.push(if chroma_444 { 0xFF } else { 0xFD }); // reserved(6)=111111, chroma_format_idc=3 (4:4:4) or 1 (4:2:0)
     hvcc.push(0xF8);                              // reserved(5)=11111, bit_depth_luma_minus8=0
     hvcc.push(0xF8);                              // reserved(5)=11111, bit_depth_chroma_minus8=0
     hvcc.extend_from_slice(&[0x00, 0x00]);        // avgFrameRate=0
@@ -580,6 +580,8 @@ pub struct EncoderConfig {
     pub keyframe_interval_secs: u32,
     /// A 5 fps stream: the encoder's quality preset (bitrate_preset::detail_opts).
     pub detail: bool,
+    /// Unsubsampled 4:4:4 chroma mode (HEVC Range Extensions).
+    pub chroma_444: bool,
     /// The capture's frame size when it is known before the first frame
     /// (0×0 otherwise): VAAPI sizes its upload surfaces for it up front
     /// instead of rebuilding its conversion on the first frame.
@@ -656,6 +658,16 @@ impl H264Encoder {
         if !matches!(backend, Backend::Nvenc | Backend::Vaapi | Backend::Software) {
             return Err(format!("{} is not a Linux backend", backend.id()));
         }
+        if config.chroma_444
+            && (target_codec != crate::media::caps::CodecKind::H265
+                || !matches!(backend, Backend::Nvenc | Backend::Vaapi))
+        {
+            return Err(format!(
+                "{} {:?} does not support hardware HEVC 4:4:4",
+                backend.id(),
+                target_codec
+            ));
+        }
         let codec = ffmpeg_next::encoder::find_by_name(codec_name)
             .ok_or_else(|| format!("{codec_name} is not in this FFmpeg build"))?;
         let fps = config.fps.max(1);
@@ -679,6 +691,7 @@ impl H264Encoder {
                 src_w,
                 src_h,
                 fps,
+                config.chroma_444,
             )?)
         } else {
             None
@@ -816,6 +829,11 @@ impl H264Encoder {
             }
             if config.detail {
                 for (k, v) in super::bitrate_preset::detail_opts(codec_name) {
+                    opts.set(k, v);
+                }
+            }
+            if config.chroma_444 {
+                for (k, v) in super::bitrate_preset::chroma_444_opts(codec_name) {
                     opts.set(k, v);
                 }
             }
@@ -1470,7 +1488,7 @@ impl H264Encoder {
                     // keyframe. Build hvcC from those NALs directly — same
                     // builder we'd otherwise call on extradata, just pointed
                     // at the keyframe bitstream.
-                    let built = build_hevc_hvcc(&raw_data);
+                    let built = build_hevc_hvcc(&raw_data, self.config.chroma_444);
                     if built.is_some() {
                         log::info!("[encoder] hvcC built from keyframe ({} bytes from {} bytes annex-B)",
                                   built.as_ref().unwrap().len(), raw_data.len());
@@ -1604,6 +1622,7 @@ mod tests {
             bitrate_kbps: 1000,
             keyframe_interval_secs: 2,
             detail: false,
+            chroma_444: false,
             source_size: (320, 180),
         };
         if let Ok(enc) = H264Encoder::open(
@@ -1655,6 +1674,7 @@ mod tests {
             bitrate_kbps: 10_000,
             keyframe_interval_secs: 2,
             detail: false,
+            chroma_444: false,
             source_size: (1920, 1080),
         };
         let mut enc = match H264Encoder::open(&EncoderTarget { backend: Backend::Nvenc, render_node: None }, CodecKind::H264Hw, &cfg) {
@@ -1801,7 +1821,7 @@ mod tests {
         use crate::media::caps::CodecKind;
         const W: u32 = 640;
         const H: u32 = 360;
-        let cfg = EncoderConfig { width: W, height: H, fps: 30, bitrate_kbps: 4000, keyframe_interval_secs: 2, detail: false, source_size: (0, 0) };
+        let cfg = EncoderConfig { width: W, height: H, fps: 30, bitrate_kbps: 4000, keyframe_interval_secs: 2, detail: false, chroma_444: false, source_size: (0, 0) };
         for (label, is_bgra, src_w, src_h) in [
             ("bgra", true, W, H),
             ("rgba", false, W, H),

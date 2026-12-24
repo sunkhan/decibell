@@ -2,6 +2,7 @@
 //! do them (`handleLogin`, `openServer`, `refetchRoster`, …). Plain functions over
 //! `&mut App`; each names the renderer code it ports.
 
+pub mod annotations;
 pub mod auth;
 pub mod calls;
 pub mod chat;

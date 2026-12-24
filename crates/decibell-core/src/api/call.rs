@@ -93,6 +93,8 @@ pub struct CallStreamMetaArg {
     pub has_audio: bool,
     pub takeover_enabled: Option<bool>,
     pub takeover_friends_only: Option<bool>,
+    pub annotations_enabled: Option<bool>,
+    pub annotations_friends_only: Option<bool>,
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
@@ -142,6 +144,8 @@ pub async fn send_call_signal(args: SendCallSignalArgs) -> Result<(), CoreError>
             has_audio: m.has_audio,
             takeover_enabled: m.takeover_enabled.unwrap_or(false),
             takeover_friends_only: m.takeover_friends_only.unwrap_or(false),
+            annotations_enabled: m.annotations_enabled.unwrap_or(false),
+            annotations_friends_only: m.annotations_friends_only.unwrap_or(false),
         });
 
         let state_arc = state::shared();
@@ -187,6 +191,7 @@ pub async fn send_call_signal(args: SendCallSignalArgs) -> Result<(), CoreError>
                     to_uid: args.to_uid,
                     takeover: None,
                     plugin_data: None,
+                    annotation: None,
                 }),
                 token.as_deref(),
             );

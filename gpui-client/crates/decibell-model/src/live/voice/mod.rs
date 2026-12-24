@@ -22,6 +22,7 @@
 //! | `stream_audio_apps` ([`StreamAudioApps`]) | a refresh that found a change | on change | — |
 //! | `codecs` ([`CodecCaps`]) | a probe, a toggle | on change | — |
 
+pub mod annotations;
 pub mod codecs;
 pub mod devices;
 pub mod gain;
@@ -37,6 +38,9 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Entity};
 
+pub use annotations::{
+    AnnotationItem, AnnotationShape, AnnotationTool, Annotations, StreamAnnotationBoard,
+};
 pub use codecs::{CodecCap, CodecCaps, DecodeReport, DecoderInfo, EncoderCap, SkippedDecoder, VideoCodec};
 pub use devices::{AudioDevices, StreamAudioApps};
 pub use rosters::{VoiceKey, VoiceRosters, VoiceUserState};
@@ -64,6 +68,7 @@ pub struct Voice {
     pub stream_audio_apps: Entity<StreamAudioApps>,
     pub codecs: Entity<CodecCaps>,
     pub takeover: Entity<Takeover>,
+    pub annotations: Entity<Annotations>,
 }
 
 impl Voice {
@@ -87,6 +92,7 @@ impl Voice {
             stream_audio_apps: cx.new(|_| StreamAudioApps::new(Rc::new(crate::actions::voice::list_stream_audio_apps))),
             codecs: cx.new(|_| CodecCaps::default()),
             takeover: cx.new(|_| Takeover::default()),
+            annotations: cx.new(|_| Annotations::default()),
         }
     }
 }

@@ -1134,13 +1134,40 @@ fn decode_one(
         let _ = held.release.recv_timeout(Duration::from_secs(60));
     }
 
+    // Parse Decibell's in-band keyframe encoder metadata (if sent by the
+    // streamer) so viewers can inspect the remote encode path & API with zero
+    // server changes.
+    if keyframe && !stream.target.reorder() {
+        counters.set_encode_backend(crate::packet::extract_encoder_tag(codec, packet.bytes()));
+    }
+
+    // For live HEVC keyframes, detect unsubsampled 4:4:4 (RExt) directly from
+    // the hvcC description or inline SPS before opening any decoder. Switching
+    // between 4:2:0 and 4:4:4 (or switching away from HEVC) reopens the
+    // appropriate decoder without poisoning Selector::skip for 4:2:0.
+    let chroma_switched = if keyframe && !stream.target.reorder() {
+        let is_444 = codec == Codec::Hevc
+            && crate::packet::is_hevc_444(packet.bytes(), description.as_deref());
+        let was_wide = stream.target.wide_chroma();
+        if is_444 != was_wide {
+            stream.target.wide_chroma.store(is_444, RELAXED);
+            stream.denied.store(0, RELAXED);
+            counters.set_chroma_444(is_444);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     // A new codec, or a keyframe with a new configuration record, needs a new decoder (the
     // renderer's reconfigure).
     let new_description = keyframe
         && description
             .as_deref()
             .is_some_and(|bytes| bytes != decoding.description.as_slice());
-    if decoding.decoder.is_none() || decoding.codec != Some(codec) || new_description {
+    if decoding.decoder.is_none() || decoding.codec != Some(codec) || new_description || chroma_switched {
         if !keyframe {
             // A decoder can only start on a keyframe.
             let shed = 1 + stream.queue.gate();
@@ -1272,9 +1299,9 @@ fn open_decoder(
             continue;
         }
         if backend.path() == DecodePath::Hardware && stream.target.wide_chroma() {
-            // A 4:2:2 / 4:4:4 file: every hardware path hands pictures over in 4:2:0 slots, and
-            // the software decoder brings the chroma to 4:2:0 itself (`decode::ChromaDown`).
-            // Given up for this file only: the decoder may well take the codec's 4:2:0 streams.
+            // A 4:2:2 / 4:4:4 stream or file: hardware decoders hand over 4:2:0 slots only, so
+            // software decodes it (preserving full-res 4:4:4 chroma for 4:4:4 streams).
+            // Given up for this stream only: the decoder still takes the codec's 4:2:0 streams.
             let reason = "4:2:2 and 4:4:4 pictures are decoded in software (the hardware decoders hand over 4:2:0 only)";
             gave_up(hub, stream, decoding, backend, reason.into());
             last_reason = Some(format!("{}: {reason}", backend.label()));
@@ -1313,8 +1340,11 @@ fn open_decoder(
             }
             Err(error) if error.failure == Failure::DeviceLost => return Err(error),
             Err(error) => {
-                // A 10-bit file's failure says nothing about the codec's 8-bit streams.
-                if !stream.target.deep() && hub.selector.skip(codec, backend, &error.message) {
+                // A 10-bit or 4:4:4 stream's failure says nothing about the codec's 8-bit 4:2:0 streams.
+                if !stream.target.deep()
+                    && !stream.target.wide_chroma()
+                    && hub.selector.skip(codec, backend, &error.message)
+                {
                     hub.probed_answer_is_stale();
                 }
                 counters.errors.fetch_add(1, RELAXED);
@@ -1382,6 +1412,7 @@ fn failed(
             stream.denied.fetch_or(1 << backend.index(), RELAXED);
             if pictures < FIRST_FRAMES
                 && !stream.target.deep()
+                && !stream.target.wide_chroma()
                 && let Some(codec) = codec
                 && hub.selector.skip(codec, backend, &error.message)
             {

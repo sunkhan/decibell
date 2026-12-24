@@ -191,6 +191,7 @@ pub async fn shutdown() -> Result<(), CoreError> {
                         to_uid: ac.peer_uid,
                         takeover: None,
                         plugin_data: None,
+                        annotation: None,
                     }),
                     s.token.as_deref(),
                 );

@@ -200,6 +200,7 @@ pub fn disconnect(model: &Model, cx: &mut App) {
     voice.participants.update(cx, |p, cx| p.clear(cx));
     voice.speaking.update(cx, |s, cx| s.reset(None, cx));
     voice.watching.update(cx, |w, cx| w.reset(cx));
+    voice.annotations.update(cx, |a, cx| a.clear_all(cx));
     voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
     voice.streams.update(cx, |s, cx| s.clear_call(cx));
     voice.rosters.update(cx, |r, _| r.clear_capabilities());
@@ -1151,16 +1152,26 @@ fn start_watching(model: &Model, uid: Uid, cx: &mut App) -> bool {
     if !model.live.voice.watching.read(cx).is_watching(uid) {
         if uid != model.auth.read(cx).uid {
             let name = model.name_of(uid, &SharedString::default(), cx).to_string();
-            fire(
-                "watch_stream",
-                api::streaming::watch_stream(api::streaming::WatchStreamArgs {
+            let model_sync = model.clone();
+            cx.spawn(async move |cx| {
+                let res = core(api::streaming::watch_stream(api::streaming::WatchStreamArgs {
                     server_id: key.0.wire(),
                     channel_id: key.1.to_string(),
                     target_uid: uid,
                     target_username: Some(name),
-                }),
-                cx,
-            );
+                }))
+                .await;
+                if let Err(e) = res {
+                    log::error!("watch_stream: {e}");
+                } else {
+                    let _ = cx.update(|cx| {
+                        if model_sync.live.voice.watching.read(cx).is_watching(uid) {
+                            super::annotations::request_sync(uid, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         model.live.voice.watching.update(cx, |w, cx| w.add(uid, cx));
     }
@@ -1278,6 +1289,8 @@ pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
         );
     }
     model.live.voice.watching.update(cx, |w, cx| w.remove(uid, cx));
+    let focused = model.live.voice.watching.read(cx).focused;
+    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(uid, focused, cx));
 }
 
 /// A view started drawing `uid`'s stream: the first one switches the core's frame sink
@@ -1530,10 +1543,13 @@ fn launch_screen_share(
         native_encode: Some(true),
         include_cursor: Some(st.include_cursor),
         detail: Some(st.detail()),
+        chroma_444: Some(st.chroma_444),
         audio_mode: Some(st.audio_mode.as_setting().to_string()),
         audio_apps: Some(audio_apps),
         takeover_enabled: Some(model.settings.read(cx).get().allow_remote_control),
         takeover_friends_only: Some(model.settings.read(cx).get().remote_control_friends_only),
+        annotations_enabled: Some(model.settings.read(cx).get().allow_stream_annotations),
+        annotations_friends_only: Some(model.settings.read(cx).get().stream_annotations_friends_only),
         auto_bitrate: Some(st.auto_bitrate),
     };
     let fps = st.fps;
@@ -1593,6 +1609,8 @@ pub fn stop_stream(cx: &mut App) {
     let me = model.auth.read(cx).uid;
     if me > 0 {
         model.live.voice.watching.update(cx, |w, cx| w.remove(me, cx));
+        let focused = model.live.voice.watching.read(cx).focused;
+        model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(me, focused, cx));
     }
     super::calls::announce_stream_stop(&model, cx);
 }
@@ -1683,6 +1701,7 @@ async fn probe_encoders(force: bool) -> Result<Vec<EncoderCap>, UiError> {
             backend: c.backend.into(),
             label: c.label.into(),
             max_pixel_rate: c.max_pixel_rate,
+            chroma_444: c.chroma_444,
         })
         .collect())
 }

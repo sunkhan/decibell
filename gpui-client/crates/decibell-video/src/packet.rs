@@ -272,6 +272,286 @@ impl From<Vec<u8>> for Packet {
     }
 }
 
+/// 16-byte UUID matching `decibell_core::media::video_packet::ENCODER_TAG_UUID`.
+const ENCODER_TAG_UUID: [u8; 16] = *b"DECIBELL-ENC-V1!";
+
+/// Extract the streamer's [`crate::codec::EncodeBackend`] from Decibell's
+/// in-band keyframe metadata (H.264 SEI before VCL, HEVC Suffix SEI at the
+/// end, or AV1 `OBU_METADATA` ITU-T T.35 after `OBU_SEQUENCE_HEADER`).
+/// Runs on keyframes only, in O(1) time with zero allocations.
+pub(crate) fn extract_encoder_tag(
+    codec: crate::codec::Codec,
+    data: &[u8],
+) -> Option<crate::codec::EncodeBackend> {
+    use crate::codec::{Codec, EncodeBackend};
+    match codec {
+        Codec::H264 => {
+            // Walk Annex B NALs up to the first VCL slice (types 1..=5).
+            let mut i = 0;
+            let len = data.len();
+            while i + 4 <= len {
+                let nal_start = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    i + 3
+                } else if i + 5 <= len
+                    && data[i] == 0
+                    && data[i + 1] == 0
+                    && data[i + 2] == 0
+                    && data[i + 3] == 1
+                {
+                    i + 4
+                } else {
+                    i += 1;
+                    continue;
+                };
+                if nal_start >= len {
+                    break;
+                }
+                let nal_type = data[nal_start] & 0x1F;
+                if (1..=5).contains(&nal_type) {
+                    break;
+                }
+                // SEI: nal_hdr(0x06), payloadType(0x05), payloadSize(0x11), UUID(16), tag(1), 0x80
+                if nal_type == 6
+                    && nal_start + 21 <= len
+                    && data[nal_start + 1] == 0x05
+                    && data[nal_start + 2] == 0x11
+                    && data[nal_start + 3..nal_start + 19] == ENCODER_TAG_UUID
+                    && data[nal_start + 20] == 0x80
+                {
+                    return EncodeBackend::from_wire_tag(data[nal_start + 19]);
+                }
+                i = nal_start + 1;
+            }
+            None
+        }
+        Codec::Hevc => {
+            // Suffix SEI (nal_unit_type = 40 -> 0x50, 0x01) is appended at the
+            // end of the keyframe with either a 4-byte Annex B start code or
+            // a 4-byte BE HVCC length (22 = 0x16).
+            if data.len() < 26 {
+                return None;
+            }
+            let tail = &data[data.len() - 26..];
+            let valid_prefix =
+                tail[0..4] == [0x00, 0x00, 0x00, 0x01] || tail[0..4] == 22u32.to_be_bytes();
+            if valid_prefix
+                && tail[4] == 0x50
+                && tail[5] == 0x01
+                && tail[6] == 0x05
+                && tail[7] == 0x11
+                && tail[8..24] == ENCODER_TAG_UUID
+                && tail[25] == 0x80
+            {
+                return EncodeBackend::from_wire_tag(tail[24]);
+            }
+            None
+        }
+        Codec::Av1 => {
+            // Walk leading OBUs (TD, SEQ_HDR, METADATA) until the first frame OBU.
+            let mut i = 0;
+            while i < data.len() {
+                let header = data[i];
+                let obu_type = (header >> 3) & 0x0F;
+                let has_ext = (header & 0x04) != 0;
+                let has_size = (header & 0x02) != 0;
+                i += 1 + has_ext as usize;
+                if !has_size {
+                    break;
+                }
+                let (mut size, mut shift) = (0usize, 0u32);
+                loop {
+                    let &b = data.get(i)?;
+                    i += 1;
+                    size |= ((b & 0x7F) as usize) << shift;
+                    shift += 7;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    if shift > 28 {
+                        return None;
+                    }
+                }
+                let end = i.checked_add(size)?;
+                if end > data.len() {
+                    break;
+                }
+                // OBU_METADATA (type 5): metadata_type(4), country_code(0xB5), UUID(16), tag(1), 0x80
+                if obu_type == 5
+                    && size == 20
+                    && data[i] == 0x04
+                    && data[i + 1] == 0xB5
+                    && data[i + 2..i + 18] == ENCODER_TAG_UUID
+                    && data[i + 19] == 0x80
+                {
+                    return EncodeBackend::from_wire_tag(data[i + 18]);
+                }
+                if obu_type == 3 || obu_type == 6 {
+                    // OBU_FRAME_HEADER or OBU_FRAME: metadata always precedes frames.
+                    break;
+                }
+                i = end;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Inspect an HEVC keyframe's `hvcC` configuration record or inline SPS NAL
+/// (Annex B or 4-byte length-prefixed HVCC) to detect unsubsampled 4:4:4
+/// (`chroma_format_idc == 3`). Used before opening a decoder so 4:4:4 streams
+/// route directly to the full-res software path without poisoning the hardware
+/// decoder selector for ordinary 4:2:0 HEVC streams.
+pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
+    // Fast path: ISO/IEC 14496-15 §8.3.3.1.2 HEVCDecoderConfigurationRecord.
+    // Byte 16 is `reserved(6) | chromaFormat(2)`; 3 = 4:4:4.
+    if let Some(desc) = description {
+        if desc.len() >= 17 && desc[0] == 1 {
+            return (desc[16] & 0x03) == 3;
+        }
+    }
+    // Bitstream path: scan Annex B start codes first, then 4-byte length-prefixed NALs.
+    if let Some(sps) = find_hevc_sps_annexb(data).or_else(|| find_hevc_sps_hvcc(data)) {
+        return hevc_sps_chroma_format_idc(sps) == Some(3);
+    }
+    false
+}
+
+fn find_hevc_sps_annexb(data: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    let len = data.len();
+    while i + 4 <= len {
+        let start = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            Some(i + 3)
+        } else if i + 5 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            Some(i + 4)
+        } else {
+            None
+        };
+        if let Some(nal_start) = start {
+            if nal_start + 2 <= len {
+                let nal_type = (data[nal_start] >> 1) & 0x3F;
+                let mut end = nal_start + 2;
+                while end + 3 <= len {
+                    if data[end] == 0 && data[end + 1] == 0 && (data[end + 2] == 1 || (end + 4 <= len && data[end + 2] == 0 && data[end + 3] == 1)) {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end + 3 > len {
+                    end = len;
+                }
+                if nal_type == 33 {
+                    return Some(&data[nal_start..end]);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_hevc_sps_hvcc(data: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let nal_len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        i += 4;
+        if nal_len < 2 || i + nal_len > data.len() {
+            return None;
+        }
+        let nal_type = (data[i] >> 1) & 0x3F;
+        if nal_type == 33 {
+            return Some(&data[i..i + nal_len]);
+        }
+        i += nal_len;
+    }
+    None
+}
+
+/// Parse `chroma_format_idc` from an HEVC SPS NAL unit (including its 2-byte
+/// NAL header) per ITU-T H.265 §7.3.2.2.1 & §7.3.3.
+fn hevc_sps_chroma_format_idc(nal: &[u8]) -> Option<u32> {
+    if nal.len() < 16 {
+        return None;
+    }
+    // Unescape RBSP (strip 0x03 emulation prevention bytes) up to 128 bytes
+    // — far more than needed to reach chroma_format_idc even with 7 sublayers.
+    let mut rbsp = [0u8; 128];
+    let mut rbsp_len = 0usize;
+    let mut zeros = 0u8;
+    for &b in &nal[2..] {
+        if rbsp_len == rbsp.len() {
+            break;
+        }
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp[rbsp_len] = b;
+        rbsp_len += 1;
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    let bytes = &rbsp[..rbsp_len];
+    let mut bit = 0usize;
+    let read_bits = |bit: &mut usize, n: usize| -> Option<u32> {
+        if *bit + n > bytes.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            let byte = bytes[*bit / 8];
+            let shift = 7 - (*bit % 8);
+            val = (val << 1) | ((byte >> shift) as u32 & 1);
+            *bit += 1;
+        }
+        Some(val)
+    };
+    let read_ue = |bit: &mut usize| -> Option<u32> {
+        let mut leading_zeros = 0usize;
+        while read_bits(bit, 1)? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let rest = read_bits(bit, leading_zeros)?;
+        Some(((1u32 << leading_zeros) - 1).checked_add(rest)?)
+    };
+
+    let _vps_id = read_bits(&mut bit, 4)?;
+    let max_sub_layers_minus1 = read_bits(&mut bit, 3)? as usize;
+    let _temporal_nesting = read_bits(&mut bit, 1)?;
+    // profile_tier_level(1, max_sub_layers_minus1): 12 fixed general bytes.
+    if bit + 96 > bytes.len() * 8 {
+        return None;
+    }
+    bit += 96;
+    if max_sub_layers_minus1 > 0 {
+        let mut sub_profile = [false; 8];
+        let mut sub_level = [false; 8];
+        for i in 0..max_sub_layers_minus1.min(8) {
+            sub_profile[i] = read_bits(&mut bit, 1)? != 0;
+            sub_level[i] = read_bits(&mut bit, 1)? != 0;
+        }
+        bit += 2 * 8usize.saturating_sub(max_sub_layers_minus1);
+        for i in 0..max_sub_layers_minus1.min(8) {
+            if sub_profile[i] {
+                bit += 88;
+            }
+            if sub_level[i] {
+                bit += 8;
+            }
+        }
+    }
+    let _sps_id = read_ue(&mut bit)?;
+    read_ue(&mut bit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +595,76 @@ mod tests {
         let (data, len, opaque) = packet.into_raw();
         assert_eq!((unsafe { *data }, len), (9, 100));
         unsafe { Packet::free_raw(opaque) };
+    }
+
+    #[test]
+    fn hevc_444_detected_from_hvcc_description() {
+        let mut hvcc_420 = vec![0u8; 23];
+        hvcc_420[0] = 1;
+        hvcc_420[16] = 0xFD; // chroma_format_idc = 1 (4:2:0)
+        assert!(!is_hevc_444(&[], Some(&hvcc_420)));
+
+        let mut hvcc_444 = hvcc_420.clone();
+        hvcc_444[16] = 0xFF; // chroma_format_idc = 3 (4:4:4)
+        assert!(is_hevc_444(&[], Some(&hvcc_444)));
+    }
+
+    #[test]
+    fn hevc_444_detected_from_annexb_and_hvcc_sps_with_emulation_prevention() {
+        // Minimal HEVC SPS NAL (type 33 -> header 0x42, 0x01):
+        //   byte 2: vps_id=0, max_sub_layers_minus1=0, temporal_nesting=1 -> 0x01
+        //   bytes 3..15: 12-byte profile_tier_level (with 00 00 03 00 inside to test RBSP unescaping!)
+        //   Exp-Golomb tail:
+        //     sps_id = 0 -> bit `1`
+        //     chroma_format_idc = 3 -> `00100` (code 3 => leading_zeros=2, rest=00 -> 1 00100 = 0b1001_0000 = 0x90)
+        //     chroma_format_idc = 1 -> `010`   (code 1 => leading_zeros=1, rest=0  -> 1 010   = 0b1010_0000 = 0xA0)
+        let mut sps_444 = vec![0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01];
+        // 12-byte PTL containing an emulation prevention byte (00 00 03 00) -> 13 raw bytes = 12 RBSP bytes.
+        sps_444.extend_from_slice(&[0x04, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99]);
+        sps_444.push(0x90); // sps_id=0 (1), chroma_format_idc=3 (00100)
+        assert!(is_hevc_444(&sps_444, None));
+
+        let mut sps_420 = sps_444.clone();
+        *sps_420.last_mut().unwrap() = 0xA0; // sps_id=0 (1), chroma_format_idc=1 (010)
+        assert!(!is_hevc_444(&sps_420, None));
+
+        // 4-byte length-prefixed HVCC framing without description also works.
+        let nal = &sps_444[4..];
+        let mut hvcc_pkt = Vec::new();
+        hvcc_pkt.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        hvcc_pkt.extend_from_slice(nal);
+        assert!(is_hevc_444(&hvcc_pkt, None));
+    }
+
+    #[test]
+    fn encoder_tag_extracted_for_h264_hevc_and_av1() {
+        use crate::codec::{Codec, EncodeBackend};
+
+        // H.264 Annex B: SPS + SEI + IDR
+        let mut h264 = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x06, 0x05, 0x11];
+        h264.extend_from_slice(&ENCODER_TAG_UUID);
+        h264.extend_from_slice(&[EncodeBackend::Nvenc.wire_tag(), 0x80, 0, 0, 0, 1, 0x65, 0x88]);
+        assert_eq!(extract_encoder_tag(Codec::H264, &h264), Some(EncodeBackend::Nvenc));
+        assert_eq!(extract_encoder_tag(Codec::H264, &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65]), None);
+
+        // HEVC Annex B Suffix SEI
+        let mut hevc = vec![0, 0, 0, 1, 0x26, 0x01, 0xAF, 0, 0, 0, 1, 0x50, 0x01, 0x05, 0x11];
+        hevc.extend_from_slice(&ENCODER_TAG_UUID);
+        hevc.extend_from_slice(&[EncodeBackend::Qsv.wire_tag(), 0x80]);
+        assert_eq!(extract_encoder_tag(Codec::Hevc, &hevc), Some(EncodeBackend::Qsv));
+
+        // HEVC HVCC (4-byte BE length 22) Suffix SEI
+        let mut hevc_lp = vec![0, 0, 0, 3, 0x26, 0x01, 0xAF];
+        hevc_lp.extend_from_slice(&22u32.to_be_bytes());
+        hevc_lp.extend_from_slice(&[0x50, 0x01, 0x05, 0x11]);
+        hevc_lp.extend_from_slice(&ENCODER_TAG_UUID);
+        hevc_lp.extend_from_slice(&[EncodeBackend::Vaapi.wire_tag(), 0x80]);
+        assert_eq!(extract_encoder_tag(Codec::Hevc, &hevc_lp), Some(EncodeBackend::Vaapi));
+
+        // AV1: TD + SEQ_HDR + OBU_METADATA + size-less FRAME
+        let mut av1 = vec![0x12, 0x00, 0x0A, 0x03, 1, 2, 3, 0x2A, 0x14, 0x04, 0xB5];
+        av1.extend_from_slice(&ENCODER_TAG_UUID);
+        av1.extend_from_slice(&[EncodeBackend::SoftwareSvtAv1.wire_tag(), 0x80, 0x30, 9, 9]);
+        assert_eq!(extract_encoder_tag(Codec::Av1, &av1), Some(EncodeBackend::SoftwareSvtAv1));
     }
 }

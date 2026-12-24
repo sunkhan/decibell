@@ -417,27 +417,56 @@ fn settings(cx: &App) -> StreamSettings {
     StreamSettings::of(Model::global(cx).settings.read(cx).get())
 }
 
-/// On a machine whose only encoder is software, settings past its ceiling are greyed out and
-/// can't stay chosen: they become the encodable preset with the most pixels a second.
+/// Fit saved Go Live settings to what this machine's probed encoders can actually run:
+/// - If `chroma_444` is saved on a GPU without hardware HEVC 4:4:4, drop back to 4:2:0
+///   (or to the best encodable preset if the machine is software-only).
+/// - On a software-only machine, settings past its CPU ceiling become the encodable preset
+///   with the most pixels a second.
 fn fit_to_encoders(cx: &mut App) {
     let entity = Encoders::global(cx);
-    let target = {
+    enum Action {
+        None,
+        ClearChroma444,
+        ApplyPreset(&'static StreamPreset),
+    }
+    let action = {
         let encoders = entity.read(cx);
-        let s = settings(cx);
-        if !encoders.software_only() || encoders.can_encode(s.resolution, s.fps) {
+        if !encoders.loaded {
             return;
         }
-        best_encodable_preset(|r, f| encoders.can_encode(r, f))
+        let s = settings(cx);
+        let needs_sw_clamp = encoders.software_only() && !encoders.can_encode(s.resolution, s.fps);
+        let needs_444_clear = s.chroma_444 && !encoders.supports_chroma_444();
+        if needs_sw_clamp {
+            best_encodable_preset(|p| encoders.can_encode_preset(p))
+                .map(Action::ApplyPreset)
+                .unwrap_or(if needs_444_clear { Action::ClearChroma444 } else { Action::None })
+        } else if needs_444_clear {
+            if s.preset().is_some_and(|p| p.chroma_444) {
+                Action::ApplyPreset(&STREAM_PRESETS[1]) // Sharp (Full res · 30 fps · 4:2:0)
+            } else {
+                Action::ClearChroma444
+            }
+        } else {
+            Action::None
+        }
     };
-    if let Some(preset) = target {
-        log::info!("go live: {} fits this machine's software encoder: chosen", preset.label);
-        actions::voice::update_stream_settings(|st| st.apply_preset(preset), cx);
+    match action {
+        Action::None => {}
+        Action::ClearChroma444 => {
+            log::info!("go live: hardware HEVC 4:4:4 unavailable here; clearing 4:4:4 mode");
+            actions::voice::update_stream_settings(|st| st.chroma_444 = false, cx);
+        }
+        Action::ApplyPreset(preset) => {
+            log::info!("go live: {} fits this machine's encoder: chosen", preset.label);
+            actions::voice::update_stream_settings(|st| st.apply_preset(preset), cx);
+        }
     }
 }
 
 /// The encodable preset with the most pixels a second ("Source" judged at 1440p).
-fn best_encodable_preset(can_encode: impl Fn(StreamResolution, u32) -> bool) -> Option<&'static StreamPreset> {
-    STREAM_PRESETS.iter().filter(|p| can_encode(p.resolution, p.fps)).max_by_key(|p| {
+fn best_encodable_preset(can_encode: impl Fn(&StreamPreset) -> bool) -> Option<&'static StreamPreset> {
+    STREAM_PRESETS.iter().filter(|p| can_encode(p)).max_by_key(|p| {
         let (w, h) = match p.resolution.request_size() {
             (0, 0) => (2560, 1440),
             size => size,
@@ -454,6 +483,7 @@ fn active_preset(s: &StreamSettings) -> Option<&'static StreamPreset> {
 fn quality_summary(s: &StreamSettings) -> String {
     match active_preset(s) {
         Some(p) => format!("{} · {}", p.label, p.spec),
+        None if s.chroma_444 => format!("Custom · {} · {} fps · 4:4:4", s.resolution.label(), s.fps),
         None => format!("Custom · {} · {} fps", s.resolution.label(), s.fps),
     }
 }
@@ -1843,13 +1873,18 @@ fn quality_presets(s: &StreamSettings, disabled: bool, cx: &mut Context<GoLiveDi
         .iter()
         .map(|p| {
             let on = active == Some(p.id);
-            let possible = encoders.can_encode(p.resolution, p.fps);
+            let possible = encoders.can_encode_preset(p);
             let off = disabled || !possible;
             let icon = match p.icon {
                 "gamepad" => IconName::SettingsGamepad,
-                "text" => IconName::SettingsText,
-                "presentation" => IconName::SettingsPresentation,
+                "text" => IconName::SettingsMonitor,
+                "crisp444" => IconName::SettingsText,
                 _ => IconName::SettingsGauge,
+            };
+            let unavailable_reason = if p.chroma_444 && !encoders.supports_chroma_444() {
+                "Requires hardware HEVC 4:4:4 encoding (NVIDIA or Intel Xe/Arc GPU)."
+            } else {
+                "This computer can't encode this quality: its only encoder is software."
             };
             let (border, bg) = if on {
                 (hsla(style.server_tile_active_border), theme.color_surface_active)
@@ -1873,9 +1908,7 @@ fn quality_presets(s: &StreamSettings, disabled: bool, cx: &mut Context<GoLiveDi
                 .px_3()
                 .py_2()
                 .when(off, |this| this.opacity(0.6))
-                .when(!possible, |this| {
-                    this.tooltip(title_tooltip("This computer can't encode this quality: its only encoder is software."))
-                })
+                .when(!possible, |this| this.tooltip(title_tooltip(unavailable_reason)))
                 .when(!off, |this| {
                     this.cursor_pointer()
                         .when(!on, |this| this.hover(move |st| st.bg(hover)))
@@ -2094,9 +2127,24 @@ fn option_rows(
             None,
             cx,
         ));
+    let allow_annotations = model.settings.read(cx).get().allow_stream_annotations;
+    let annotations = compact_option_row(
+        IconName::SettingsPencil,
+        if allow_annotations { cx.theme().color_accent } else { cx.theme().color_text_muted },
+        "Allow annotations",
+        Switch::new("go-live-allow-annotations", allow_annotations)
+            .disabled(starting)
+            .on_toggle(|on, _, cx| {
+                actions::annotations::set_allow_annotations(*on, cx);
+            })
+            .into_any_element(),
+        None,
+        cx,
+    );
     vec![
         sound.into_any_element(),
         cursor.into_any_element(),
+        annotations.into_any_element(),
         remote_control.into_any_element(),
         remote_control_friends.into_any_element(),
     ]
@@ -2126,14 +2174,25 @@ fn advanced_toggle(
     let first_probed = Model::global(cx).live.voice.codecs.read(cx).encoders.first().map(|e| e.codec);
     let eff_kbps = s.effective_bitrate_kbps(s.start_codecs(first_probed).0);
     let mut parts = vec![s.resolution.label().to_string(), format!("{} fps", s.fps)];
+    if s.chroma_444 {
+        parts.push("4:4:4".into());
+    }
     if s.auto_bitrate {
         parts.push(format!("Auto ({})", format_bitrate(eff_kbps)));
-        if forced {
+        if s.chroma_444 {
+            parts.push("H.265".into());
+        } else if forced {
             parts.push(codec_label(s.enforced_codec).to_string());
         }
     } else {
         parts.push(format_bitrate(s.video_bitrate_kbps));
-        parts.push(if forced { codec_label(s.enforced_codec).to_string() } else { "Auto".into() });
+        parts.push(if s.chroma_444 {
+            "H.265".into()
+        } else if forced {
+            codec_label(s.enforced_codec).to_string()
+        } else {
+            "Auto".into()
+        });
     }
     let summary = parts.join(" · ");
 
@@ -2238,6 +2297,7 @@ fn advanced_panel(
     let eff_kbps = s.effective_bitrate_kbps(preview_codec);
     let encoders = Encoders::global(cx);
     let planned = encoders.read(cx).planned(s).map(|e| e.label.clone());
+    let supports_444 = encoders.read(cx).supports_chroma_444();
     let may_not_keep_up = probe_active && encoders.read(cx).may_not_keep_up(s);
     decibell_shell::probes::text("go-live-fps-note", &SharedString::new_static(if may_not_keep_up { FPS_NOTE } else { "" }));
     let theme = cx.theme();
@@ -2325,14 +2385,52 @@ fn advanced_panel(
         cx,
     );
 
-    let codec = SegmentedControl::new("go-live-codec", codec_segments, s.enforced_codec)
-        .disabled(disabled)
+    let codec_selected = if s.chroma_444 { VideoCodec::H265 } else { s.enforced_codec };
+    let codec = SegmentedControl::new("go-live-codec", codec_segments, codec_selected)
+        .disabled(disabled || s.chroma_444)
         .on_change(|v, _, cx| {
             let v = *v;
             actions::voice::update_stream_settings(|st| st.enforced_codec = v, cx)
         });
 
-    let codec_hint: AnyElement = if forced {
+    let chroma_444_row = div()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border_divider)
+        .bg(theme.color_bg_light)
+        .when(!supports_444, |this| this.opacity(0.6))
+        .child(compact_option_row(
+            IconName::SettingsText,
+            if s.chroma_444 { theme.color_accent } else { theme.color_text_secondary },
+            "Full color (4:4:4)",
+            Switch::new("go-live-chroma-444", s.chroma_444)
+                .disabled(disabled || !supports_444)
+                .on_toggle(|on, _, cx| {
+                    let on = *on;
+                    actions::voice::update_stream_settings(|st| st.chroma_444 = on, cx);
+                })
+                .into_any_element(),
+            Some(
+                div()
+                    .pt_1()
+                    .child(
+                        Label::new(if supports_444 {
+                            "Unsubsampled 4:4:4 chroma (HEVC) for crisp colored text, code, and art."
+                        } else {
+                            "Requires hardware HEVC 4:4:4 encoding (NVIDIA or Intel Xe/Arc GPU)."
+                        })
+                        .size(11.5)
+                        .line_height(16.0)
+                        .color(theme.color_text_muted),
+                    )
+                    .into_any_element(),
+            ),
+            cx,
+        ));
+
+    let codec_hint: AnyElement = if s.chroma_444 {
+        hint_text("Full color (4:4:4) streams in HEVC Range Extensions.", cx)
+    } else if forced {
         div()
             .flex()
             .items_start()
@@ -2463,9 +2561,10 @@ fn advanced_panel(
             )
             .into_any_element(),
         ))
+        .child(reveal(0.22, 0.88, chroma_444_row.into_any_element()))
         .child(reveal(
-            0.24,
-            0.90,
+            0.26,
+            0.92,
             field(
                 "Codec",
                 None,
@@ -2475,7 +2574,7 @@ fn advanced_panel(
             )
             .into_any_element(),
         ))
-        .children(sound_bitrate.map(|el| reveal(0.30, 0.96, el.into_any_element())));
+        .children(sound_bitrate.map(|el| reveal(0.32, 0.98, el.into_any_element())));
 
     let inner = div()
         .id("go-live-advanced-panel")
@@ -2756,11 +2855,12 @@ mod tests {
             max_height: 2160,
             max_fps: 60,
             max_pixel_rate: 1920 * 1080 * 30,
+            chroma_444: false,
         }];
         assert!(!e.can_encode(StreamResolution::P1080, 60), "Smooth is past the ceiling");
-        let best = best_encodable_preset(|r, f| e.can_encode(r, f)).map(|p| p.id);
-        assert_eq!(best, Some("saver"), "720p30 (27.6 Mpx/s) over Slides (1440p5: 18.4 Mpx/s)");
-        assert!(best_encodable_preset(|_, _| false).is_none());
-        assert_eq!(best_encodable_preset(|_, _| true).map(|p| p.id), Some("smooth"));
+        let best = best_encodable_preset(|p| e.can_encode_preset(p)).map(|p| p.id);
+        assert_eq!(best, Some("saver"), "Data saver (720p30) is the only preset encodable in software");
+        assert!(best_encodable_preset(|_| false).is_none());
+        assert_eq!(best_encodable_preset(|_| true).map(|p| p.id), Some("smooth"));
     }
 }

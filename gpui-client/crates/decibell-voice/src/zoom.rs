@@ -212,6 +212,29 @@ impl StreamZoom {
         }
     }
 
+    /// Maps a single normalized `[0.0, 1.0]` video frame point `(u, v)` back into
+    /// viewport pixel coordinates `(x, y)` for pinning live stream annotations.
+    pub fn frame_point_to_viewport(
+        &self,
+        u: f32,
+        v: f32,
+        viewport: (f32, f32),
+        picture: (u32, u32),
+    ) -> (f32, f32) {
+        let (vw, vh) = viewport;
+        if vw <= 1. || vh <= 1. || picture.0 == 0 || picture.1 == 0 {
+            return (0., 0.);
+        }
+        let frame = self.eval_at(Instant::now());
+        let (cx, cy) = clamp_center(frame.scale, frame.cx, frame.cy, (vw, vh), picture);
+        let (fw, fh) = fitted_picture((vw, vh), picture);
+        let pw = (fw * frame.scale).max(1.);
+        let ph = (fh * frame.scale).max(1.);
+        let left = vw * 0.5 - cx * pw;
+        let top = vh * 0.5 - cy * ph;
+        (left + u * pw, top + v * ph)
+    }
+
     /// Maps a normalized `[0.0, 1.0]` video frame rectangle back into viewport
     /// pixel coordinates `(left, top, width, height)` for anchoring plugin tooltips.
     pub fn frame_rect_to_viewport(

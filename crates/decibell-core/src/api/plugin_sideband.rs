@@ -73,6 +73,7 @@ pub async fn send_stream_plugin_data(
                         is_snapshot,
                         sealed_payload,
                     }),
+                    annotation: None,
                 }),
                 s.token.as_deref(),
             );

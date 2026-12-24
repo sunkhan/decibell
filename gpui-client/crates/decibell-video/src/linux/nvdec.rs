@@ -195,7 +195,7 @@ impl CudaSlots {
         let export = device.external_memory_fd().ok_or_else(|| {
             DecodeError::decoder("NVDEC: the GPU device has no VK_KHR_external_memory_fd")
         })?;
-        let ring = SlotRing::new(work, width, height, color, true, false)?;
+        let ring = SlotRing::new(work, width, height, color, true, false, false)?;
         let mut slots = Self {
             planes: Vec::with_capacity(ring.slots().len()),
             ring,
@@ -429,6 +429,7 @@ impl NvdecDecoder {
             self.slots = None;
             self.slots = Some(CudaSlots::new(&self.work, &self.cuda, width, height, color)?);
             cx.counters.set_size(width, height);
+            cx.counters.set_chroma_444(false);
         }
         let Some(slots) = self.slots.as_mut() else {
             return Ok(false);
