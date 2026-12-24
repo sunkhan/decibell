@@ -592,16 +592,23 @@ pub fn render_annotation_layer(
     picture: (u32, u32),
     zoom: &StreamZoom,
     draft: Option<&TextDraft>,
+    window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    render_annotation_canvas(
+    let frame = render_annotation_canvas(
         stream_owner,
         viewport,
         |u, v| zoom.frame_point_to_viewport(u, v, viewport, picture),
         draft,
         cx,
-    )
-    .element
+    );
+    if frame.became_empty {
+        let annotations = Model::global(cx).live.voice.annotations.clone();
+        window.defer(cx, move |_, cx| {
+            annotations.update(cx, |_, cx| cx.notify());
+        });
+    }
+    frame.element
 }
 
 /// Full-frame transparent desktop annotation canvas for the streamer's native

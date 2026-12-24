@@ -715,6 +715,14 @@ impl Render for CallStage {
             show_call_annotate,
             crate::dock::SLOT_TRANSITION,
         );
+        let show_call_clear_ann = live && streaming && actions::annotations::has_own_stream_annotations(cx);
+        let call_clear_ann_t = decibell_ui::motion::transition_flag(
+            window,
+            cx,
+            "call-dock-clear-annotations-slot",
+            show_call_clear_ann,
+            crate::dock::SLOT_TRANSITION,
+        );
         let call_annotate_active = model.live.voice.annotations.read(cx).active;
 
         let dock = |over_video: bool, volume: Option<AnyElement>, cx: &mut Context<Self>| -> AnyElement {
@@ -776,6 +784,26 @@ impl Render for CallStage {
                     crate::dock::animated_slot(call_annotate_t, 40., btn)
                 })
                 .flatten();
+            let clear_ann_slot = (call_clear_ann_t > 0.001)
+                .then(|| {
+                    let btn = if show_call_clear_ann {
+                        dock_button(
+                            "call-clear-annotations",
+                            "Clear all annotations",
+                            IconName::SettingsTrash,
+                            Tone::Soft,
+                            over_video,
+                            cx,
+                            |_, _, cx| actions::annotations::clear_own_stream_annotations(cx),
+                        )
+                        .into_any_element()
+                    } else {
+                        crate::dock::departing_dock_button(IconName::SettingsTrash, Tone::Soft, cx)
+                            .into_any_element()
+                    };
+                    crate::dock::animated_slot(call_clear_ann_t, 40., btn)
+                })
+                .flatten();
             div()
                 .id(if over_video { "call-dock-video" } else { "call-dock" })
                 .occlude()
@@ -831,6 +859,7 @@ impl Render for CallStage {
                             .children(crate::dock::stream_audio_button("call-stream-audio", over_video, &audio_bounds, cx)),
                     )
                     .children(annotate_slot)
+                    .children(clear_ann_slot)
                     .child(
                         div()
                             .flex()
@@ -1083,6 +1112,7 @@ impl Render for CallStage {
                         picture_size,
                         &self.zoom,
                         self.annotations.text_draft(),
+                        window,
                         cx,
                     )
                 })

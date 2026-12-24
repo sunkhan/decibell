@@ -70,6 +70,8 @@ pub struct UserPanel {
     noise_suppression: u8,
     /// The DM call's peer at the last render (their name is drawn: renames redraw).
     call_peer: Option<Uid>,
+    /// Whether our own active stream currently has annotations (re-renders only on flip).
+    has_own_annotations: bool,
     _watch: Watch,
 }
 
@@ -84,6 +86,14 @@ impl UserPanel {
             .store(&voice.session, cx)
             .store(&voice.own_stream, cx)
             .store(&voice.streams, cx)
+            .store_if(&voice.annotations, cx, |this, ann, cx| {
+                let model = Model::global(cx);
+                let uid = model.auth.read(cx).uid;
+                let has = uid > 0
+                    && model.live.voice.own_stream.read(cx).is_live()
+                    && ann.has_marks(uid, std::time::Instant::now());
+                std::mem::replace(&mut this.has_own_annotations, has) != has
+            })
             .store(&model.live.calls, cx)
             .store_if(&model.settings, cx, |this, s, _| {
                 let cfg = s.get();
@@ -119,6 +129,7 @@ impl UserPanel {
             spatial_audio,
             noise_suppression,
             call_peer: None,
+            has_own_annotations: actions::annotations::has_own_stream_annotations(cx),
             _watch: watch,
         }
     }
@@ -729,6 +740,31 @@ impl Render for UserPanel {
                                 .child(Icon::new(IconName::SettingsSpeaker).size(px(16.5)).color(accent_bright)),
                         )
                     })
+                })
+                .when(streaming && actions::annotations::has_own_stream_annotations(cx), |this| {
+                    let live_border = accent.opacity(0.35);
+                    this.child(
+                        div()
+                            .id("user-panel-clear-annotations")
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .size(px(36.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(t.radius_md)
+                            .border_1()
+                            .border_color(live_border)
+                            .hover(|s| s.bg(t.color_accent_soft))
+                            .map(|this| as_button(this, &ring))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Clear all annotations"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_: &ClickEvent, _, cx| {
+                                actions::annotations::clear_own_stream_annotations(cx);
+                            })
+                            .child(Icon::new(IconName::SettingsTrash).size(px(16.)).color(accent_bright)),
+                    )
                 });
 
             div()

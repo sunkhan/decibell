@@ -118,6 +118,8 @@ pub struct Dock {
     spatial_audio: bool,
     /// Instant-replay stream clipping enabled at the last settings change.
     clips_enabled: bool,
+    /// Whether our own active stream currently has annotations (tracks transitions cleanly).
+    has_own_annotations: bool,
     audio_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
     on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, &mut App)>>,
@@ -131,11 +133,20 @@ impl Dock {
         watch
             .store(&model.live.voice.session, cx)
             .store(&model.live.voice.own_stream, cx)
+            .store(&model.live.voice.watching, cx)
             // Live takeover controls in the focused voice dock follow stream flags, grants,
             // and friendship changes (no-op when not focusing a stream).
             .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, _| this.focused.is_some())
             .store_if(&model.live.voice.takeover, cx, |this: &mut Self, _, _| this.focused.is_some())
-            .store_if(&model.live.voice.annotations, cx, |this: &mut Self, _, _| this.focused.is_some())
+            .store_if(&model.live.voice.annotations, cx, |this: &mut Self, ann, cx| {
+                let model = Model::global(cx);
+                let me = model.auth.read(cx).uid;
+                let has_own = me > 0
+                    && model.live.voice.own_stream.read(cx).is_live()
+                    && ann.has_marks(me, std::time::Instant::now());
+                let own_changed = std::mem::replace(&mut this.has_own_annotations, has_own) != has_own;
+                this.focused.is_some() || own_changed
+            })
             .store_if(&model.live.friends, cx, |this: &mut Self, _, _| this.focused.is_some())
             // The stream-audio button follows "share sound" (and the dock's size with it);
             // the spatial button highlights when spatial audio is enabled.
@@ -161,6 +172,7 @@ impl Dock {
             share_audio,
             spatial_audio,
             clips_enabled,
+            has_own_annotations: actions::annotations::has_own_stream_annotations(cx),
             audio_bounds: BoundsCell::new(),
             spatial_bounds: BoundsCell::new(),
             on_hover_cb: None,
@@ -254,6 +266,7 @@ struct DockSlots {
     show_stop: bool,
     show_clip: bool,
     show_annotate: bool,
+    show_clear_annotations: bool,
     show_mid_divider: bool,
     takeover_mode: ViewerTakeoverMode,
     show_takeover_divider: bool,
@@ -273,9 +286,12 @@ impl Dock {
         let show_share = self.can_stream || streaming;
         let show_audio = show_share && streaming_audio_button_shown(cx);
         let show_stop = self.focused.is_some_and(|u| u != me);
-        let show_clip = self.clips_enabled && (streaming || self.focused.is_some());
+        let watched_clip = actions::clips::watched_clip_target(cx);
+        let show_clip = self.clips_enabled && (streaming || watched_clip.is_some());
         let show_annotate = crate::annotations::can_annotate_focused(self.focused, cx);
-        let show_mid_divider = show_share || show_stop || show_clip || show_annotate;
+        let show_clear_annotations = streaming && actions::annotations::has_own_stream_annotations(cx);
+        let show_mid_divider =
+            show_share || show_stop || show_clip || show_annotate || show_clear_annotations;
 
         let takeover_state = viewer_dock_state(self.focused, cx);
         let takeover_mode = takeover_state
@@ -310,6 +326,7 @@ impl Dock {
                 show_stop,
                 show_clip,
                 show_annotate,
+                show_clear_annotations,
                 show_mid_divider,
                 takeover_mode,
                 show_takeover_divider,
@@ -338,6 +355,7 @@ impl Dock {
             (slots.show_stop, BUTTON),
             (slots.show_clip, BUTTON),
             (slots.show_annotate, BUTTON),
+            (slots.show_clear_annotations, BUTTON),
             (slots.show_takeover_divider, DIVIDER),
             (slots.show_req_kbm, BUTTON),
             (slots.show_req_pad, BUTTON),
@@ -383,6 +401,7 @@ impl Render for Dock {
             show_stop,
             show_clip,
             show_annotate,
+            show_clear_annotations,
             show_mid_divider,
             takeover_mode,
             show_takeover_divider,
@@ -399,6 +418,13 @@ impl Render for Dock {
         let audio_t = motion::transition_flag(window, cx, "voice-dock-audio-slot", show_audio, SLOT_TRANSITION);
         let stop_t = motion::transition_flag(window, cx, "voice-dock-stop-slot", show_stop, SLOT_TRANSITION);
         let annotate_t = motion::transition_flag(window, cx, "voice-dock-annotate-slot", show_annotate, SLOT_TRANSITION);
+        let clear_ann_t = motion::transition_flag(
+            window,
+            cx,
+            "voice-dock-clear-annotations-slot",
+            show_clear_annotations,
+            SLOT_TRANSITION,
+        );
         let takeover_div_t = motion::transition_flag(window, cx, "voice-dock-takeover-divider", show_takeover_divider, SLOT_TRANSITION);
         let req_kbm_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-kbm", show_req_kbm, SLOT_TRANSITION);
         let req_pad_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-pad", show_req_pad, SLOT_TRANSITION);
@@ -490,6 +516,23 @@ impl Render for Dock {
                 departing_dock_button(IconName::SettingsPencil, Tone::Soft, cx).into_any_element()
             };
             animated_slot(annotate_t, BUTTON, btn)
+        }).flatten();
+        let clear_ann_slot = (clear_ann_t > 0.001).then(|| {
+            let btn = if show_clear_annotations {
+                dock_button(
+                    "dock-clear-annotations",
+                    "Clear all annotations",
+                    IconName::SettingsTrash,
+                    Tone::Soft,
+                    false,
+                    cx,
+                    |_, _, cx| actions::annotations::clear_own_stream_annotations(cx),
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::SettingsTrash, Tone::Soft, cx).into_any_element()
+            };
+            animated_slot(clear_ann_t, BUTTON, btn)
         }).flatten();
 
         let takeover_div_slot = animated_slot(takeover_div_t, DIVIDER, dock_divider(false, cx));
@@ -742,18 +785,16 @@ impl Render for Dock {
             .children(show_clip.then(|| {
                 let own_uid = model.auth.read(cx).uid;
                 let focused_other = self.focused.filter(|&u| u != own_uid);
-                let target_kind = if focused_other.is_some() {
-                    decibell_core::media::clip::ClipSourceKind::WatchedStream
+                let (target_kind, label) = if focused_other.is_some() {
+                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of this stream")
+                } else if streaming {
+                    (decibell_core::media::clip::ClipSourceKind::OwnStream, "Save clip of your stream")
                 } else {
-                    decibell_core::media::clip::ClipSourceKind::OwnStream
+                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of watched stream")
                 };
                 div().flex().flex_none().items_center().pl(px(GAP)).child(dock_button(
                     "dock-save-clip",
-                    if focused_other.is_some() {
-                        "Save clip of this stream"
-                    } else {
-                        "Save clip of your stream"
-                    },
+                    label,
                     IconName::TransfersKindVideo,
                     Tone::Soft,
                     false,
@@ -762,6 +803,7 @@ impl Render for Dock {
                 ))
             }))
             .children(annotate_slot)
+            .children(clear_ann_slot)
             .children(takeover_div_slot)
             .children(req_kbm_slot)
             .children(req_pad_slot)

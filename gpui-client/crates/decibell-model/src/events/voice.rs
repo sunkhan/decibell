@@ -148,7 +148,24 @@ pub fn voice_e2ee_state(model: &Model, p: &VoiceE2eeStatePayload, cx: &mut App) 
     let phase = next.phase;
     let unverified = next.unverified.clone();
     session.update(cx, |s, cx| s.set_e2ee(Some(next), cx));
-    if phase == VoiceE2eePhase::Quarantine && prev != Some(VoiceE2eePhase::Quarantine) {
+    if phase == VoiceE2eePhase::Ready && prev != Some(VoiceE2eePhase::Ready) {
+        // When joining a voice channel and immediately watching a stream, an early
+        // RequestSync may have fired before voice MLS became ready; sync now.
+        let me = model.auth.read(cx).uid;
+        let watched: Vec<Uid> = model
+            .live
+            .voice
+            .watching
+            .read(cx)
+            .list()
+            .iter()
+            .copied()
+            .filter(|&u| u > 0 && u != me)
+            .collect();
+        for owner in watched {
+            crate::actions::annotations::request_sync(owner, cx);
+        }
+    } else if phase == VoiceE2eePhase::Quarantine && prev != Some(VoiceE2eePhase::Quarantine) {
         let unknown = SharedString::new_static("Unknown user");
         let names: Vec<String> = unverified.iter().map(|u| model.name_of(*u, &unknown, cx).to_string()).collect();
         let body = format!(

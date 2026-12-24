@@ -49,6 +49,37 @@ pub fn send_annotation(stream_owner: Uid, msg: &AnnotationMsg, cx: &mut App) {
     dispatch(stream_owner, 0, msg.encode(), None, cx);
 }
 
+/// True when the local user is currently streaming and their stream board has at
+/// least one visible annotation or laser trail.
+pub fn has_own_stream_annotations(cx: &App) -> bool {
+    let Some(model) = model(cx) else { return false };
+    let me = model.auth.read(cx).uid;
+    me > 0
+        && model.live.voice.own_stream.read(cx).is_live()
+        && model
+            .live
+            .voice
+            .annotations
+            .read(cx)
+            .has_marks(me, Instant::now())
+}
+
+/// Clear every annotation (items and active laser trails) on the local user's
+/// active stream locally and broadcast `ClearAll` to all current watchers.
+pub fn clear_own_stream_annotations(cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let me = model.auth.read(cx).uid;
+    if me <= 0 || !model.live.voice.own_stream.read(cx).is_live() {
+        return;
+    }
+    let focused = model.live.voice.watching.read(cx).focused;
+    let msg = AnnotationMsg::ClearAll;
+    model.live.voice.annotations.update(cx, |a, cx| {
+        a.apply(me, me, &msg, Instant::now(), focused, cx);
+    });
+    dispatch(me, 0, msg.encode(), None, cx);
+}
+
 /// Request pinned snapshot + permission sync when starting to watch `stream_owner`.
 pub fn request_sync(stream_owner: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
@@ -191,8 +222,12 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                     cx,
                 );
             }
-            let pinned = model.live.voice.annotations.read(cx).pinned_sync_messages(me);
-            for item_msg in pinned {
+            let items = model
+                .live
+                .voice
+                .annotations
+                .update(cx, |a, _| a.sync_messages(me, Instant::now()));
+            for item_msg in items {
                 dispatch(me, p.from_uid, item_msg.encode(), None, cx);
             }
             return;

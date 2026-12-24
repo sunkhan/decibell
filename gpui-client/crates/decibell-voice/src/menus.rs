@@ -501,6 +501,7 @@ impl PanelPopovers {
             .store_if(&model.settings, cx, |this: &mut Self, _, cx| this.ui.read(cx).popover.is_some())
             .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. })))
             .store_if(&model.live.voice.watching, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. })))
+            .store_if(&model.live.voice.annotations, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. })))
             .store_if(&model.live.voice.stream_audio_apps, cx, |this: &mut Self, _, cx| {
                 matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_)))
             })
@@ -1342,6 +1343,7 @@ struct StreamMenuFocus {
     duck: FocusHandle,
     amount: FocusHandle,
     stats: FocusHandle,
+    clear_annotations: FocusHandle,
     stop: FocusHandle,
     focused_first: bool,
 }
@@ -1357,6 +1359,7 @@ impl StreamMenuFocus {
             duck: handle(),
             amount: handle(),
             stats: handle(),
+            clear_annotations: handle(),
             stop: handle(),
             focused_first: false,
         }
@@ -1418,8 +1421,13 @@ fn stream_menu(
             order.push(("amount", focus.amount.clone()));
         }
     }
+    let own = owner == me && me > 0;
+    let show_clear_annotations = own && actions::annotations::has_own_stream_annotations(cx);
     if is_focused {
         order.push(("stats", focus.stats.clone()));
+    }
+    if show_clear_annotations {
+        order.push(("clear-annotations", focus.clear_annotations.clone()));
     }
     order.push(("stop", focus.stop.clone()));
     if !focus.focused_first {
@@ -1688,7 +1696,38 @@ fn stream_menu(
         );
     }
 
-    let own = owner == me && me > 0;
+    if show_clear_annotations {
+        let clear_row = div()
+            .id("stream-menu-clear-annotations")
+            .track_focus(&focus.clear_annotations)
+            .relative()
+            .children(decibell_shell::probes::probe("stream-menu:clear-annotations"))
+            .flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .rounded(radius)
+            .px_2p5()
+            .py_2()
+            .text_color(secondary)
+            .hover(move |s| s.bg(hover_bg).text_color(primary))
+            .focus_visible(move |s| s.bg(hover_bg).text_color(primary))
+            .cursor_pointer()
+            .on_click(|_: &ClickEvent, _, cx| {
+                actions::annotations::clear_own_stream_annotations(cx);
+                close_popover(cx);
+            })
+            .child(Icon::new(IconName::SettingsTrash).size(px(15.)).color(muted_fg))
+            .child(Label::new("Clear all annotations").size(13.).weight(500.));
+        content = content.child(
+            div()
+                .when(show_audio || is_focused, |this| this.border_t_1().border_color(divider))
+                .px(px(5.))
+                .py_1()
+                .child(clear_row),
+        );
+    }
+
     let stop_bg = error.opacity(0.1);
     let stop_row = div()
         .id("stream-menu-stop")
@@ -1719,7 +1758,7 @@ fn stream_menu(
 
     content = content.child(
         div()
-            .when(show_audio || is_focused, |this| this.border_t_1().border_color(divider))
+            .when(show_audio || is_focused || show_clear_annotations, |this| this.border_t_1().border_color(divider))
             .px(px(5.))
             .py_1()
             .child(stop_row),

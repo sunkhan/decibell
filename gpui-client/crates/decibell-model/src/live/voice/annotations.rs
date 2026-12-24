@@ -492,32 +492,57 @@ impl Annotations {
         self.boards.get_mut(&owner).is_some_and(|b| b.prune(now))
     }
 
-    /// Collect all currently pinned items authored by the host (for late-joiner sync).
-    pub fn pinned_sync_messages(&self, owner: Uid) -> Vec<AnnotationMsg> {
+    /// True when `owner`'s stream currently has at least one non-expired item or laser.
+    pub fn has_marks(&self, owner: Uid, now: Instant) -> bool {
         let Some(board) = self.boards.get(&owner) else {
+            return false;
+        };
+        let has_item = board.items.iter().any(|it| !it.is_expired(now));
+        let has_laser = board.lasers.values().any(|trail| {
+            let holding = trail.ended_at.is_none();
+            trail.points.iter().enumerate().any(|(idx, &(_, _, ts))| {
+                let elapsed = now.saturating_duration_since(ts);
+                elapsed < LASER_TTL
+                    || (holding && idx + 1 == trail.points.len() && elapsed < LASER_HOLD_TIMEOUT)
+            })
+        });
+        has_item || has_laser
+    }
+
+    /// Collect all currently visible finished items on `owner`'s board (authored by
+    /// the host or any viewer, both pinned and still-visible non-pinned) for
+    /// late-joiner sync. Viewer-authored items receive deterministic synthetic IDs
+    /// so items from different authors with the same local `id` never collide when
+    /// relayed by the host, while repeated sync requests stay idempotent.
+    pub fn sync_messages(&mut self, owner: Uid, now: Instant) -> Vec<AnnotationMsg> {
+        let Some(board) = self.boards.get_mut(&owner) else {
             return Vec::new();
         };
+        board.prune(now);
         board
             .items
             .iter()
-            .filter(|it| it.pinned && it.finished && it.author_uid == owner)
-            .map(|it| match &it.shape {
-                AnnotationShape::Stroke { kind, points } => AnnotationMsg::StrokeUpdate {
-                    id: it.id,
-                    kind: *kind,
-                    pinned: true,
-                    finished: true,
-                    color: it.color,
-                    points: points.clone(),
-                },
-                AnnotationShape::Text { u, v, text } => AnnotationMsg::TextNote {
-                    id: it.id,
-                    pinned: true,
-                    color: it.color,
-                    u: *u,
-                    v: *v,
-                    text: text.clone(),
-                },
+            .filter(|it| it.finished && !it.is_expired(now))
+            .map(|it| {
+                let wire_id = sync_wire_id(owner, it.author_uid, it.id);
+                match &it.shape {
+                    AnnotationShape::Stroke { kind, points } => AnnotationMsg::StrokeUpdate {
+                        id: wire_id,
+                        kind: *kind,
+                        pinned: it.pinned,
+                        finished: true,
+                        color: it.color,
+                        points: points.clone(),
+                    },
+                    AnnotationShape::Text { u, v, text } => AnnotationMsg::TextNote {
+                        id: wire_id,
+                        pinned: it.pinned,
+                        color: it.color,
+                        u: *u,
+                        v: *v,
+                        text: text.clone(),
+                    },
+                }
             })
             .collect()
     }
@@ -539,6 +564,15 @@ impl Annotations {
             self.active = false;
             cx.notify();
         }
+    }
+}
+
+fn sync_wire_id(owner: Uid, author: Uid, id: u32) -> u32 {
+    if author == owner {
+        id
+    } else {
+        let mixed = (author as u32).wrapping_mul(0x9E37_79B1) ^ id.rotate_left(13);
+        0x8000_0000 | (mixed & 0x7FFF_FFFF)
     }
 }
 
@@ -638,5 +672,64 @@ mod tests {
         // Safety timeout eventually clears orphaned held lasers.
         assert!(board.prune(t0 + LASER_HOLD_TIMEOUT + Duration::from_secs(1)));
         assert!(board.lasers.is_empty());
+    }
+
+    #[test]
+    fn sync_messages_includes_all_authors_and_avoids_id_collisions() {
+        let t0 = Instant::now();
+        let mut store = Annotations::default();
+        let board = store.board_mut(10);
+        // Host item (id = 1) and viewer item (also id = 1), plus an expired item.
+        board.items.push(AnnotationItem {
+            id: 1,
+            author_uid: 10,
+            color: 0,
+            pinned: true,
+            finished: true,
+            created_at: t0,
+            updated_at: t0,
+            shape: AnnotationShape::Text { u: 0.1, v: 0.1, text: "host".into() },
+        });
+        board.items.push(AnnotationItem {
+            id: 1,
+            author_uid: 22,
+            color: 2,
+            pinned: true,
+            finished: true,
+            created_at: t0,
+            updated_at: t0,
+            shape: AnnotationShape::Text { u: 0.5, v: 0.5, text: "viewer".into() },
+        });
+        board.items.push(AnnotationItem {
+            id: 2,
+            author_uid: 33,
+            color: 3,
+            pinned: false,
+            finished: true,
+            created_at: t0,
+            updated_at: t0,
+            shape: AnnotationShape::Stroke {
+                kind: StrokeKind::Arrow,
+                points: vec![(0.2, 0.2), (0.8, 0.8)],
+            },
+        });
+
+        let synced = store.sync_messages(10, t0 + Duration::from_secs(1));
+        assert_eq!(synced.len(), 3, "host, viewer pinned, and still-visible non-pinned all sync");
+        let ids: Vec<u32> = synced
+            .iter()
+            .map(|m| match m {
+                AnnotationMsg::TextNote { id, .. } | AnnotationMsg::StrokeUpdate { id, .. } => *id,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(ids[0], 1, "host item keeps its original id");
+        assert_ne!(ids[0], ids[1], "viewer item with same local id must not collide with host");
+        assert_ne!(ids[1], ids[2], "distinct viewer items get distinct wire ids");
+        // Idempotent across repeated sync requests.
+        assert_eq!(store.sync_messages(10, t0 + Duration::from_secs(1)), synced);
+        // After FADE_HOLD + FADE_OUT, only the two pinned items remain.
+        let after_fade = store.sync_messages(10, t0 + FADE_HOLD + FADE_OUT + Duration::from_secs(1));
+        assert_eq!(after_fade.len(), 2);
     }
 }

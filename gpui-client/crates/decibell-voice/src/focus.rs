@@ -962,6 +962,7 @@ impl Render for FocusView {
                     picture_size,
                     &self.zoom,
                     self.annotations.text_draft(),
+                    window,
                     cx,
                 )
             })

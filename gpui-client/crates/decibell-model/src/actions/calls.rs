@@ -549,8 +549,15 @@ pub fn watch_call_stream(owner: Uid, cx: &mut App) {
     let me = model.auth.read(cx).uid;
     if owner != me && !model.live.voice.watching.read(cx).is_watching(owner) {
         let watch = model.live.calls.read(cx).transport().watch_stream(true);
-        cx.spawn(async move |_| {
-            let _ = watch.await;
+        let model_sync = model.clone();
+        cx.spawn(async move |cx| {
+            if watch.await.is_ok() {
+                let _ = cx.update(|cx| {
+                    if model_sync.live.voice.watching.read(cx).is_watching(owner) {
+                        super::annotations::request_sync(owner, cx);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -597,4 +604,12 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
         }
         w.remove(owner, cx);
     });
+    if owner != me {
+        let focused = model.live.voice.watching.read(cx).focused;
+        model
+            .live
+            .voice
+            .annotations
+            .update(cx, |a, cx| a.clear_stream(owner, focused, cx));
+    }
 }
