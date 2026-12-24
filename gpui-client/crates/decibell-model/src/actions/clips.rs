@@ -12,35 +12,106 @@ use decibell_core::media::clip::{
 };
 use gpui::{App, SharedString};
 
-use crate::Model;
 use crate::live::voice::streams::OwnStreamPhase;
 use crate::stores::toasts::{Severity, ToastAction};
+use crate::{Model, Uid};
 
 fn model(cx: &App) -> Option<Model> {
     cx.try_global::<Model>().cloned()
 }
 
+/// Choose which single remote watched stream (at most 1 alongside our own stream) should be
+/// buffered and targeted when clipping:
+/// 1. Explicitly focused remote stream (`watching.focused`).
+/// 2. Remote stream playing in the mini-player (`watching.pip`).
+/// 3. The sole remote stream in `watching.list()` (watching one stream in the grid without
+///    maximizing/focusing it over the whole stage).
+/// 4. `None` if 0 remote streams are watched, or 2+ remote streams are watched with none focused
+///    or in the mini-player.
+pub fn effective_watched_stream(
+    focused: Option<Uid>,
+    pip: Option<Uid>,
+    watched: &[Uid],
+    own_uid: Uid,
+) -> Option<Uid> {
+    if let Some(u) = focused.filter(|&u| u != own_uid) {
+        return Some(u);
+    }
+    if let Some(u) = pip.filter(|&u| u != own_uid) {
+        return Some(u);
+    }
+    let mut remote = watched.iter().copied().filter(|&u| u != own_uid);
+    let first = remote.next()?;
+    if remote.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// Active watched stream target currently eligible for buffering/clipping.
+pub fn watched_clip_target(cx: &App) -> Option<Uid> {
+    let m = model(cx)?;
+    let own_uid = m.auth.read(cx).uid;
+    let w = m.live.voice.watching.read(cx);
+    effective_watched_stream(w.focused, w.pip, w.list(), own_uid)
+}
+
 /// Pure routing rule for the global `SaveClip` hotkey:
-/// - Clip the **watched focused stream** if we aren't streaming, OR if Decibell is focused
-///   and a watched stream is focused.
-/// - Clip **our own stream** if we are streaming and Decibell is unfocused/minimized (e.g.
-///   playing the streamed game) or no watched stream is focused.
+/// - If **not streaming**: clip the watched stream target whenever one exists (focused, in
+///   mini-player, or the single watched stream in the grid).
+/// - If **streaming**: clip the explicitly focused watched stream when Decibell is focused;
+///   otherwise clip our own stream (while gaming, minimized, or when no watched stream is
+///   explicitly focused).
 pub fn resolve_hotkey_target(
     is_streaming: bool,
-    has_watched_focused: bool,
+    has_explicit_watched_focus: bool,
+    has_any_watched_target: bool,
     decibell_focused: bool,
 ) -> Option<ClipSourceKind> {
     if !is_streaming {
-        has_watched_focused.then_some(ClipSourceKind::WatchedStream)
-    } else if decibell_focused && has_watched_focused {
+        has_any_watched_target.then_some(ClipSourceKind::WatchedStream)
+    } else if decibell_focused && has_explicit_watched_focus {
         Some(ClipSourceKind::WatchedStream)
     } else {
         Some(ClipSourceKind::OwnStream)
     }
 }
 
+fn sync_watched_stream(m: &Model, cx: &App) {
+    let own_uid = m.auth.read(cx).uid;
+    let target = {
+        let w = m.live.voice.watching.read(cx);
+        effective_watched_stream(w.focused, w.pip, w.list(), own_uid)
+    };
+    match target {
+        Some(uid) => {
+            let (width, height, fallback_name) = {
+                let sp = m.live.voice.streams.read(cx);
+                if let Some(loc) = sp.of_user(uid) {
+                    (loc.info.width, loc.info.height, loc.info.owner_name.to_string())
+                } else if let Some(call_info) = sp.session(None, true).into_iter().find(|s| s.owner_uid == uid) {
+                    (call_info.width, call_info.height, call_info.owner_name.to_string())
+                } else {
+                    (1920, 1080, String::new())
+                }
+            };
+            let fallback = SharedString::from(if fallback_name.is_empty() {
+                format!("user_{uid}")
+            } else {
+                fallback_name
+            });
+            let label = m.users.read(cx).name_of(uid, &fallback).to_string();
+            core_clips::set_focused_watched_stream(Some(uid.to_string()), uid, label, width, height);
+        }
+        None => {
+            core_clips::set_focused_watched_stream(None, 0, String::new(), 0, 0);
+        }
+    }
+}
+
 /// Install model observers that keep `decibell-core`'s clip recorder synchronized with
-/// settings, own UID, and the currently focused watched stream.
+/// settings, own UID, and the active watched stream target.
 pub(crate) fn install(m: &Model, cx: &mut App) {
     // Initial sync.
     core_clips::configure(m.settings.read(cx).get().clips.clone());
@@ -48,10 +119,15 @@ pub(crate) fn install(m: &Model, cx: &mut App) {
     if uid > 0 {
         core_clips::set_own_uid(uid);
     }
+    sync_watched_stream(m, cx);
 
     // Settings → core clip config (enable/disable, duration, privacy flag, etc.).
-    cx.observe(&m.settings, |settings, cx| {
+    // Also re-sync the watched stream target so toggling clipping ON mid-watch starts
+    // buffering immediately without needing to re-focus the stream.
+    let m_for_settings = m.clone();
+    cx.observe(&m.settings, move |settings, cx| {
         core_clips::configure(settings.read(cx).get().clips.clone());
+        sync_watched_stream(&m_for_settings, cx);
     })
     .detach();
 
@@ -64,40 +140,10 @@ pub(crate) fn install(m: &Model, cx: &mut App) {
     })
     .detach();
 
-    // Watching focused stream → core focused-stream ring buffer (at most 1 watched stream).
-    let auth_for_watch = m.auth.clone();
-    let streams_for_watch = m.live.voice.streams.clone();
-    let users_for_watch = m.users.clone();
-    cx.observe(&m.live.voice.watching, move |watching, cx| {
-        let focused = watching.read(cx).focused;
-        let own_uid = auth_for_watch.read(cx).uid;
-        // Only treat another user's stream as the watched-focused buffer; our own stream
-        // always uses the dedicated own-stream buffer.
-        let target = focused.filter(|&u| u != own_uid);
-        match target {
-            Some(uid) => {
-                let (width, height, fallback_name) = {
-                    let sp = streams_for_watch.read(cx);
-                    if let Some(loc) = sp.of_user(uid) {
-                        (loc.info.width, loc.info.height, loc.info.owner_name.to_string())
-                    } else if let Some(call_info) = sp.session(None, true).into_iter().find(|s| s.owner_uid == uid) {
-                        (call_info.width, call_info.height, call_info.owner_name.to_string())
-                    } else {
-                        (1920, 1080, String::new())
-                    }
-                };
-                let fallback = SharedString::from(if fallback_name.is_empty() {
-                    format!("user_{uid}")
-                } else {
-                    fallback_name
-                });
-                let label = users_for_watch.read(cx).name_of(uid, &fallback).to_string();
-                core_clips::set_focused_watched_stream(Some(uid.to_string()), uid, label, width, height);
-            }
-            None => {
-                core_clips::set_focused_watched_stream(None, 0, String::new(), 0, 0);
-            }
-        }
+    // Watched stream changes → core watched-stream ring buffer (at most 1 watched stream).
+    let m_for_watch = m.clone();
+    cx.observe(&m.live.voice.watching, move |_, cx| {
+        sync_watched_stream(&m_for_watch, cx);
     })
     .detach();
 }
@@ -118,16 +164,28 @@ pub fn trigger_hotkey_clip(cx: &mut App) {
 
     let own_uid = m.auth.read(cx).uid;
     let is_streaming = matches!(m.live.voice.own_stream.read(cx).phase, OwnStreamPhase::Live(_));
-    let watched_focused = m.live.voice.watching.read(cx).focused.filter(|&u| u != own_uid);
+    let (explicit_focus, effective_target, remote_watch_count) = {
+        let w = m.live.voice.watching.read(cx);
+        let explicit = w.focused.filter(|&u| u != own_uid);
+        let effective = effective_watched_stream(w.focused, w.pip, w.list(), own_uid);
+        let count = w.list().iter().filter(|&&u| u != own_uid).count();
+        (explicit, effective, count)
+    };
     let decibell_focused = cx.active_window().is_some();
 
-    let Some(target) = resolve_hotkey_target(is_streaming, watched_focused.is_some(), decibell_focused) else {
+    let Some(target) = resolve_hotkey_target(
+        is_streaming,
+        explicit_focus.is_some(),
+        effective_target.is_some(),
+        decibell_focused,
+    ) else {
+        let body = if remote_watch_count > 1 {
+            "Multiple streams are open — click one to focus it before clipping."
+        } else {
+            "Start streaming or watch a stream first."
+        };
         m.toasts.update(cx, |t, cx| {
-            t.info(
-                "Nothing to clip",
-                Some(SharedString::from("Start streaming or focus a watched stream first.")),
-                cx,
-            );
+            t.info("Nothing to clip", Some(SharedString::from(body)), cx);
         });
         return;
     };
@@ -286,22 +344,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotkey_routing_matches_focus_and_streaming_rules() {
-        // Not streaming: clips watched focused stream regardless of Decibell window focus.
-        assert_eq!(resolve_hotkey_target(false, true, true), Some(ClipSourceKind::WatchedStream));
-        assert_eq!(resolve_hotkey_target(false, true, false), Some(ClipSourceKind::WatchedStream));
-        assert_eq!(resolve_hotkey_target(false, false, true), None);
-        assert_eq!(resolve_hotkey_target(false, false, false), None);
+    fn effective_watched_stream_falls_back_to_pip_and_single_unfocused_stream() {
+        let me = 1;
+        // Explicitly focused remote stream always wins (even with multiple watched).
+        assert_eq!(effective_watched_stream(Some(2), Some(3), &[2, 3], me), Some(2));
+        // Focused own preview falls through to PiP / sole remote stream.
+        assert_eq!(effective_watched_stream(Some(me), None, &[me, 2], me), Some(2));
+        // Mini-player stream wins over unfocused grid.
+        assert_eq!(effective_watched_stream(None, Some(3), &[2, 3], me), Some(3));
+        // Single watched remote stream in the grid (unfocused!) is selected automatically.
+        assert_eq!(effective_watched_stream(None, None, &[2], me), Some(2));
+        // Multiple unfocused remote streams remain ambiguous -> None until one is focused.
+        assert_eq!(effective_watched_stream(None, None, &[2, 3], me), None);
+        // No watched streams -> None.
+        assert_eq!(effective_watched_stream(None, None, &[], me), None);
+    }
 
-        // Streaming + Decibell focused + watched stream focused -> watched stream.
-        assert_eq!(resolve_hotkey_target(true, true, true), Some(ClipSourceKind::WatchedStream));
+    #[test]
+    fn hotkey_routing_matches_focus_and_streaming_rules() {
+        // Not streaming: clips single unfocused watched stream or focused watched stream.
+        assert_eq!(resolve_hotkey_target(false, false, true, true), Some(ClipSourceKind::WatchedStream));
+        assert_eq!(resolve_hotkey_target(false, false, true, false), Some(ClipSourceKind::WatchedStream));
+        assert_eq!(resolve_hotkey_target(false, true, true, true), Some(ClipSourceKind::WatchedStream));
+        assert_eq!(resolve_hotkey_target(false, false, false, true), None);
+        assert_eq!(resolve_hotkey_target(false, false, false, false), None);
+
+        // Streaming + Decibell focused + explicitly focused watched stream -> watched stream.
+        assert_eq!(resolve_hotkey_target(true, true, true, true), Some(ClipSourceKind::WatchedStream));
+
+        // Streaming + Decibell focused + unfocused watched stream in grid -> own stream.
+        assert_eq!(resolve_hotkey_target(true, false, true, true), Some(ClipSourceKind::OwnStream));
 
         // Streaming + Decibell unfocused/minimized (e.g. game focused) -> own stream,
         // even if a watched stream is also focused behind the scenes.
-        assert_eq!(resolve_hotkey_target(true, true, false), Some(ClipSourceKind::OwnStream));
+        assert_eq!(resolve_hotkey_target(true, true, true, false), Some(ClipSourceKind::OwnStream));
 
-        // Streaming + no watched stream focused -> own stream whether Decibell is focused or not.
-        assert_eq!(resolve_hotkey_target(true, false, true), Some(ClipSourceKind::OwnStream));
-        assert_eq!(resolve_hotkey_target(true, false, false), Some(ClipSourceKind::OwnStream));
+        // Streaming + no watched stream -> own stream whether Decibell is focused or not.
+        assert_eq!(resolve_hotkey_target(true, false, false, true), Some(ClipSourceKind::OwnStream));
+        assert_eq!(resolve_hotkey_target(true, false, false, false), Some(ClipSourceKind::OwnStream));
     }
 }
