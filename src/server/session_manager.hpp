@@ -184,9 +184,10 @@ public:
 
     // --- Calls (multi-device design §Calls) ---
     enum class CallRoute {
-        sent,     // delivered (or deliberately swallowed, e.g. a BUSY while another device rings)
-        offline,  // an INVITE to an account with no connection: answer PEER_OFFLINE
-        dropped,  // no such call between these accounts, or not this connection's to send
+        sent,           // delivered (or deliberately swallowed, e.g. a BUSY while another device rings)
+        offline,        // an INVITE / OFFER to an account with no connection: answer PEER_OFFLINE
+        dropped,        // no such call/transfer between these accounts, or not this connection's to send
+        limit_reached,  // sender hit MAX_P2P_TRANSFERS_PER_SENDER: answer NOT_ALLOWED with reason
     };
     /// Route the CALL_SIGNAL `routed` (built and stamped by the handler:
     /// from = the sender `from`, signed in as `from_uid`; to = `to_uid`)
@@ -298,7 +299,7 @@ private:
     void index_call_locked(Session* session, const std::string& id);
     void unindex_call_locked(Session* session, const std::string& id);
     void reattach_p2p_transfer_locked(P2pTransfer& t, const std::string& id, const Session* except = nullptr);
-    void p2p_transfer_leave_locked(Session* session, const std::string& device);
+    void p2p_transfer_leave_locked(Session* session, const std::string& device, Fanout& out);
     void erase_p2p_transfer_locked(const std::string& id);
     void index_p2p_transfer_locked(Session* session, const std::string& id);
     void unindex_p2p_transfer_locked(Session* session, const std::string& id);

@@ -78,15 +78,25 @@ impl InflightSlot {
                 }));
             }
             {
-                let (p2p_shown, p2p_shapes) = (p2p_shown.clone(), p2p_shapes.clone());
+                let (p2p_shown, p2p_shapes, p2p_expanded) =
+                    (p2p_shown.clone(), p2p_shapes.clone(), p2p_expanded.clone());
+                let last_rev = std::cell::Cell::new(model.live.transfers.read(cx).p2p_revision());
                 subscriptions.push(cx.observe(&model.live.transfers, move |transfers, cx| {
-                    let p2p = transfers.read(cx).p2p();
+                    let t = transfers.read(cx);
+                    let rev = t.p2p_revision();
+                    if rev == last_rev.get() {
+                        // Unrelated HTTP download/upload tick — zero allocations, zero redraws.
+                        return;
+                    }
+                    last_rev.set(rev);
+                    let p2p = t.p2p();
                     let next: HashMap<String, crate::p2p_card::CardShape> = p2p
                         .iter()
-                        .map(|t| (t.transfer_id.clone(), crate::p2p_card::CardShape::of(t)))
+                        .map(|x| (x.transfer_id.clone(), crate::p2p_card::CardShape::of(x)))
                         .collect();
                     let shape_changed = *p2p_shapes.borrow() != next;
                     if shape_changed {
+                        p2p_expanded.borrow_mut().retain(|id| next.contains_key(id));
                         *p2p_shapes.borrow_mut() = next;
                         decibell_chat::invalidate_slots(cx);
                         return;

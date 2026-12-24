@@ -257,8 +257,9 @@ impl LinuxEncoderThread {
                 // anyway, and a broken encoder may never return from it.
                 if exit == LoopExit::Stopped {
                     let mut frames_sent = 0;
+                    let mut emit_scratch = EmitScratch::default();
                     for ef in encoder.flush() {
-                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, stream_start, &mut frames_sent);
+                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, stream_start, &mut frames_sent, &mut emit_scratch);
                     }
                 }
             });
@@ -383,12 +384,24 @@ fn open_next(
                 return Some((encoder, choice));
             }
             Err(e) => {
-                super::encoder_probe::note_failed(choice.candidate, choice.codec, &e);
+                if config.chroma_444 {
+                    super::encoder_probe::note_failed_444(choice.candidate, &e);
+                } else {
+                    super::encoder_probe::note_failed(choice.candidate, choice.codec, &e);
+                }
                 errors.push(format!("{}: {e}", choice.label));
             }
         }
     }
     None
+}
+
+/// Reusable scratch buffers for keyframe SEI tagging and description prefixing
+/// on Linux, avoiding fresh `Vec` allocations on every keyframe.
+#[derive(Default)]
+struct EmitScratch {
+    tagged: Vec<u8>,
+    prefixed: Vec<u8>,
 }
 
 /// Packetise + ship one encoded frame: UDP wire (with HEVC/AV1 keyframe
@@ -401,18 +414,22 @@ fn emit_encoded(
     cfg: &LinuxEncoderThreadConfig,
     stream_start: Instant,
     frames_sent: &mut u32,
+    scratch: &mut EmitScratch,
 ) {
     if ef.is_keyframe {
-        let mut tagged = Vec::new();
-        let hevc_lp = codec == 3 && ef.avcc_description.is_some();
+        scratch.tagged.clear();
+        // Linux H.265 (`encoder_linux.rs`) always emits 4-byte length-prefixed
+        // HVCC regardless of whether `build_hevc_hvcc` produced a description.
+        let hevc_lp = codec == 3;
         if super::video_packet::inject_keyframe_encoder_tag(
             codec,
             hevc_lp,
             super::video_packet::EncoderWireTag::from_backend(backend),
             &ef.data,
-            &mut tagged,
+            &mut scratch.tagged,
         ) {
-            ef.data = tagged;
+            ef.data.clear();
+            ef.data.extend_from_slice(&scratch.tagged);
         }
     }
 
@@ -420,18 +437,17 @@ fn emit_encoded(
     // description (hvcC / av1C). Prefix it with the magic tag + BE length
     // so receivers strip it back out — identical to the renderer path's
     // send_video_frame. H.264 carries SPS/PPS inline in Annex B.
-    let prefixed;
     let wire: &[u8] = if ef.is_keyframe && (codec == 3 || codec == 4) {
         if let Some(desc) = ef.avcc_description.as_ref() {
-            let mut buf = Vec::with_capacity(
+            scratch.prefixed.clear();
+            scratch.prefixed.reserve(
                 WIRE_DESCRIPTION_MAGIC.len() + 4 + desc.len() + ef.data.len(),
             );
-            buf.extend_from_slice(&WIRE_DESCRIPTION_MAGIC);
-            buf.extend_from_slice(&(desc.len() as u32).to_be_bytes());
-            buf.extend_from_slice(desc);
-            buf.extend_from_slice(&ef.data);
-            prefixed = buf;
-            &prefixed
+            scratch.prefixed.extend_from_slice(&WIRE_DESCRIPTION_MAGIC);
+            scratch.prefixed.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+            scratch.prefixed.extend_from_slice(desc);
+            scratch.prefixed.extend_from_slice(&ef.data);
+            &scratch.prefixed
         } else {
             &ef.data
         }
@@ -554,6 +570,7 @@ fn run_encode_loop<E: FrameEncoder>(
     let mut thumbnails_sent = 0u32;
     let mut consecutive_failures = 0u32;
     let mut last_failure_warn: Option<Instant> = None;
+    let mut emit_scratch = EmitScratch::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -622,9 +639,13 @@ fn run_encode_loop<E: FrameEncoder>(
                 while let Some(ef) = next {
                     if !proven {
                         proven = true;
-                        super::encoder_probe::note_working(current.candidate, current.codec);
+                        if cfg.chroma_444 {
+                            super::encoder_probe::note_working_444(current.candidate);
+                        } else {
+                            super::encoder_probe::note_working(current.candidate, current.codec);
+                        }
                     }
-                    emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, stream_start, &mut frames_sent);
+                    emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, stream_start, &mut frames_sent, &mut emit_scratch);
                     next = encoder.receive_pending();
                 }
                 trial_failure = trial_verdict(proven, consecutive_failures, frames_in, cfg.fps, None);
@@ -651,7 +672,11 @@ fn run_encode_loop<E: FrameEncoder>(
             // The backend opened and cannot encode: the next one takes
             // over, on the same capture. Only the last one's failure ends
             // the stream.
-            super::encoder_probe::note_failed(current.candidate, current.codec, &why);
+            if cfg.chroma_444 {
+                super::encoder_probe::note_failed_444(current.candidate, &why);
+            } else {
+                super::encoder_probe::note_failed(current.candidate, current.codec, &why);
+            }
             let mut errors = vec![format!("{}: {why}", current.label)];
             match open_next(&mut errors) {
                 Some((next_encoder, next_choice)) => {

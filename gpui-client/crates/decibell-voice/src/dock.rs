@@ -417,6 +417,7 @@ impl Render for Dock {
         let share_t = motion::transition_flag(window, cx, "voice-dock-share-slot", show_share, SLOT_TRANSITION);
         let audio_t = motion::transition_flag(window, cx, "voice-dock-audio-slot", show_audio, SLOT_TRANSITION);
         let stop_t = motion::transition_flag(window, cx, "voice-dock-stop-slot", show_stop, SLOT_TRANSITION);
+        let clip_t = motion::transition_flag(window, cx, "voice-dock-clip-slot", show_clip, SLOT_TRANSITION);
         let annotate_t = motion::transition_flag(window, cx, "voice-dock-annotate-slot", show_annotate, SLOT_TRANSITION);
         let clear_ann_t = motion::transition_flag(
             window,
@@ -483,6 +484,31 @@ impl Render for Dock {
                 departing_dock_button(IconName::StageEyeOff, Tone::Danger, cx).into_any_element()
             };
             animated_slot(stop_t, BUTTON, btn)
+        }).flatten();
+        let clip_slot = (clip_t > 0.001).then(|| {
+            let btn = if show_clip {
+                let focused_other = self.focused.filter(|&u| u != me);
+                let (target_kind, label) = if focused_other.is_some() {
+                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of this stream")
+                } else if streaming {
+                    (decibell_core::media::clip::ClipSourceKind::OwnStream, "Save clip of your stream")
+                } else {
+                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of watched stream")
+                };
+                dock_button(
+                    "dock-save-clip",
+                    label,
+                    IconName::TransfersKindVideo,
+                    Tone::Soft,
+                    false,
+                    cx,
+                    move |_, _, cx| actions::clips::save_clip_for(target_kind, cx),
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, cx).into_any_element()
+            };
+            animated_slot(clip_t, BUTTON, btn)
         }).flatten();
         let annotate_active = model.live.voice.annotations.read(cx).active;
         let annotate_slot = (annotate_t > 0.001).then(|| {
@@ -782,26 +808,7 @@ impl Render for Dock {
             .children(share_slot)
             .children(audio_slot)
             .children(stop_slot)
-            .children(show_clip.then(|| {
-                let own_uid = model.auth.read(cx).uid;
-                let focused_other = self.focused.filter(|&u| u != own_uid);
-                let (target_kind, label) = if focused_other.is_some() {
-                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of this stream")
-                } else if streaming {
-                    (decibell_core::media::clip::ClipSourceKind::OwnStream, "Save clip of your stream")
-                } else {
-                    (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of watched stream")
-                };
-                div().flex().flex_none().items_center().pl(px(GAP)).child(dock_button(
-                    "dock-save-clip",
-                    label,
-                    IconName::TransfersKindVideo,
-                    Tone::Soft,
-                    false,
-                    cx,
-                    move |_, _, cx| actions::clips::save_clip_for(target_kind, cx),
-                ))
-            }))
+            .children(clip_slot)
             .children(annotate_slot)
             .children(clear_ann_slot)
             .children(takeover_div_slot)

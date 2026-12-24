@@ -74,7 +74,9 @@ const fn max_usize(a: usize, b: usize) -> usize {
 const MAX_INNER: usize = max_usize(PACKET_TOTAL_SIZE, 45 + UDP_MAX_PAYLOAD);
 const MAX_OUTER: usize = MAX_INNER + SEAL_OVERHEAD;
 /// Counters this far behind the highest seen are rejected outright.
-const REPLAY_WINDOW: u64 = 1024;
+/// Wide enough to cover high-BDP P2P file transfers (`MAX_CWND = 2048`).
+const REPLAY_WINDOW: u64 = 4096;
+const REPLAY_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
 /// Highest counter we will ever send — refuse past this rather than
 /// risk a nonce reuse.
 const TX_COUNTER_LIMIT: u64 = 1 << 63;
@@ -95,17 +97,17 @@ pub struct SocketKeys {
     pub rx_salt: [u8; 4],
 }
 
-/// 1024-bit sliding replay window keyed on the sender's counter.
+/// 4096-bit sliding replay window keyed on the sender's counter.
 struct ReplayWindow {
     seen_any: bool,
     highest: u64,
     /// bit i (LSB-first across words) == counter `highest - i` was seen.
-    bits: [u64; 16],
+    bits: [u64; REPLAY_WORDS],
 }
 
 impl ReplayWindow {
     fn new() -> Self {
-        Self { seen_any: false, highest: 0, bits: [0; 16] }
+        Self { seen_any: false, highest: 0, bits: [0; REPLAY_WORDS] }
     }
 
     fn get(&self, i: u64) -> bool {
@@ -118,17 +120,17 @@ impl ReplayWindow {
         self.bits[i / 64] |= 1u64 << (i % 64);
     }
 
-    /// Shift the whole 1024-bit map towards older indices by `n`.
+    /// Shift the whole 4096-bit map towards older indices by `n`.
     fn shift_up(&mut self, n: u64) {
         if n >= REPLAY_WINDOW {
-            self.bits = [0; 16];
+            self.bits = [0; REPLAY_WORDS];
             return;
         }
         let n = n as usize;
         let ws = n / 64;
         let bs = n % 64;
-        let mut out = [0u64; 16];
-        for w in (0..16).rev() {
+        let mut out = [0u64; REPLAY_WORDS];
+        for w in (0..REPLAY_WORDS).rev() {
             if w < ws {
                 break;
             }
@@ -149,7 +151,7 @@ impl ReplayWindow {
         if !self.seen_any {
             self.seen_any = true;
             self.highest = ctr;
-            self.bits = [0; 16];
+            self.bits = [0; REPLAY_WORDS];
             self.set(0);
             return true;
         }

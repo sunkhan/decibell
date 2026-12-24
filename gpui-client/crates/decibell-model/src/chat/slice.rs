@@ -491,28 +491,39 @@ impl MessageSlice {
             return;
         }
         let len = self.rows.len();
-        // One tail scan: the last stored row, and a bubble in the trailing block echoing us.
-        let mut last_real: Option<usize> = None;
+        // One tail scan: keep trailing optimistic chat bubbles (`id == 0 && p2p_transfer_id.is_none()`)
+        // at the bottom, while leaving session-live P2P transfer cards anchored chronologically so
+        // newer DMs appear below them instead of jumping above them.
+        let mut last_anchor: Option<usize> = None;
+        let mut last_real_id: Option<i64> = None;
         let mut nonce_match: Option<usize> = None;
         for i in (0..len).rev() {
             let m = &self.rows[i];
             if m.id == 0 {
-                if nonce_match.is_none() && incoming.nonce.is_some() && m.nonce == incoming.nonce {
+                if m.p2p_transfer_id.is_some() {
+                    if last_anchor.is_none() {
+                        last_anchor = Some(i);
+                    }
+                } else if nonce_match.is_none() && incoming.nonce.is_some() && m.nonce == incoming.nonce {
                     nonce_match = Some(i);
                 }
             } else {
-                last_real = Some(i);
+                if last_anchor.is_none() {
+                    last_anchor = Some(i);
+                }
+                last_real_id = Some(m.id);
                 break;
             }
         }
-        if last_real.is_none_or(|i| self.rows[i].id < incoming.id) {
-            let at = last_real.map_or(0, |i| i + 1);
+        if last_real_id.is_none_or(|id| id < incoming.id) {
+            let at = last_anchor.map_or(0, |i| i + 1);
             match nonce_match {
                 // The echo of our send takes its bubble's place when it would land there.
                 Some(n) if n == at => self.replace_row(at, incoming),
                 Some(n) => {
                     self.remove_row(n);
-                    self.insert_row(at, incoming);
+                    let adj_at = if n < at { at - 1 } else { at };
+                    self.insert_row(adj_at, incoming);
                 }
                 None => self.insert_row(at, incoming),
             }
@@ -520,7 +531,7 @@ impl MessageSlice {
             return;
         }
         // Back-fill, out of order, or a duplicate: after the last stored row with a smaller
-        // id, optimistic rows ignored for the position.
+        // id, optimistic rows ignored for the position, keeping anchored P2P cards by timestamp.
         let mut filtered: Vec<Row> = Vec::with_capacity(len + 1);
         for m in &self.rows {
             if m.id == incoming.id {
@@ -540,6 +551,12 @@ impl MessageSlice {
             if i == 0 {
                 at = 0;
             }
+        }
+        while at < filtered.len()
+            && filtered[at].p2p_transfer_id.is_some()
+            && filtered[at].timestamp <= incoming.timestamp
+        {
+            at += 1;
         }
         filtered.insert(at, incoming);
         self.set_rows(filtered);

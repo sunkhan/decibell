@@ -342,8 +342,9 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                 .map(|x| x.state);
             let is_new_offer = model.live.transfers.update(cx, |t, cx| t.upsert_p2p(snap.clone(), cx));
 
-            // Keep a session-live inline card in the peer's DM timeline.
-            if snap.peer_uid > 0 {
+            // Insert the session-live inline card in the peer's DM timeline once on first sight
+            // (skipping Arc<Message> allocations & slice scans on every 250 ms progress tick).
+            if prev_state.is_none() && snap.peer_uid > 0 {
                 let fallback_peer: gpui::SharedString = snap.peer_name.clone().into();
                 let peer_name = model.name_of(snap.peer_uid, &fallback_peer, cx);
                 let (sender_uid, sender_name) = match snap.direction {

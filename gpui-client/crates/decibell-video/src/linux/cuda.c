@@ -14,6 +14,7 @@
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,11 +22,72 @@
 #define CUDA_EXTERNAL_MEMORY_DEDICATED 0x1
 #endif
 
+// PTX 6.0 (sm_50+) kernel: interleaves planar 8-bit U and V planes of a YUV444P
+// NVDEC CUDA frame into a 256-byte-aligned RG8 buffer (byte 0 = U, byte 1 = V)
+// ready for cuMemcpy2DAsync into the imported Vulkan RG8_UNORM slot array.
+static const char kInterleaveUv444Ptx[] =
+    ".version 6.0\n"
+    ".target sm_50\n"
+    ".address_size 64\n"
+    ".visible .entry interleave_uv_444(\n"
+    "    .param .u64 u_ptr,\n"
+    "    .param .u32 u_pitch,\n"
+    "    .param .u64 v_ptr,\n"
+    "    .param .u32 v_pitch,\n"
+    "    .param .u64 dst_ptr,\n"
+    "    .param .u32 dst_pitch,\n"
+    "    .param .u32 width,\n"
+    "    .param .u32 height\n"
+    ") {\n"
+    "    .reg .pred %p<3>;\n"
+    "    .reg .b16 %rs<4>;\n"
+    "    .reg .b32 %r<12>;\n"
+    "    .reg .b64 %rd<10>;\n"
+    "    mov.u32 %r0, %ctaid.x;\n"
+    "    mov.u32 %r1, %ntid.x;\n"
+    "    mov.u32 %r2, %tid.x;\n"
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
+    "    mov.u32 %r4, %ctaid.y;\n"
+    "    mov.u32 %r5, %ntid.y;\n"
+    "    mov.u32 %r6, %tid.y;\n"
+    "    mad.lo.u32 %r7, %r4, %r5, %r6;\n"
+    "    ld.param.u32 %r8, [width];\n"
+    "    ld.param.u32 %r9, [height];\n"
+    "    setp.ge.u32 %p0, %r3, %r8;\n"
+    "    setp.ge.u32 %p1, %r7, %r9;\n"
+    "    or.pred %p2, %p0, %p1;\n"
+    "    @%p2 bra DONE;\n"
+    "    ld.param.u64 %rd0, [u_ptr];\n"
+    "    ld.param.u32 %r10, [u_pitch];\n"
+    "    mad.wide.u32 %rd1, %r7, %r10, %rd0;\n"
+    "    cvt.u64.u32 %rd2, %r3;\n"
+    "    add.u64 %rd3, %rd1, %rd2;\n"
+    "    ld.global.u8 %rs0, [%rd3];\n"
+    "    ld.param.u64 %rd4, [v_ptr];\n"
+    "    ld.param.u32 %r11, [v_pitch];\n"
+    "    mad.wide.u32 %rd5, %r7, %r11, %rd4;\n"
+    "    add.u64 %rd6, %rd5, %rd2;\n"
+    "    ld.global.u8 %rs1, [%rd6];\n"
+    "    shl.b16 %rs2, %rs1, 8;\n"
+    "    or.b16 %rs3, %rs0, %rs2;\n"
+    "    ld.param.u64 %rd7, [dst_ptr];\n"
+    "    ld.param.u32 %r10, [dst_pitch];\n"
+    "    mad.wide.u32 %rd8, %r7, %r10, %rd7;\n"
+    "    shl.b64 %rd9, %rd2, 1;\n"
+    "    add.u64 %rd8, %rd8, %rd9;\n"
+    "    st.global.u16 [%rd8], %rs3;\n"
+    "DONE:\n"
+    "    ret;\n"
+    "}\n";
+
 typedef struct DbvCuda {
     CudaFunctions *cu;      // our own table of the library's entry points (FFmpeg's is private to it)
     AVBufferRef *device;    // FFmpeg's CUDA device context: owns the CUDA context the decoder runs in
     CUcontext ctx;
     CUstream stream;
+    pthread_mutex_t uv_lock;
+    CUmodule uv_module;
+    CUfunction uv_kernel;
 } DbvCuda;
 
 typedef struct DbvCudaPlane {
@@ -33,6 +95,11 @@ typedef struct DbvCudaPlane {
     CUmipmappedArray mipmap;
     CUarray array;
 } DbvCudaPlane;
+
+typedef struct DbvCudaUvScratch {
+    CUdeviceptr ptr;
+    size_t pitch;
+} DbvCudaUvScratch;
 
 // CUDA's result codes that explain a failure here (cuda.h; nv-codec-headers declares only a few of them).
 static const char *cu_name(CUresult result)
@@ -124,6 +191,7 @@ DbvCuda *dbv_cuda_open(const uint8_t uuid[16], char *err, int err_len)
     cuda->device = device;
     cuda->ctx = hwctx->cuda_ctx;
     cuda->stream = hwctx->stream;
+    pthread_mutex_init(&cuda->uv_lock, NULL);
     return cuda;
 }
 
@@ -131,6 +199,16 @@ void dbv_cuda_close(DbvCuda *cuda)
 {
     if (!cuda)
         return;
+    if (cuda->uv_module && cuda->cu && cuda->cu->cuModuleUnload) {
+        CUcontext dummy;
+        if (cuda->cu->cuCtxPushCurrent(cuda->ctx) == CUDA_SUCCESS) {
+            cuda->cu->cuModuleUnload(cuda->uv_module);
+            cuda->cu->cuCtxPopCurrent(&dummy);
+        }
+        cuda->uv_module = NULL;
+        cuda->uv_kernel = NULL;
+    }
+    pthread_mutex_destroy(&cuda->uv_lock);
     av_buffer_unref(&cuda->device);
     cuda_free_functions(&cuda->cu);
     av_free(cuda);
@@ -260,6 +338,154 @@ int dbv_cuda_copy(DbvCuda *cuda, const AVFrame *frame, int width, int height, co
             .Height = plane ? (size_t)((height + 1) / 2) : (size_t)height,
         };
         result = cu->cuMemcpy2DAsync(&copy, cuda->stream);
+    }
+    if (result == CUDA_SUCCESS) {
+        if (semaphore) {
+            CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS params = { 0 };
+            what = "cuSignalExternalSemaphoresAsync";
+            result = cu->cuSignalExternalSemaphoresAsync(&semaphore, &params, 1, cuda->stream);
+        } else {
+            what = "cuStreamSynchronize";
+            result = cu->cuStreamSynchronize(cuda->stream);
+        }
+    }
+    cu->cuCtxPopCurrent(&dummy);
+    return result == CUDA_SUCCESS ? 0 : fail(err, err_len, what, result);
+}
+
+// Lazily loads the embedded PTX UV-interleave kernel on `cuda->ctx` (caller already pushed ctx).
+static int ensure_uv_kernel_locked(DbvCuda *cuda, char *err, int err_len)
+{
+    CudaFunctions *cu = cuda->cu;
+    if (cuda->uv_kernel)
+        return 0;
+    if (!cu->cuModuleLoadData || !cu->cuModuleGetFunction || !cu->cuLaunchKernel ||
+        !cu->cuMemAlloc || !cu->cuMemFree) {
+        snprintf(err, (size_t)err_len, "this CUDA library lacks module/kernel entry points for 4:4:4 unpack");
+        return -1;
+    }
+    CUmodule mod = NULL;
+    CUfunction fn = NULL;
+    CUresult result = cu->cuModuleLoadData(&mod, kInterleaveUv444Ptx);
+    if (result != CUDA_SUCCESS)
+        return fail(err, err_len, "cuModuleLoadData (4:4:4 UV interleave)", result);
+    result = cu->cuModuleGetFunction(&fn, mod, "interleave_uv_444");
+    if (result != CUDA_SUCCESS) {
+        if (cu->cuModuleUnload)
+            cu->cuModuleUnload(mod);
+        return fail(err, err_len, "cuModuleGetFunction (interleave_uv_444)", result);
+    }
+    cuda->uv_module = mod;
+    cuda->uv_kernel = fn;
+    return 0;
+}
+
+int dbv_cuda_alloc_uv_scratch(DbvCuda *cuda, int width, int height, DbvCudaUvScratch *out,
+                              char *err, int err_len)
+{
+    CudaFunctions *cu = cuda->cu;
+    CUcontext dummy;
+    memset(out, 0, sizeof *out);
+    if (!cu->cuMemAlloc || !cu->cuMemFree) {
+        snprintf(err, (size_t)err_len, "this CUDA library lacks cuMemAlloc for 4:4:4 unpack");
+        return -1;
+    }
+    CUresult result = cu->cuCtxPushCurrent(cuda->ctx);
+    if (result != CUDA_SUCCESS)
+        return fail(err, err_len, "cuCtxPushCurrent", result);
+    pthread_mutex_lock(&cuda->uv_lock);
+    int kret = ensure_uv_kernel_locked(cuda, err, err_len);
+    pthread_mutex_unlock(&cuda->uv_lock);
+    if (kret != 0) {
+        cu->cuCtxPopCurrent(&dummy);
+        return kret;
+    }
+    size_t pitch = ((size_t)width * 2u + 255u) & ~(size_t)255u;
+    size_t bytes = pitch * (size_t)height;
+    result = cu->cuMemAlloc(&out->ptr, bytes);
+    cu->cuCtxPopCurrent(&dummy);
+    if (result != CUDA_SUCCESS)
+        return fail(err, err_len, "cuMemAlloc (4:4:4 UV scratch)", result);
+    out->pitch = pitch;
+    return 0;
+}
+
+void dbv_cuda_free_uv_scratch(DbvCuda *cuda, DbvCudaUvScratch *scratch)
+{
+    CudaFunctions *cu = cuda->cu;
+    CUcontext dummy;
+    if (!scratch->ptr || !cu->cuMemFree || cu->cuCtxPushCurrent(cuda->ctx) != CUDA_SUCCESS)
+        return;
+    cu->cuMemFree(scratch->ptr);
+    cu->cuCtxPopCurrent(&dummy);
+    memset(scratch, 0, sizeof *scratch);
+}
+
+// Copies a YUV444P AV_PIX_FMT_CUDA frame (`width` x `height`, three pitch-linear planes Y, U, V)
+// into full-resolution R8 (`luma`) and RG8 (`chroma`) CUDA-imported Vulkan arrays:
+//   1. cuMemcpy2DAsync: Y -> luma->array
+//   2. interleave_uv_444 PTX kernel: U + V -> per-stream uv_scratch (RG8 pitch-linear)
+//   3. cuMemcpy2DAsync: uv_scratch -> chroma->array
+//   4. signal external Vulkan semaphore (or cuStreamSynchronize fallback).
+int dbv_cuda_copy_444(DbvCuda *cuda, const AVFrame *frame, int width, int height,
+                      const DbvCudaPlane *luma, const DbvCudaPlane *chroma,
+                      const DbvCudaUvScratch *scratch, CUexternalSemaphore semaphore,
+                      char *err, int err_len)
+{
+    CudaFunctions *cu = cuda->cu;
+    CUcontext dummy;
+    CUresult result = cu->cuCtxPushCurrent(cuda->ctx);
+    if (result != CUDA_SUCCESS)
+        return fail(err, err_len, "cuCtxPushCurrent", result);
+    const char *what = "cuMemcpy2DAsync (Y 4:4:4)";
+    CUDA_MEMCPY2D copy_y = {
+        .srcMemoryType = CU_MEMORYTYPE_DEVICE,
+        .srcDevice = (CUdeviceptr)frame->data[0],
+        .srcPitch = (size_t)frame->linesize[0],
+        .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+        .dstArray = luma->array,
+        .WidthInBytes = (size_t)width,
+        .Height = (size_t)height,
+    };
+    result = cu->cuMemcpy2DAsync(&copy_y, cuda->stream);
+    if (result == CUDA_SUCCESS) {
+        uint64_t u_ptr = (uint64_t)(CUdeviceptr)frame->data[1];
+        uint32_t u_pitch = (uint32_t)frame->linesize[1];
+        uint64_t v_ptr = (uint64_t)(CUdeviceptr)frame->data[2];
+        uint32_t v_pitch = (uint32_t)frame->linesize[2];
+        uint64_t dst_ptr = (uint64_t)scratch->ptr;
+        uint32_t dst_pitch = (uint32_t)scratch->pitch;
+        uint32_t w = (uint32_t)width;
+        uint32_t h = (uint32_t)height;
+        void *params[] = {
+            &u_ptr, &u_pitch, &v_ptr, &v_pitch, &dst_ptr, &dst_pitch, &w, &h
+        };
+        what = "cuLaunchKernel (interleave_uv_444)";
+        result = cu->cuLaunchKernel(
+            cuda->uv_kernel,
+            (w + 15u) / 16u,
+            (h + 15u) / 16u,
+            1u,
+            16u,
+            16u,
+            1u,
+            0u,
+            cuda->stream,
+            params,
+            NULL);
+    }
+    if (result == CUDA_SUCCESS) {
+        what = "cuMemcpy2DAsync (UV 4:4:4)";
+        CUDA_MEMCPY2D copy_uv = {
+            .srcMemoryType = CU_MEMORYTYPE_DEVICE,
+            .srcDevice = scratch->ptr,
+            .srcPitch = scratch->pitch,
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = chroma->array,
+            .WidthInBytes = (size_t)width * 2u,
+            .Height = (size_t)height,
+        };
+        result = cu->cuMemcpy2DAsync(&copy_uv, cuda->stream);
     }
     if (result == CUDA_SUCCESS) {
         if (semaphore) {

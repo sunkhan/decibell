@@ -19,6 +19,7 @@ use std::time::Instant;
 use super::frame_crypto::{self, SharedKeyRing};
 use super::frame_pool::FramePool;
 use super::packet::{
+    parse_annotation_ack, AnnotationPacketView, PACKET_TYPE_ANNOTATION, PACKET_TYPE_ANNOTATION_ACK,
     PACKET_TYPE_PING, PACKET_TYPE_REMOTE_INPUT, PACKET_TYPE_REMOTE_INPUT_SEALED,
     REMOTE_INPUT_MAX_PAYLOAD, RemoteInputPacketView,
 };
@@ -31,7 +32,7 @@ use super::video_receiver::{ReassembledFrame, VideoReceiver};
 use crate::events::{self, StreamFrame};
 
 /// What a datagram asks of the receive loop beyond frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Control {
     None,
     /// A watcher asked us (the streamer) for a keyframe.
@@ -51,6 +52,16 @@ pub(crate) enum Control {
         len: u16,
         payload: [u8; REMOTE_INPUT_MAX_PAYLOAD],
     },
+    /// P2P DM call live stream annotation datagram (inside `MediaSocket::Sealed`).
+    Annotation {
+        from_uid: i64,
+        stream_owner_uid: i64,
+        msg_id: u32,
+        flags: u8,
+        body: Vec<u8>,
+    },
+    /// Lightweight ACK for a reliable P2P DM call annotation datagram.
+    AnnotationAck { msg_id: u32 },
 }
 
 pub(crate) struct VideoRecvPath {
@@ -124,8 +135,10 @@ impl VideoRecvPath {
         } else if packet_type == PACKET_TYPE_FEC {
             // Only a full-size FEC datagram parses (see FecFragment).
             if let Some(fec) = FecFragment::parse(dgram) {
-                let want = sender_id_slice(fec.sender_id)
-                    .is_some_and(|id| super::is_watched(id) && events::is_stream_frame_sink(id));
+                let want = sender_id_slice(fec.sender_id).is_some_and(|id| {
+                    super::is_watched(id)
+                        && (events::is_stream_frame_sink(id) || super::clip::wants_watched_stream(id))
+                });
                 if !want {
                     self.receiver.remove_sender(fec.sender_id);
                     return Control::None;
@@ -186,6 +199,20 @@ impl VideoRecvPath {
                         }
                     }
                 }
+            }
+        } else if self.ring.is_none() && packet_type == PACKET_TYPE_ANNOTATION {
+            if let Some(view) = AnnotationPacketView::parse(dgram) {
+                return Control::Annotation {
+                    from_uid: view.from_uid,
+                    stream_owner_uid: view.stream_owner_uid,
+                    msg_id: view.msg_id,
+                    flags: view.flags,
+                    body: view.body.to_vec(),
+                };
+            }
+        } else if self.ring.is_none() && packet_type == PACKET_TYPE_ANNOTATION_ACK {
+            if let Some(msg_id) = parse_annotation_ack(dgram) {
+                return Control::AnnotationAck { msg_id };
             }
         }
         Control::None

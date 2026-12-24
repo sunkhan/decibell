@@ -6,8 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Maximum files allowed in one P2P batch to guard receiver memory / inode exhaustion.
 pub const MAX_BATCH_ITEMS: usize = 100_000;
@@ -84,7 +84,7 @@ pub fn sanitize_segment(raw: &str) -> String {
             name = "file".to_string();
         }
     }
-    let stem_upper = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem_upper = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     if WINDOWS_RESERVED.contains(&stem_upper.as_str()) {
         name = format!("_{name}");
     }
@@ -317,9 +317,13 @@ pub fn validate_remote_manifest(
     if manifest.items.is_empty() || manifest.items.len() > MAX_BATCH_ITEMS {
         return Err("Manifest item count out of bounds".into());
     }
+    let max_dirs = (expected_file_count as usize).saturating_add(4096);
     let mut actual_files: u32 = 0;
+    let mut actual_dirs: usize = 0;
     let mut actual_bytes: u64 = 0;
-    let mut seen = HashSet::with_capacity(manifest.items.len());
+    let mut seen_lower = HashSet::with_capacity(manifest.items.len());
+    let mut dir_paths = HashSet::new();
+    let mut file_paths = HashSet::with_capacity(manifest.items.len());
     let mut rel_paths = Vec::with_capacity(manifest.items.len());
 
     for (i, item) in manifest.items.iter().enumerate() {
@@ -327,10 +331,41 @@ pub fn validate_remote_manifest(
             return Err("Manifest indices out of order".into());
         }
         let (norm, pb) = sanitize_remote_rel_path(&item.rel_path)?;
-        if !seen.insert(norm) {
+        let lower = norm.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
             return Err("Duplicate relative path in manifest".into());
         }
-        if !item.is_dir {
+        // Reject file/directory prefix conflicts (e.g. file "a" and "a/b").
+        let mut cursor = lower.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if file_paths.contains(parent) {
+                return Err("Manifest path conflicts with file ancestor".into());
+            }
+            dir_paths.insert(parent.to_string());
+            cursor = parent;
+        }
+        if item.is_dir {
+            actual_dirs += 1;
+            if actual_dirs > max_dirs {
+                return Err("Manifest directory count exceeds limit".into());
+            }
+            if file_paths.contains(&lower) {
+                return Err("Manifest directory conflicts with file path".into());
+            }
+            dir_paths.insert(lower);
+        } else {
+            if dir_paths.contains(&lower) {
+                return Err("Manifest file conflicts with directory path".into());
+            }
+            // Reject `.part` sidecar collisions within the same batch ("x" and "x.part").
+            if let Some(stem) = lower.strip_suffix(".part") {
+                if file_paths.contains(stem) {
+                    return Err("Manifest file collides with .part sidecar".into());
+                }
+            } else if file_paths.contains(&format!("{lower}.part")) {
+                return Err("Manifest file collides with .part sidecar".into());
+            }
+            file_paths.insert(lower);
             actual_files = actual_files.saturating_add(1);
             actual_bytes = actual_bytes
                 .checked_add(item.size_bytes)
@@ -339,14 +374,16 @@ pub fn validate_remote_manifest(
         rel_paths.push(pb);
     }
 
-    if actual_files != expected_file_count {
+    if actual_files != expected_file_count || manifest.file_count != expected_file_count {
         return Err(format!(
-            "Manifest file count mismatch (offered {expected_file_count}, got {actual_files})"
+            "Manifest file count mismatch (offered {expected_file_count}, got {actual_files}, header {})",
+            manifest.file_count
         ));
     }
-    if actual_bytes != expected_total_bytes {
+    if actual_bytes != expected_total_bytes || manifest.total_bytes != expected_total_bytes {
         return Err(format!(
-            "Manifest total size mismatch (offered {expected_total_bytes}, got {actual_bytes})"
+            "Manifest total size mismatch (offered {expected_total_bytes}, got {actual_bytes}, header {})",
+            manifest.total_bytes
         ));
     }
     Ok(rel_paths)
@@ -388,10 +425,48 @@ pub fn with_part(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Compute the SHA-256 of the first `len` bytes of `path` using `ring` (hardware SHA-NI)
+/// and return both the prefix digest and the live `Sha256Context` primed at offset `len`
+/// so callers can continue hashing the remainder of the file in a single pass.
+///
+/// Calls `on_tick` periodically (~every 4 MiB) so callers can check cancellation flags and
+/// emit UDP keepalives while hashing multi-GB resumed prefixes.
+pub fn hash_file_prefix_with_context(
+    path: &Path,
+    len: u64,
+    mut on_tick: impl FnMut() -> Result<(), String>,
+) -> Result<([u8; 32], Sha256Context), String> {
+    let mut f = File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    let mut since_tick: usize = 0;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f
+            .read(&mut buf[..want])
+            .map_err(|e| format!("read prefix '{}': {e}", path.display()))?;
+        if n == 0 {
+            return Err("file shorter than requested prefix length".into());
+        }
+        ctx.update(&buf[..n]);
+        remaining -= n as u64;
+        since_tick += n;
+        if since_tick >= 4 * 1024 * 1024 {
+            since_tick = 0;
+            on_tick()?;
+        }
+    }
+    let digest = ctx.clone().finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok((out, ctx))
+}
+
 /// Compute the SHA-256 of the first `len` bytes of `path`.
 pub fn hash_file_prefix(path: &Path, len: u64) -> io::Result<[u8; 32]> {
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut ctx = Sha256Context::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut remaining = len;
     while remaining > 0 {
@@ -403,10 +478,13 @@ pub fn hash_file_prefix(path: &Path, len: u64) -> io::Result<[u8; 32]> {
                 "file shorter than requested prefix length",
             ));
         }
-        hasher.update(&buf[..n]);
+        ctx.update(&buf[..n]);
         remaining -= n as u64;
     }
-    Ok(hasher.finalize().into())
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -430,8 +508,72 @@ mod tests {
     #[test]
     fn sanitizes_windows_reserved_names() {
         assert_eq!(sanitize_segment("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_segment("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_segment("NUL   .bin"), "_NUL   .bin");
         assert_eq!(sanitize_segment("nul"), "_nul");
         assert_eq!(sanitize_segment("file:name?.mp4"), "file_name_.mp4");
+    }
+
+    #[test]
+    fn rejects_manifest_collisions_and_dir_bombs() {
+        let mk_item = |index: u32, rel_path: &str, size_bytes: u64, is_dir: bool| ManifestItem {
+            index,
+            rel_path: rel_path.to_string(),
+            size_bytes,
+            is_dir,
+        };
+        // Case-insensitive duplicate rejected.
+        let dup = BatchManifest {
+            display_name: "f".into(),
+            is_folder: true,
+            file_count: 2,
+            total_bytes: 10,
+            items: vec![
+                mk_item(0, "Report.pdf", 5, false),
+                mk_item(1, "report.pdf", 5, false),
+            ],
+        };
+        assert!(validate_remote_manifest(&dup, 2, 10).is_err());
+
+        // File/directory prefix conflict rejected.
+        let prefix = BatchManifest {
+            display_name: "f".into(),
+            is_folder: true,
+            file_count: 2,
+            total_bytes: 10,
+            items: vec![
+                mk_item(0, "a", 5, false),
+                mk_item(1, "a/b.txt", 5, false),
+            ],
+        };
+        assert!(validate_remote_manifest(&prefix, 2, 10).is_err());
+
+        // `.part` sidecar collision rejected.
+        let part_clash = BatchManifest {
+            display_name: "f".into(),
+            is_folder: true,
+            file_count: 2,
+            total_bytes: 10,
+            items: vec![
+                mk_item(0, "movie.mp4", 5, false),
+                mk_item(1, "movie.mp4.part", 5, false),
+            ],
+        };
+        assert!(validate_remote_manifest(&part_clash, 2, 10).is_err());
+
+        // Directory bomb rejected.
+        let mut items = vec![mk_item(0, "a.txt", 1, false)];
+        for i in 1..=5000u32 {
+            items.push(mk_item(i, &format!("d{i}"), 0, true));
+        }
+        let bomb = BatchManifest {
+            display_name: "f".into(),
+            is_folder: true,
+            file_count: 1,
+            total_bytes: 1,
+            items,
+        };
+        assert!(validate_remote_manifest(&bomb, 1, 1).is_err());
     }
 
     #[test]

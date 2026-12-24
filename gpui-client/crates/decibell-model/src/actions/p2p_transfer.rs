@@ -79,7 +79,20 @@ pub fn cancel(transfer_id: String, cx: &mut App) {
 
 pub fn remove(transfer_id: String, cx: &mut App) {
     if let Some(m) = model(cx) {
+        let peer_uid = m
+            .live
+            .transfers
+            .read(cx)
+            .p2p()
+            .iter()
+            .find(|x| x.transfer_id == transfer_id)
+            .map(|x| x.peer_uid);
         m.live.transfers.update(cx, |t, cx| t.remove_p2p(&transfer_id, cx));
+        if let Some(peer) = peer_uid
+            && let Some(slice) = m.dm.list.read(cx).slice(peer).cloned()
+        {
+            slice.update(cx, |s, cx| s.remove_p2p_transfer(&transfer_id, cx));
+        }
     }
     call(cx, core_p2p::remove(transfer_id), |_, _| {});
 }

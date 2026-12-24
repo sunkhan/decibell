@@ -373,6 +373,14 @@ impl Encoder {
             }
         }
 
+        // Explicit full VUI (primaries + trc + matrix + range): matches
+        // `encoder_linux.rs` so NVENC BGRA->YUV444's BT.601 matrix override
+        // isn't discarded as an incomplete VUI by WebCodecs / MP4 players.
+        unsafe {
+            let ctx_ptr = context.as_mut_ptr();
+            (*ctx_ptr).color_primaries = ff::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*ctx_ptr).color_trc = ff::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+        }
         context.set_colorspace(ff::color::Space::BT709);
         context.set_color_range(ff::color::Range::MPEG);
 

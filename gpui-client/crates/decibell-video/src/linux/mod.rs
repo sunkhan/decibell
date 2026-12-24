@@ -1090,6 +1090,15 @@ impl Backend for LinuxBackend {
         matches!(self.device(), Ok(Some(device)) if device.deep_planes())
     }
 
+    fn supports_wide_chroma(&self, backend: DecodeBackend, codec: Codec) -> bool {
+        backend == DecodeBackend::Nvdec
+            && codec == Codec::Hevc
+            && matches!(
+                self.device(),
+                Ok(Some(device)) if device.vendor == NVIDIA && device.has_extension(EXTERNAL_MEMORY_FD)
+            )
+    }
+
     fn collect(&self) {
         if let Some(context) = gpui_wgpu::shared_context() {
             // Runs the "submission finished" callbacks of frames the GPU has completed, which

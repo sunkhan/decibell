@@ -1648,6 +1648,14 @@ pub fn end_stream_from_capture(end: StreamEnd, notify: bool, cx: &mut App) {
             w.remove(me, cx);
         }
     });
+    let focused_now = model.live.voice.watching.read(cx).focused;
+    if me > 0 {
+        model
+            .live
+            .voice
+            .annotations
+            .update(cx, |a, cx| a.clear_stream(me, focused_now, cx));
+    }
     super::calls::announce_stream_stop(&model, cx);
     play(&model, Sound::StreamStop, cx);
     if !notify {
@@ -1702,6 +1710,7 @@ async fn probe_encoders(force: bool) -> Result<Vec<EncoderCap>, UiError> {
             label: c.label.into(),
             max_pixel_rate: c.max_pixel_rate,
             chroma_444: c.chroma_444,
+            chroma_444_label: c.chroma_444_label.map(Into::into),
         })
         .collect())
 }

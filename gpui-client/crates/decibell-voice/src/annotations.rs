@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use decibell_common::{display_name, user_name};
 use decibell_model::live::voice::annotations::{
-    AnnotationItem, AnnotationMsg, AnnotationShape, AnnotationTool, LASER_HOLD_TIMEOUT, LASER_TTL,
+    AnnotationMsg, AnnotationShape, AnnotationTool, LASER_HOLD_TIMEOUT, LASER_TTL,
     MAX_STROKE_POINTS, MAX_TEXT_BYTES, PALETTE_LEN, StrokeKind,
 };
 use decibell_model::{Model, Uid, actions};
@@ -32,10 +32,66 @@ const TOOLBAR_TRANSITION: Transition =
 const SEND_INTERVAL: Duration = Duration::from_millis(33);
 /// Local laser sampling interval (~80 Hz) so 1000 Hz gaming mice don't overflow the trail buffer.
 const LOCAL_LASER_INTERVAL: Duration = Duration::from_millis(12);
+/// Local stroke store-update interval (~80 Hz) so 1000 Hz mice don't wake every observer at 1 kHz.
+const LOCAL_STROKE_INTERVAL: Duration = Duration::from_millis(12);
 /// Minimum normalized frame distance between consecutive local laser samples.
 const MIN_LASER_STEP_SQ: f32 = 0.0025 * 0.0025;
 /// Minimum normalized frame distance between consecutive freehand pen samples.
 const MIN_PEN_STEP_SQ: f32 = 0.003 * 0.003;
+/// Ramer-Douglas-Peucker simplification tolerance on pen finalize (normalized `[0, 1]` space).
+const PEN_RDP_EPSILON: f32 = 0.0018;
+
+/// Simplify a freehand polyline using Ramer-Douglas-Peucker so finalized pen strokes use
+/// far fewer wire bytes and GPU tessellation vertices without visible loss of fidelity.
+fn simplify_rdp(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let eps_sq = epsilon * epsilon;
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0usize, points.len() - 1)];
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let (x0, y0) = points[start];
+        let (x1, y1) = points[end];
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+
+        let mut max_dist_sq = -1.0f32;
+        let mut max_idx = start;
+        for (i, &(px, py)) in points.iter().enumerate().take(end).skip(start + 1) {
+            let dist_sq = if len_sq <= 1e-12 {
+                (px - x0) * (px - x0) + (py - y0) * (py - y0)
+            } else {
+                let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
+                let proj_x = x0 + t * dx;
+                let proj_y = y0 + t * dy;
+                (px - proj_x) * (px - proj_x) + (py - proj_y) * (py - proj_y)
+            };
+            if dist_sq > max_dist_sq {
+                max_dist_sq = dist_sq;
+                max_idx = i;
+            }
+        }
+        if max_dist_sq > eps_sq && max_idx > start && max_idx < end {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+
+    points
+        .iter()
+        .zip(keep.iter())
+        .filter_map(|(&pt, &k)| k.then_some(pt))
+        .collect()
+}
 
 /// 5 vivid high-contrast swatch colors (Cyan, Coral, Amber, Emerald, Violet)
 /// tuned to pop cleanly over both dark IDEs and light documents.
@@ -91,6 +147,9 @@ struct ActiveStroke {
     color: u8,
     pinned: bool,
     points: Vec<(f32, f32)>,
+    local_point_count: usize,
+    sent_point_count: usize,
+    last_local: Instant,
     last_sent: Instant,
 }
 
@@ -187,6 +246,7 @@ impl AnnotationController {
     /// Cleanly abort any in-progress laser, drag, or text callout (e.g., on
     /// permission revocation, Takeover engagement, or closing annotation mode).
     pub fn cancel_active(&mut self, stream_owner: Option<Uid>, cx: &mut App) {
+        self.space_held = false;
         if self.laser_down {
             self.laser_down = false;
             self.last_laser_local = None;
@@ -194,7 +254,34 @@ impl AnnotationController {
                 self.finish_laser(owner, cx);
             }
         }
-        self.stroke = None;
+        if let Some(stroke) = self.stroke.take()
+            && let Some(owner) = stream_owner
+        {
+            let model = Model::global(cx).clone();
+            let me = model.auth.read(cx).uid;
+            let focused = model.live.voice.watching.read(cx).focused;
+            let msg = if stroke.points.len() >= 2 {
+                let points = if stroke.kind == StrokeKind::Pen {
+                    simplify_rdp(&stroke.points, PEN_RDP_EPSILON)
+                } else {
+                    stroke.points
+                };
+                AnnotationMsg::StrokeUpdate {
+                    id: stroke.id,
+                    kind: stroke.kind,
+                    pinned: stroke.pinned,
+                    finished: true,
+                    color: stroke.color,
+                    points,
+                }
+            } else {
+                AnnotationMsg::RemoveItem { id: stroke.id }
+            };
+            model.live.voice.annotations.update(cx, |a, cx| {
+                a.apply(owner, me, &msg, Instant::now(), focused, cx);
+            });
+            actions::annotations::send_annotation(owner, &msg, cx);
+        }
         self.text_draft = None;
     }
 
@@ -275,7 +362,10 @@ impl AnnotationController {
                     kind,
                     color,
                     pinned,
+                    local_point_count: points.len(),
+                    sent_point_count: points.len(),
                     points,
+                    last_local: now,
                     last_sent: now,
                 });
             }
@@ -348,16 +438,17 @@ impl AnnotationController {
                     let dy = v - last.1;
                     if dx * dx + dy * dy >= MIN_PEN_STEP_SQ {
                         if stroke.points.len() >= MAX_STROKE_POINTS {
-                            // Seamlessly finalize the current 256-point segment and
-                            // continue into a fresh connected segment so continuous
+                            // Seamlessly finalize the current 256-point segment (RDP-simplified)
+                            // and continue into a fresh connected segment so continuous
                             // freehand strokes never hit a hard length cap.
+                            let simplified = simplify_rdp(&stroke.points, PEN_RDP_EPSILON);
                             let done_msg = AnnotationMsg::StrokeUpdate {
                                 id: stroke.id,
                                 kind: stroke.kind,
                                 pinned: stroke.pinned,
                                 finished: true,
                                 color: stroke.color,
-                                points: stroke.points.clone(),
+                                points: simplified,
                             };
                             let next_id = model.live.voice.annotations.update(cx, |a, cx| {
                                 a.apply(stream_owner, me, &done_msg, now, focused, cx);
@@ -366,6 +457,9 @@ impl AnnotationController {
                             actions::annotations::send_annotation(stream_owner, &done_msg, cx);
                             stroke.id = next_id;
                             stroke.points = vec![last, (u, v)];
+                            stroke.local_point_count = 0;
+                            stroke.sent_point_count = 0;
+                            stroke.last_local = now;
                             stroke.last_sent = now;
                             rolled_over = true;
                         } else {
@@ -386,23 +480,56 @@ impl AnnotationController {
                 }
             };
             if changed {
-                let msg = AnnotationMsg::StrokeUpdate {
-                    id: stroke.id,
-                    kind: stroke.kind,
-                    pinned: stroke.pinned,
-                    finished: false,
-                    color: stroke.color,
-                    points: stroke.points.clone(),
-                };
-                model.live.voice.annotations.update(cx, |a, cx| {
-                    a.apply(stream_owner, me, &msg, now, focused, cx);
-                });
-                if rolled_over || now.saturating_duration_since(stroke.last_sent) >= SEND_INTERVAL {
-                    stroke.last_sent = now;
-                    actions::annotations::send_annotation(stream_owner, &msg, cx);
+                let local_due =
+                    rolled_over || now.saturating_duration_since(stroke.last_local) >= LOCAL_STROKE_INTERVAL;
+                let send_due =
+                    rolled_over || now.saturating_duration_since(stroke.last_sent) >= SEND_INTERVAL;
+                if stroke.kind == StrokeKind::Pen && !rolled_over {
+                    if local_due && stroke.points.len() > stroke.local_point_count {
+                        let delta = AnnotationMsg::StrokeAppend {
+                            id: stroke.id,
+                            points: stroke.points[stroke.local_point_count..].to_vec(),
+                        };
+                        stroke.local_point_count = stroke.points.len();
+                        stroke.last_local = now;
+                        model.live.voice.annotations.update(cx, |a, cx| {
+                            a.apply(stream_owner, me, &delta, now, focused, cx);
+                        });
+                    }
+                    if send_due && stroke.points.len() > stroke.sent_point_count {
+                        let delta = AnnotationMsg::StrokeAppend {
+                            id: stroke.id,
+                            points: stroke.points[stroke.sent_point_count..].to_vec(),
+                        };
+                        stroke.sent_point_count = stroke.points.len();
+                        stroke.last_sent = now;
+                        actions::annotations::send_annotation(stream_owner, &delta, cx);
+                    }
+                } else if local_due || send_due {
+                    let msg = AnnotationMsg::StrokeUpdate {
+                        id: stroke.id,
+                        kind: stroke.kind,
+                        pinned: stroke.pinned,
+                        finished: false,
+                        color: stroke.color,
+                        points: stroke.points.clone(),
+                    };
+                    if local_due {
+                        stroke.local_point_count = stroke.points.len();
+                        stroke.last_local = now;
+                        model.live.voice.annotations.update(cx, |a, cx| {
+                            a.apply(stream_owner, me, &msg, now, focused, cx);
+                        });
+                    }
+                    if send_due {
+                        stroke.sent_point_count = stroke.points.len();
+                        stroke.last_sent = now;
+                        actions::annotations::send_annotation(stream_owner, &msg, cx);
+                    }
                 }
+                return local_due;
             }
-            return changed;
+            return false;
         }
         false
     }
@@ -420,13 +547,18 @@ impl AnnotationController {
             let model = Model::global(cx).clone();
             let me = model.auth.read(cx).uid;
             let focused = model.live.voice.watching.read(cx).focused;
+            let points = if stroke.kind == StrokeKind::Pen {
+                simplify_rdp(&stroke.points, PEN_RDP_EPSILON)
+            } else {
+                stroke.points
+            };
             let msg = AnnotationMsg::StrokeUpdate {
                 id: stroke.id,
                 kind: stroke.kind,
                 pinned: stroke.pinned,
                 finished: true,
                 color: stroke.color,
-                points: stroke.points,
+                points,
             };
             model.live.voice.annotations.update(cx, |a, cx| {
                 a.apply(stream_owner, me, &msg, now, focused, cx);
@@ -556,14 +688,6 @@ impl AnnotationController {
     }
 }
 
-/// Snapshot of one resolved visual item ready for the canvas & pill overlay.
-#[derive(Clone)]
-struct PaintedItem {
-    color: Hsla,
-    opacity: f32,
-    shape: AnnotationShape,
-}
-
 #[derive(Clone)]
 struct PaintedLaser {
     color: Hsla,
@@ -673,23 +797,32 @@ fn render_annotation_canvas(
         };
     }
 
-    let (items, lasers, animating) = {
+    let mut canvas_strokes: Vec<(Hsla, f32, StrokeKind, Vec<(f32, f32)>)> = Vec::new();
+    let mut text_pills: Vec<(f32, f32, Hsla, f32, String)> = Vec::new();
+    let (lasers, animating) = {
         let ann = model.live.voice.annotations.read(cx);
         match ann.board(stream_owner) {
             Some(board) if !hidden => {
                 let server = model.live.voice.session.read(cx).server;
-                let items: Vec<PaintedItem> = board
-                    .items
-                    .iter()
-                    .filter_map(|it: &AnnotationItem| {
-                        let op = it.opacity(now);
-                        (op > 0.001).then(|| PaintedItem {
-                            color: palette_color(it.color),
-                            opacity: op,
-                            shape: it.shape.clone(),
-                        })
-                    })
-                    .collect();
+                // Map directly from `board.items` without cloning an intermediate `Vec<PaintedItem>`.
+                for it in &board.items {
+                    let op = it.opacity(now);
+                    if op <= 0.001 {
+                        continue;
+                    }
+                    let color = palette_color(it.color);
+                    match &it.shape {
+                        AnnotationShape::Stroke { kind, points } => {
+                            let mapped: Vec<(f32, f32)> =
+                                points.iter().map(|&(u, v)| map_point(u, v)).collect();
+                            canvas_strokes.push((color, op, *kind, mapped));
+                        }
+                        AnnotationShape::Text { u, v, text } => {
+                            let (x, y) = map_point(*u, *v);
+                            text_pills.push((x, y, color, op, text.clone()));
+                        }
+                    }
+                }
                 let lasers: Vec<PaintedLaser> = board
                     .lasers
                     .iter()
@@ -727,36 +860,17 @@ fn render_annotation_canvas(
                         })
                     })
                     .collect();
-                (items, lasers, board.has_animating())
+                (lasers, board.needs_vsync(now))
             }
-            _ => (Vec::new(), Vec::new(), false),
+            _ => (Vec::new(), false),
         }
     };
 
-    if items.is_empty() && lasers.is_empty() && draft.is_none() {
+    if canvas_strokes.is_empty() && text_pills.is_empty() && lasers.is_empty() && draft.is_none() {
         return DesktopAnnotationFrame {
             element: None,
             became_empty,
         };
-    }
-
-    // Collect pre-mapped shapes for the canvas paint pass and DOM pills for text + laser labels.
-    let mut canvas_strokes: Vec<(Hsla, f32, StrokeKind, Vec<(f32, f32)>)> = Vec::new();
-    let mut text_pills: Vec<(f32, f32, Hsla, f32, String)> = Vec::new();
-    for item in &items {
-        match &item.shape {
-            AnnotationShape::Stroke { kind, points } => {
-                let mapped: Vec<(f32, f32)> = points
-                    .iter()
-                    .map(|&(u, v)| map_point(u, v))
-                    .collect();
-                canvas_strokes.push((item.color, item.opacity, *kind, mapped));
-            }
-            AnnotationShape::Text { u, v, text } => {
-                let (x, y) = map_point(*u, *v);
-                text_pills.push((x, y, item.color, item.opacity, text.clone()));
-            }
-        }
     }
 
     let laser_pills: Vec<(f32, f32, Hsla, f32, SharedString)> = lasers
@@ -862,18 +976,33 @@ fn render_annotation_canvas(
                 }
             }
 
-            // Laser comet trails + glowing dot.
+            // Laser comet trails (batched into at most 6 tapered opacity/width buckets
+            // instead of 119 separate PathBuilder draw calls per laser) + glowing dot.
+            const LASER_BUCKETS: usize = 6;
             for laser in &lasers {
-                for seg in laser.points.windows(2) {
-                    let (x0, y0, a0) = seg[0];
-                    let (x1, y1, a1) = seg[1];
-                    let alpha = (a0 + a1) * 0.5;
-                    let width = 1.5 + 3.5 * alpha;
-                    let mut pb = PathBuilder::stroke(px(width));
-                    pb.move_to(at(x0, y0));
-                    pb.line_to(at(x1, y1));
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, laser.color.opacity(alpha * 0.85));
+                if laser.points.len() >= 2 {
+                    let mut i = 0usize;
+                    while i + 1 < laser.points.len() {
+                        let a_mid = (laser.points[i].2 + laser.points[i + 1].2) * 0.5;
+                        let bucket = ((a_mid * LASER_BUCKETS as f32).floor() as usize)
+                            .min(LASER_BUCKETS - 1);
+                        let bucket_alpha = (bucket as f32 + 0.5) / LASER_BUCKETS as f32;
+                        let width = 1.5 + 3.5 * bucket_alpha;
+                        let mut pb = PathBuilder::stroke(px(width));
+                        pb.move_to(at(laser.points[i].0, laser.points[i].1));
+                        while i + 1 < laser.points.len() {
+                            let seg_a = (laser.points[i].2 + laser.points[i + 1].2) * 0.5;
+                            let seg_b = ((seg_a * LASER_BUCKETS as f32).floor() as usize)
+                                .min(LASER_BUCKETS - 1);
+                            if seg_b != bucket {
+                                break;
+                            }
+                            pb.line_to(at(laser.points[i + 1].0, laser.points[i + 1].1));
+                            i += 1;
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, laser.color.opacity(bucket_alpha * 0.85));
+                        }
                     }
                 }
                 if let Some(&(x, y, alpha)) = laser.points.last() {

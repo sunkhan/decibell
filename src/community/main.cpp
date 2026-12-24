@@ -1039,6 +1039,8 @@ private:
         bool takeover_friends_only = false;
         bool annotations_enabled = false;
         bool annotations_friends_only = false;
+        // Host-managed per-stream blocked annotator UIDs (enforced server-side before fan-out).
+        std::unordered_set<int64_t> blocked_annotators;
         // Session that started this stream. On a reconnect the same user
         // re-registers a stream under a new session; the stale session's
         // leave() must not tear the live one down (I1) — user-keyed state is
@@ -2417,15 +2419,20 @@ private:
         }
 
         // --- STREAM ANNOTATION E2EE RELAY ---
-        // Soft-dropped via annotation_bucket_ (35/s sustained, 60 burst) so
-        // 25-30 Hz laser/stroke bursts never pause TCP reads for chat or voice.
-        // Policy updates and targeted revocations fall back to presence_bucket_
-        // so toggling permissions or blocking a user mid-stroke is never dropped.
+        // Policy updates trigger a community-wide STREAM_PRESENCE_UPDATE and
+        // watcher sync requests trigger a host snapshot, so both are strictly
+        // gated on presence_bucket_ (2/s sustained, 10 burst).
+        // High-rate drawing traffic is soft-dropped via annotation_bucket_
+        // (35/s sustained, 60 burst) so 25-30 Hz strokes/laser never pause TCP
+        // reads; targeted host revocations/blocks fall back to presence_bucket_.
         else if (packet.type() == chatproj::Packet::STREAM_ANNOTATION) {
             if (packet.has_stream_annotation()) {
                 const auto& ann = packet.stream_annotation();
-                const bool control = ann.policy_update() || ann.target_uid() > 0;
-                if (annotation_bucket_.try_take() || (control && presence_bucket_.try_take())) {
+                const bool allowed = (ann.policy_update() || ann.sync_request())
+                    ? presence_bucket_.try_take()
+                    : (annotation_bucket_.try_take() ||
+                       ((ann.target_uid() > 0 || ann.block_uid() > 0) && presence_bucket_.try_take()));
+                if (allowed) {
                     manager_.relay_stream_annotation(shared_from_this(), ann);
                 }
             }
@@ -8370,13 +8377,17 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
     // Streamer mid-stream policy toggle updates VideoStreamInfo and broadcasts presence.
     if (msg.policy_update() && sender_uid == owner_uid) {
         set_stream_annotations_enabled(sender, ch, msg.enabled(), msg.friends_only());
-        if (msg.sealed_payload().empty()) {
+        if (msg.sealed_payload().empty() && msg.block_uid() <= 0) {
             return;
         }
     }
-    if (msg.sealed_payload().empty()) return;
 
     const int64_t target_uid = (sender_uid == owner_uid && msg.target_uid() > 0) ? msg.target_uid() : 0;
+    const bool is_sync_req = (sender_uid != owner_uid && msg.sync_request());
+    // Sync requests only carry a tiny RequestSync message (~18 B sealed); cap size so
+    // a disabled/blocked watcher cannot smuggle arbitrary strokes as sync requests.
+    if (is_sync_req && msg.sealed_payload().size() > 256) return;
+
     std::vector<std::shared_ptr<Session>> recipients;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -8386,7 +8397,20 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
         if (st_it == ch_it->second.end()) return;
 
         auto owner_sess = st_it->second.owner.lock();
-        if (sender_uid != owner_uid && !st_it->second.annotations_enabled) return;
+        // Host updates server-side blocked annotator list for this stream.
+        if (sender_uid == owner_uid && msg.block_uid() > 0 && msg.block_uid() != owner_uid) {
+            if (!owner_sess || owner_sess == sender) {
+                if (msg.block_state()) {
+                    if (st_it->second.blocked_annotators.size() < 256) {
+                        st_it->second.blocked_annotators.insert(msg.block_uid());
+                    }
+                } else {
+                    st_it->second.blocked_annotators.erase(msg.block_uid());
+                }
+            }
+        }
+        if (msg.sealed_payload().empty()) return;
+
         bool sender_allowed = (sender_uid == owner_uid);
         auto wch_it = stream_watchers_.find(ch);
         const std::set<std::shared_ptr<Session>>* watchers = nullptr;
@@ -8401,23 +8425,36 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
         }
         if (!sender_allowed) return;
 
-        if (target_uid > 0) {
-            if (watchers) {
-                for (const auto& s : *watchers) {
-                    if (s && s != sender && s->get_uid() == target_uid) {
-                        recipients.push_back(s);
-                    }
-                }
-            }
-        } else {
+        if (is_sync_req) {
+            // Late-joiner sync requests are unicast strictly to the stream owner,
+            // even when viewer annotations are disabled or the watcher is blocked,
+            // so the watcher still receives the host's own annotations (and block state).
             if (owner_sess && owner_sess != sender) {
                 recipients.push_back(owner_sess);
             }
-            if (watchers) {
-                recipients.reserve(recipients.size() + watchers->size());
-                for (const auto& s : *watchers) {
-                    if (s && s != sender && s != owner_sess) {
-                        recipients.push_back(s);
+        } else {
+            if (sender_uid != owner_uid) {
+                if (!st_it->second.annotations_enabled) return;
+                if (st_it->second.blocked_annotators.count(sender_uid) > 0) return;
+            }
+            if (target_uid > 0) {
+                if (watchers) {
+                    for (const auto& s : *watchers) {
+                        if (s && s != sender && s->get_uid() == target_uid) {
+                            recipients.push_back(s);
+                        }
+                    }
+                }
+            } else {
+                if (owner_sess && owner_sess != sender) {
+                    recipients.push_back(owner_sess);
+                }
+                if (watchers) {
+                    recipients.reserve(recipients.size() + watchers->size());
+                    for (const auto& s : *watchers) {
+                        if (s && s != sender && s != owner_sess) {
+                            recipients.push_back(s);
+                        }
                     }
                 }
             }
@@ -8434,6 +8471,7 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
     fwd->set_seq(msg.seq());
     fwd->set_sealed_payload(msg.sealed_payload());
     fwd->set_policy_update(false);
+    fwd->set_sync_request(is_sync_req);
 
     std::string serialized;
     out.SerializeToString(&serialized);

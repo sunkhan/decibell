@@ -104,6 +104,10 @@ pub fn escape(cx: &mut App) -> bool {
     }
     let stage_shown = CallStage::call(cx).is_some() && model.nav.read(cx).active_view == ActiveView::Dm;
     if stage_shown {
+        if model.live.voice.annotations.read(cx).active {
+            model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+            return true;
+        }
         let (fullscreen, focused) = {
             let w = model.live.voice.watching.read(cx);
             (w.fullscreen, w.focused)
@@ -351,8 +355,9 @@ impl CallStage {
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
             cx.observe(&model.settings, |this, s, cx| {
-                let want = s.read(cx).get().show_stream_stats;
-                this.set_stats(want, cx);
+                let cfg = s.read(cx).get();
+                this.set_stats(cfg.show_stream_stats, cx);
+                cx.notify();
             }),
         ];
         if let Some(ui) = VoiceUi::try_global(cx) {
@@ -516,6 +521,8 @@ impl CallStage {
             .focused
             .filter(|u| (*u == peer || *u == me) && watching.is_watching(*u) && streams.iter().any(|s| s.owner_uid == *u));
         if focused != self.focused.as_ref().map(|(u, _)| *u) {
+            let prev = self.focused.as_ref().map(|(u, _)| *u);
+            self.annotations.cancel_active(prev, cx);
             self.focused = focused.map(|u| (u, crate::players::viewer(u, cx)));
             self.sampler = decibell_video::StatsSampler::new();
             self.rates = None;
@@ -707,6 +714,16 @@ impl Render for CallStage {
         .size_full();
 
         let focused_uid = self.focused.as_ref().map(|(u, _)| *u);
+        let clips_enabled = model.settings.read(cx).get().clips.enabled;
+        let watched_clip = actions::clips::watched_clip_target(cx);
+        let show_call_clip = live && clips_enabled && (streaming || watched_clip.is_some());
+        let call_clip_t = decibell_ui::motion::transition_flag(
+            window,
+            cx,
+            "call-dock-clip-slot",
+            show_call_clip,
+            crate::dock::SLOT_TRANSITION,
+        );
         let show_call_annotate = live && crate::annotations::can_annotate_focused(focused_uid, cx);
         let call_annotate_t = decibell_ui::motion::transition_flag(
             window,
@@ -749,6 +766,34 @@ impl Render for CallStage {
                 .child(Icon::new(IconName::StageLeave).size(px(18.)).color(theme.color_on_error))
                 .when(!live, |this| this.child(Label::new(end_label).font(FontRole::Channel).size(13.).weight(600.).color(theme.color_on_error)));
             let audio_bounds = decibell_common::BoundsCell::new();
+            let clip_slot = (call_clip_t > 0.001)
+                .then(|| {
+                    let btn = if show_call_clip {
+                        let focused_other = focused_uid.filter(|&u| u != me);
+                        let (target_kind, label) = if focused_other.is_some() {
+                            (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of this stream")
+                        } else if streaming {
+                            (decibell_core::media::clip::ClipSourceKind::OwnStream, "Save clip of your stream")
+                        } else {
+                            (decibell_core::media::clip::ClipSourceKind::WatchedStream, "Save clip of watched stream")
+                        };
+                        dock_button(
+                            "call-save-clip",
+                            label,
+                            IconName::TransfersKindVideo,
+                            Tone::Soft,
+                            over_video,
+                            cx,
+                            move |_, _, cx| actions::clips::save_clip_for(target_kind, cx),
+                        )
+                        .into_any_element()
+                    } else {
+                        crate::dock::departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, cx)
+                            .into_any_element()
+                    };
+                    crate::dock::animated_slot(call_clip_t, 40., btn)
+                })
+                .flatten();
             let annotate_slot = (over_video && call_annotate_t > 0.001)
                 .then(|| {
                     let btn = if show_call_annotate {
@@ -858,6 +903,7 @@ impl Render for CallStage {
                             ))
                             .children(crate::dock::stream_audio_button("call-stream-audio", over_video, &audio_bounds, cx)),
                     )
+                    .children(clip_slot)
                     .children(annotate_slot)
                     .children(clear_ann_slot)
                     .child(
@@ -940,10 +986,11 @@ impl Render for CallStage {
             let own_encoder = own
                 .then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone()))
                 .flatten();
+            let stream_stats = viewer.stream().stats();
             let stats = self.stats.then(|| {
-                info.as_ref().map(|i| div().absolute().left_3().top(px(stats_top)).child(stats_overlay(i, &viewer, self.rates, own_encoder.clone(), cx)))
+                info.as_ref().map(|i| div().absolute().left_3().top(px(stats_top)).child(stats_overlay(i, &stream_stats, self.rates, own_encoder.clone(), cx)))
             }).flatten();
-            let chroma_444 = viewer.stream().stats().chroma_444;
+            let chroma_444 = stream_stats.chroma_444;
             let quality_capsule = info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, chroma_444, cx));
             let status_on_video = (live && stage_w >= STATUS_MIN_W).then(|| {
                 let theme = cx.theme();

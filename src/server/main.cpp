@@ -434,9 +434,9 @@ private:
     /// Requests that draw on a per-connection rate: over it, the request
     /// waits (and reading pauses) until the bucket refills, so a burst is
     /// delayed, never dropped, and a flooding client is slowed to the rate.
-    RateBucket* pace_bucket(chatproj::Packet::Type type) {
+    RateBucket* pace_bucket(const chatproj::Packet& packet) {
         using P = chatproj::Packet;
-        switch (type) {
+        switch (packet.type()) {
             case P::DIRECT_MSG:
             case P::DM_EDIT_REQ:
             case P::DM_DELETE_REQ:
@@ -480,6 +480,14 @@ private:
             case P::E2EE_FETCH_BACKUP_REQ:
                 return &key_bucket_;
             case P::CALL_SIGNAL:
+                // PLUGIN_DATA is soft-dropped by plugin_data_bucket_ so bursts
+                // never pause TCP reads; ANNOTATION is no longer relayed by Central.
+                if (packet.has_call_signal() &&
+                    (packet.call_signal().kind() == chatproj::CallSignal::PLUGIN_DATA ||
+                     packet.call_signal().kind() == chatproj::CallSignal::ANNOTATION)) {
+                    return nullptr;
+                }
+                return &call_bucket_;
             case P::P2P_TRANSFER_SIGNAL:
                 return &call_bucket_;
             case P::PRESENCE_SUBSCRIBE:
@@ -504,6 +512,10 @@ private:
                 return true;
             case P::LOGIN_REQ:
                 return packet.login_req().resume_token().empty();  // a password sign-in
+            case P::CALL_SIGNAL:
+                // Deprecated DM annotations are dropped immediately without touching db_pool_.
+                return packet.has_call_signal() &&
+                       packet.call_signal().kind() == chatproj::CallSignal::ANNOTATION;
             default:
                 return false;
         }
@@ -520,7 +532,7 @@ private:
     /// its socket or write queue: deliver() posts back to the strand).
     void on_packet(chatproj::Packet&& packet) {
         if (closing_) return;  // retired: a read that was in flight
-        if (RateBucket* bucket = pace_bucket(packet.type()); bucket && !bucket->take()) {
+        if (RateBucket* bucket = pace_bucket(packet); bucket && !bucket->take()) {
             read_paused_ = true;
             auto held = std::make_shared<chatproj::Packet>(std::move(packet));
             auto self = shared_from_this();
@@ -870,11 +882,13 @@ private:
 
             const auto& req = packet.call_signal();
             // PEER_OFFLINE / NOT_ALLOWED / *_ELSEWHERE are central's own.
+            // ANNOTATION is deprecated (DM annotations travel directly over P2P UDP).
             if (!chatproj::CallSignal::Kind_IsValid(req.kind()) ||
                 req.kind() == chatproj::CallSignal::PEER_OFFLINE ||
                 req.kind() == chatproj::CallSignal::NOT_ALLOWED ||
                 req.kind() == chatproj::CallSignal::ANSWERED_ELSEWHERE ||
-                req.kind() == chatproj::CallSignal::DECLINED_ELSEWHERE) {
+                req.kind() == chatproj::CallSignal::DECLINED_ELSEWHERE ||
+                req.kind() == chatproj::CallSignal::ANNOTATION) {
                 return;
             }
             // The peer by uid; only an INVITE may name someone typed.
@@ -896,19 +910,6 @@ private:
                     return;
                 }
                 if (!plugin_data_bucket_.take()) return;
-            }
-            if (req.kind() == chatproj::CallSignal::ANNOTATION) {
-                if (!req.has_annotation() ||
-                    req.annotation().sealed_payload().size() > kMaxStreamPluginDataBytes) {
-                    return;
-                }
-                if (!req.annotation().policy_update() && req.annotation().sealed_payload().empty()) {
-                    return;
-                }
-                const bool control = req.annotation().policy_update() || req.annotation().target_uid() > 0;
-                if (!annotation_bucket_.take() && !(control && plugin_data_bucket_.take())) {
-                    return;
-                }
             }
             const auto peer = auth_manager_.resolveUser(req.to_uid(), invite ? req.to() : std::string());
             if (!peer.found()) {
@@ -995,17 +996,6 @@ private:
                 pd->set_seq(req.plugin_data().seq());
                 pd->set_is_snapshot(req.plugin_data().is_snapshot());
                 pd->set_sealed_payload(req.plugin_data().sealed_payload());
-            }
-            if (req.kind() == chatproj::CallSignal::ANNOTATION && req.has_annotation()) {
-                auto* ann = sig->mutable_annotation();
-                ann->set_from_uid(uid_);
-                ann->set_stream_owner_uid(req.annotation().stream_owner_uid());
-                ann->set_target_uid(peer.uid);
-                ann->set_seq(req.annotation().seq());
-                ann->set_sealed_payload(req.annotation().sealed_payload());
-                ann->set_policy_update(req.annotation().policy_update());
-                ann->set_enabled(req.annotation().enabled());
-                ann->set_friends_only(req.annotation().friends_only());
             }
             sig->set_to(peer.username);
             sig->set_to_uid(peer.uid);
@@ -1124,6 +1114,9 @@ private:
             const auto route = manager_.route_p2p_transfer(shared_from_this(), uid_, peer.uid, routed);
             if (route == SessionManager::CallRoute::offline && offer) {
                 send_p2p_transfer_reply(K::PEER_OFFLINE, req.transfer_id(), peer.username, peer.uid);
+            } else if (route == SessionManager::CallRoute::limit_reached && offer) {
+                send_p2p_transfer_reply(K::NOT_ALLOWED, req.transfer_id(), peer.username, peer.uid,
+                                        "Too many active file transfers");
             }
         }
 
@@ -2889,7 +2882,6 @@ private:
     RateBucket call_bucket_{20.0, 5.0};
     /// Soft-drop bucket for CallSignal::PLUGIN_DATA (10 burst / 5 per s).
     RateBucket plugin_data_bucket_{10.0, 5.0};
-    RateBucket annotation_bucket_{60.0, 35.0};
     /// Same shape for the E2EE key endpoints (publish / fetch / backup):
     /// each is a database round-trip. A channel key fill or an MLS leaf
     /// check fetches one bundle per member; past the burst they wait.
@@ -3161,7 +3153,7 @@ void SessionManager::sign_out_locked(const std::shared_ptr<Session>& session, Co
     const int64_t uid = conn.uid;
     unwatch_all_locked(session.get(), conn);
     call_leave_locked(session.get(), conn.device_id, out);
-    p2p_transfer_leave_locked(session.get(), conn.device_id);
+    p2p_transfer_leave_locked(session.get(), conn.device_id, out);
     conn.uid = 0;
     conn.activities.clear();
     conn.activity_seq = 0;
@@ -3976,7 +3968,7 @@ void SessionManager::reattach_p2p_transfer_locked(P2pTransfer& t, const std::str
     }
 }
 
-void SessionManager::p2p_transfer_leave_locked(Session* session, const std::string& device) {
+void SessionManager::p2p_transfer_leave_locked(Session* session, const std::string& device, Fanout& out) {
     auto idx = p2p_transfer_index_.find(session);
     if (idx == p2p_transfer_index_.end()) return;
     const std::vector<std::string> ids = std::move(idx->second);
@@ -3985,9 +3977,23 @@ void SessionManager::p2p_transfer_leave_locked(Session* session, const std::stri
         auto it = p2p_transfers_.find(id);
         if (it == p2p_transfers_.end()) continue;
         P2pTransfer& t = it->second;
-        if (t.sender.get() == session) t.sender.reset();
+        const bool was_sender = (t.sender.get() == session);
+        if (was_sender) t.sender.reset();
         if (t.recipient.get() == session) t.recipient.reset();
         reattach_p2p_transfer_locked(t, id, session);
+        // If the sender disconnected while the offer was still pending (unaccepted)
+        // and has no replacement session on that device, cancel the offer immediately
+        // so stale incoming transfer cards do not linger on the recipient's devices.
+        if (was_sender && !t.accepted && !t.sender) {
+            if (!t.offered.empty()) {
+                out.add(t.offered,
+                        p2p_transfer_frame(chatproj::P2pTransferSignal::CANCEL, id,
+                                           t.sender_name, t.sender_uid,
+                                           t.recipient_name, t.recipient_uid));
+            }
+            erase_p2p_transfer_locked(id);
+            continue;
+        }
         if (contains(t.offered, session)) {
             remove_from(t.offered, session);
             auto back = device_session_locked(t.recipient_uid, device, session);
@@ -4026,7 +4032,7 @@ SessionManager::CallRoute SessionManager::route_p2p_transfer(const std::shared_p
                     auto it = p2p_transfers_.find(other);
                     if (it != p2p_transfers_.end() && it->second.sender == from) ++sending;
                 }
-                if (sending >= MAX_P2P_TRANSFERS_PER_SENDER) return CallRoute::dropped;
+                if (sending >= MAX_P2P_TRANSFERS_PER_SENDER) return CallRoute::limit_reached;
             }
             auto acc = accounts_.find(to_uid);
             if (acc == accounts_.end() || acc->second.sessions.empty()) return CallRoute::offline;
@@ -4151,19 +4157,31 @@ SessionManager::CallRoute SessionManager::route_p2p_transfer(const std::shared_p
 
 void SessionManager::sweep_p2p_transfers() {
     const auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<std::string> stale;
-    for (auto& [id, t] : p2p_transfers_) {
-        if (t.accepted && t.detached != std::chrono::steady_clock::time_point{}) {
-            reattach_p2p_transfer_locked(t, id);
+    Fanout out;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::string> stale;
+        for (auto& [id, t] : p2p_transfers_) {
+            if (t.accepted && t.detached != std::chrono::steady_clock::time_point{}) {
+                reattach_p2p_transfer_locked(t, id);
+            }
+            const bool expired = !t.accepted
+                ? (now - t.started > P2P_OFFER_KEEP)
+                : ((t.detached != std::chrono::steady_clock::time_point{} && now - t.detached > P2P_DETACHED_KEEP) ||
+                   (now - t.last_activity > P2P_ACTIVE_IDLE_KEEP));
+            if (expired) {
+                if (!t.accepted && !t.offered.empty()) {
+                    out.add(t.offered,
+                            p2p_transfer_frame(chatproj::P2pTransferSignal::CANCEL, id,
+                                               t.sender_name, t.sender_uid,
+                                               t.recipient_name, t.recipient_uid));
+                }
+                stale.push_back(id);
+            }
         }
-        const bool expired = !t.accepted
-            ? (now - t.started > P2P_OFFER_KEEP)
-            : ((t.detached != std::chrono::steady_clock::time_point{} && now - t.detached > P2P_DETACHED_KEEP) ||
-               (now - t.last_activity > P2P_ACTIVE_IDLE_KEEP));
-        if (expired) stale.push_back(id);
+        for (const auto& id : stale) erase_p2p_transfer_locked(id);
     }
-    for (const auto& id : stale) erase_p2p_transfer_locked(id);
+    out.run();
 }
 
 void SessionManager::sweep_stale(std::chrono::seconds timeout) {

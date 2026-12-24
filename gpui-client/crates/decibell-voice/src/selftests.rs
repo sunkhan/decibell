@@ -3594,6 +3594,7 @@ fn software_caps() -> Vec<crate::codecs::EncoderCap> {
         max_fps: 60,
         max_pixel_rate: 1920 * 1080 * 30,
         chroma_444: false,
+        chroma_444_label: None,
     }]
 }
 
@@ -3608,6 +3609,7 @@ fn hardware_caps() -> Vec<crate::codecs::EncoderCap> {
         max_fps: 120,
         max_pixel_rate: 0,
         chroma_444: false,
+        chroma_444_label: None,
     }]
 }
 

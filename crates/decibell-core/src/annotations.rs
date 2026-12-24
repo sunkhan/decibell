@@ -28,6 +28,12 @@ pub const WIRE_VERSION: u8 = 1;
 pub const MAX_STROKE_POINTS: usize = 256;
 /// Hard ceiling on UTF-8 bytes in a text callout.
 pub const MAX_TEXT_BYTES: usize = 160;
+/// Hard ceiling on items decoded from a single `SyncSnapshot` packet.
+pub const MAX_SYNC_ITEMS: usize = 256;
+/// Target max encoded body size for each `SyncSnapshot` chunk so every chunk
+/// fits cleanly inside both P2P UDP (`ANNOTATION_MAX_BODY = 1200`) and
+/// community TCP (`MAX_SEALED_PAYLOAD = 16384`).
+pub const SYNC_CHUNK_TARGET_BYTES: usize = 1150;
 /// Hard ceiling on sealed ciphertext bytes (matches server limit).
 pub const MAX_SEALED_PAYLOAD: usize = 16_384;
 
@@ -47,6 +53,25 @@ pub fn dequantize(q: u16) -> f32 {
     q as f32 / 65535.0
 }
 
+/// Strip control characters (`\n`, `\r`, `\0`, C0/C1) and Unicode bidi override/isolate
+/// controls from untrusted `TextNote` payloads so a peer cannot inject giant multi-line
+/// or direction-spoofed callouts.
+pub fn sanitize_text_note(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
+        .collect()
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrokeKind {
@@ -64,6 +89,33 @@ impl StrokeKind {
             _ => None,
         }
     }
+}
+
+/// Shape payload inside a [`SyncSnapshotItem`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncSnapshotShape {
+    Stroke {
+        kind: StrokeKind,
+        points: Vec<(f32, f32)>,
+    },
+    Text {
+        u: f32,
+        v: f32,
+        text: String,
+    },
+}
+
+/// One finished board item carried inside [`AnnotationMsg::SyncSnapshot`],
+/// preserving original authorship, item ID, and remaining fade lifetime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncSnapshotItem {
+    pub author_uid: i64,
+    pub id: u32,
+    pub color: u8,
+    pub pinned: bool,
+    /// Remaining visibility time in milliseconds (`0` when `pinned == true`).
+    pub remaining_ms: u16,
+    pub shape: SyncSnapshotShape,
 }
 
 /// Decoded E2EE live stream annotation message.
@@ -102,6 +154,17 @@ pub enum AnnotationMsg {
     PermissionState { allowed: bool },
     /// Watcher joined/opened stream and requests pinned snapshot + permission check.
     RequestSync,
+    /// Incremental pen point delta appended to an existing unfinished stroke
+    /// (far smaller than re-sending the entire polyline every 33 ms).
+    StrokeAppend {
+        id: u32,
+        points: Vec<(f32, f32)>,
+    },
+    /// Stream-owner batched snapshot for late joiners, preserving original
+    /// `(author_uid, id, remaining_ms, pinned, color, shape)`.
+    SyncSnapshot {
+        items: Vec<SyncSnapshotItem>,
+    },
 }
 
 const TAG_LASER_MOVE: u8 = 1;
@@ -113,11 +176,78 @@ const TAG_CLEAR_USER: u8 = 6;
 const TAG_CLEAR_ALL: u8 = 7;
 const TAG_PERMISSION_STATE: u8 = 8;
 const TAG_REQUEST_SYNC: u8 = 9;
+const TAG_STROKE_APPEND: u8 = 10;
+const TAG_SYNC_SNAPSHOT: u8 = 11;
 
 const FLAG_PINNED: u8 = 1 << 0;
 const FLAG_FINISHED: u8 = 1 << 1;
+const SYNC_FLAG_PINNED: u8 = 1 << 0;
+const SYNC_FLAG_IS_TEXT: u8 = 1 << 1;
+
+fn truncate_text(text: &str) -> &str {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text;
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn sync_item_encoded_len(item: &SyncSnapshotItem) -> usize {
+    // author_uid(8) + id(4) + color(1) + flags(1) + remaining_ms(2) = 16
+    16 + match &item.shape {
+        SyncSnapshotShape::Stroke { points, .. } => 3 + points.len().min(MAX_STROKE_POINTS) * 4,
+        SyncSnapshotShape::Text { text, .. } => 6 + truncate_text(text).len(),
+    }
+}
+
+/// Pack `items` into one or more [`AnnotationMsg::SyncSnapshot`] chunks whose
+/// encoded wire sizes each stay within `max_body_bytes` (e.g. [`SYNC_CHUNK_TARGET_BYTES`]).
+pub fn pack_sync_snapshots(
+    items: Vec<SyncSnapshotItem>,
+    max_body_bytes: usize,
+) -> Vec<AnnotationMsg> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_body_bytes.max(4);
+    let mut chunks = Vec::new();
+    let mut current: Vec<SyncSnapshotItem> = Vec::new();
+    let mut cur_bytes: usize = 4; // version(1) + tag(1) + count(2)
+
+    for item in items.into_iter().take(MAX_SYNC_ITEMS) {
+        let sz = sync_item_encoded_len(&item);
+        if !current.is_empty() && cur_bytes + sz > limit {
+            chunks.push(AnnotationMsg::SyncSnapshot {
+                items: std::mem::take(&mut current),
+            });
+            cur_bytes = 4;
+        }
+        cur_bytes += sz;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(AnnotationMsg::SyncSnapshot { items: current });
+    }
+    chunks
+}
 
 impl AnnotationMsg {
+    /// True for discrete state transitions that should be reliably delivered
+    /// (with lightweight ACK + bounded retry over P2P UDP, and never shed under
+    /// outbound queue backpressure). False for high-rate ephemeral updates
+    /// (`LaserMove`, unfinished `StrokeUpdate`, and `StrokeAppend` deltas).
+    pub fn is_reliable(&self) -> bool {
+        !matches!(
+            self,
+            Self::LaserMove { .. }
+                | Self::StrokeUpdate { finished: false, .. }
+                | Self::StrokeAppend { .. }
+        )
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(WIRE_VERSION);
@@ -200,6 +330,52 @@ impl AnnotationMsg {
             Self::RequestSync => {
                 out.push(TAG_REQUEST_SYNC);
             }
+            Self::StrokeAppend { id, points } => {
+                let count = points.len().min(MAX_STROKE_POINTS);
+                out.reserve(7 + count * 4);
+                out.push(TAG_STROKE_APPEND);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&(count as u16).to_le_bytes());
+                for &(u, v) in &points[..count] {
+                    out.extend_from_slice(&quantize(u).to_le_bytes());
+                    out.extend_from_slice(&quantize(v).to_le_bytes());
+                }
+            }
+            Self::SyncSnapshot { items } => {
+                let count = items.len().min(MAX_SYNC_ITEMS);
+                let total_est: usize = items[..count].iter().map(sync_item_encoded_len).sum();
+                out.reserve(3 + total_est);
+                out.push(TAG_SYNC_SNAPSHOT);
+                out.extend_from_slice(&(count as u16).to_le_bytes());
+                for item in &items[..count] {
+                    out.extend_from_slice(&item.author_uid.to_le_bytes());
+                    out.extend_from_slice(&item.id.to_le_bytes());
+                    out.push(item.color);
+                    let is_text = matches!(item.shape, SyncSnapshotShape::Text { .. });
+                    let flags = (if item.pinned { SYNC_FLAG_PINNED } else { 0 })
+                        | (if is_text { SYNC_FLAG_IS_TEXT } else { 0 });
+                    out.push(flags);
+                    out.extend_from_slice(&item.remaining_ms.to_le_bytes());
+                    match &item.shape {
+                        SyncSnapshotShape::Stroke { kind, points } => {
+                            let pcount = points.len().min(MAX_STROKE_POINTS);
+                            out.push(*kind as u8);
+                            out.extend_from_slice(&(pcount as u16).to_le_bytes());
+                            for &(u, v) in &points[..pcount] {
+                                out.extend_from_slice(&quantize(u).to_le_bytes());
+                                out.extend_from_slice(&quantize(v).to_le_bytes());
+                            }
+                        }
+                        SyncSnapshotShape::Text { u, v, text } => {
+                            let bytes = truncate_text(text).as_bytes();
+                            out.extend_from_slice(&quantize(*u).to_le_bytes());
+                            out.extend_from_slice(&quantize(*v).to_le_bytes());
+                            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -266,7 +442,8 @@ impl AnnotationMsg {
                 if len > MAX_TEXT_BYTES || body.len() != 12 + len {
                     return None;
                 }
-                let text = std::str::from_utf8(&body[12..12 + len]).ok()?.to_string();
+                let raw = std::str::from_utf8(&body[12..12 + len]).ok()?;
+                let text = sanitize_text_note(raw);
                 Some(Self::TextNote {
                     id,
                     pinned: (flags & FLAG_PINNED) != 0,
@@ -302,8 +479,134 @@ impl AnnotationMsg {
                 })
             }
             TAG_REQUEST_SYNC => Some(Self::RequestSync),
+            TAG_STROKE_APPEND => {
+                if body.len() < 6 {
+                    return None;
+                }
+                let id = u32::from_le_bytes(body[0..4].try_into().ok()?);
+                let count = u16::from_le_bytes([body[4], body[5]]) as usize;
+                if count == 0 || count > MAX_STROKE_POINTS || body.len() != 6 + count * 4 {
+                    return None;
+                }
+                let mut points = Vec::with_capacity(count);
+                let mut off = 6;
+                for _ in 0..count {
+                    let u = dequantize(u16::from_le_bytes([body[off], body[off + 1]]));
+                    let v = dequantize(u16::from_le_bytes([body[off + 2], body[off + 3]]));
+                    points.push((u, v));
+                    off += 4;
+                }
+                Some(Self::StrokeAppend { id, points })
+            }
+            TAG_SYNC_SNAPSHOT => {
+                if body.len() < 2 {
+                    return None;
+                }
+                let count = u16::from_le_bytes([body[0], body[1]]) as usize;
+                if count > MAX_SYNC_ITEMS {
+                    return None;
+                }
+                let mut off = 2;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if body.len().saturating_sub(off) < 16 {
+                        return None;
+                    }
+                    let author_uid = i64::from_le_bytes(body[off..off + 8].try_into().ok()?);
+                    let id = u32::from_le_bytes(body[off + 8..off + 12].try_into().ok()?);
+                    let color = body[off + 12];
+                    let flags = body[off + 13];
+                    let remaining_ms = u16::from_le_bytes([body[off + 14], body[off + 15]]);
+                    off += 16;
+                    let pinned = (flags & SYNC_FLAG_PINNED) != 0;
+                    let is_text = (flags & SYNC_FLAG_IS_TEXT) != 0;
+                    let shape = if is_text {
+                        if body.len().saturating_sub(off) < 6 {
+                            return None;
+                        }
+                        let u = dequantize(u16::from_le_bytes([body[off], body[off + 1]]));
+                        let v = dequantize(u16::from_le_bytes([body[off + 2], body[off + 3]]));
+                        let tlen = u16::from_le_bytes([body[off + 4], body[off + 5]]) as usize;
+                        off += 6;
+                        if tlen > MAX_TEXT_BYTES || body.len().saturating_sub(off) < tlen {
+                            return None;
+                        }
+                        let raw = std::str::from_utf8(&body[off..off + tlen]).ok()?;
+                        off += tlen;
+                        SyncSnapshotShape::Text {
+                            u,
+                            v,
+                            text: sanitize_text_note(raw),
+                        }
+                    } else {
+                        if body.len().saturating_sub(off) < 3 {
+                            return None;
+                        }
+                        let kind = StrokeKind::from_u8(body[off])?;
+                        let pcount = u16::from_le_bytes([body[off + 1], body[off + 2]]) as usize;
+                        off += 3;
+                        if pcount == 0
+                            || pcount > MAX_STROKE_POINTS
+                            || body.len().saturating_sub(off) < pcount * 4
+                        {
+                            return None;
+                        }
+                        let mut points = Vec::with_capacity(pcount);
+                        for _ in 0..pcount {
+                            let u = dequantize(u16::from_le_bytes([body[off], body[off + 1]]));
+                            let v = dequantize(u16::from_le_bytes([body[off + 2], body[off + 3]]));
+                            points.push((u, v));
+                            off += 4;
+                        }
+                        SyncSnapshotShape::Stroke { kind, points }
+                    };
+                    items.push(SyncSnapshotItem {
+                        author_uid,
+                        id,
+                        color,
+                        pinned,
+                        remaining_ms,
+                        shape,
+                    });
+                }
+                if off != body.len() {
+                    return None;
+                }
+                Some(Self::SyncSnapshot { items })
+            }
             _ => None,
         }
+    }
+}
+
+/// Fast header inspection of an encoded `AnnotationMsg` body without full decoding:
+/// returns `true` for discrete state-changing operations (reliable / non-sheddable)
+/// and `false` for ephemeral `LaserMove`, unfinished `StrokeUpdate`, or `StrokeAppend`.
+pub fn body_is_reliable(buf: &[u8]) -> bool {
+    if buf.len() < 2 || buf[0] != WIRE_VERSION {
+        return true;
+    }
+    match buf[1] {
+        TAG_LASER_MOVE | TAG_STROKE_APPEND => false,
+        TAG_STROKE_UPDATE => {
+            // body = buf[2..]: id(4) + kind(1) + flags(1)
+            buf.get(7).is_some_and(|&flags| (flags & FLAG_FINISHED) != 0)
+        }
+        _ => true,
+    }
+}
+
+/// True when `buf` is an encoded [`AnnotationMsg::RequestSync`].
+pub fn body_is_sync_request(buf: &[u8]) -> bool {
+    buf.len() == 2 && buf[0] == WIRE_VERSION && buf[1] == TAG_REQUEST_SYNC
+}
+
+/// If `buf` is an encoded [`AnnotationMsg::PermissionState`], returns `Some(allowed)`.
+pub fn body_permission_state(buf: &[u8]) -> Option<bool> {
+    if buf.len() == 3 && buf[0] == WIRE_VERSION && buf[1] == TAG_PERMISSION_STATE {
+        Some(buf[2] != 0)
+    } else {
+        None
     }
 }
 
@@ -421,5 +724,112 @@ mod tests {
         assert!(AnnotationMsg::decode(&[]).is_none());
         assert!(AnnotationMsg::decode(&[2, TAG_CLEAR_ALL]).is_none());
         assert!(AnnotationMsg::decode(&[WIRE_VERSION, TAG_LASER_MOVE, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn text_note_strips_control_and_bidi_chars_on_decode() {
+        let msg = AnnotationMsg::TextNote {
+            id: 7,
+            pinned: false,
+            color: 1,
+            u: 0.5,
+            v: 0.5,
+            text: "hi\nline2\r\t\u{202E}spoof\u{2066}ok".into(),
+        };
+        let bytes = msg.encode();
+        match AnnotationMsg::decode(&bytes).unwrap() {
+            AnnotationMsg::TextNote { text, .. } => assert_eq!(text, "hiline2spoofok"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stroke_append_and_sync_snapshot_roundtrip_and_chunking() {
+        let delta = AnnotationMsg::StrokeAppend {
+            id: 77,
+            points: vec![(0.1, 0.2), (0.3, 0.4), (0.5, 0.6)],
+        };
+        assert!(!delta.is_reliable());
+        let enc = delta.encode();
+        assert!(!body_is_reliable(&enc));
+        assert_eq!(enc.len(), 2 + 6 + 3 * 4);
+        match AnnotationMsg::decode(&enc).unwrap() {
+            AnnotationMsg::StrokeAppend { id, points } => {
+                assert_eq!(id, 77);
+                assert_eq!(points.len(), 3);
+                assert!((points[2].0 - 0.5).abs() < 1e-4 && (points[2].1 - 0.6).abs() < 1e-4);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Pack 40 items into SYNC_CHUNK_TARGET_BYTES chunks (<= 1150 B each).
+        let mut items = Vec::new();
+        for i in 0..40u32 {
+            if i % 2 == 0 {
+                items.push(SyncSnapshotItem {
+                    author_uid: 100 + i as i64,
+                    id: i + 1,
+                    color: (i % 5) as u8,
+                    pinned: i % 4 == 0,
+                    remaining_ms: if i % 4 == 0 { 0 } else { 4200 },
+                    shape: SyncSnapshotShape::Stroke {
+                        kind: StrokeKind::Pen,
+                        points: vec![(0.1, 0.1), (0.2, 0.3), (0.4, 0.5), (0.6, 0.7)],
+                    },
+                });
+            } else {
+                items.push(SyncSnapshotItem {
+                    author_uid: 200 + i as i64,
+                    id: i + 1,
+                    color: (i % 5) as u8,
+                    pinned: true,
+                    remaining_ms: 0,
+                    shape: SyncSnapshotShape::Text {
+                        u: 0.25,
+                        v: 0.75,
+                        text: format!("note {i}\nignored"),
+                    },
+                });
+            }
+        }
+        let chunks = pack_sync_snapshots(items, SYNC_CHUNK_TARGET_BYTES);
+        assert!(chunks.len() >= 2 && chunks.len() <= 4, "chunks={}", chunks.len());
+        let mut decoded_total = 0;
+        for chunk in &chunks {
+            assert!(chunk.is_reliable());
+            let bytes = chunk.encode();
+            assert!(
+                bytes.len() <= SYNC_CHUNK_TARGET_BYTES,
+                "chunk {} bytes exceeded {}",
+                bytes.len(),
+                SYNC_CHUNK_TARGET_BYTES
+            );
+            assert!(body_is_reliable(&bytes));
+            match AnnotationMsg::decode(&bytes).unwrap() {
+                AnnotationMsg::SyncSnapshot { items } => {
+                    for it in &items {
+                        if let SyncSnapshotShape::Text { text, .. } = &it.shape {
+                            assert!(!text.contains('\n'), "sync text must be sanitized");
+                        }
+                    }
+                    decoded_total += items.len();
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        assert_eq!(decoded_total, 40);
+
+        // Header inspection helpers for community server routing flags.
+        assert!(body_is_sync_request(&AnnotationMsg::RequestSync.encode()));
+        assert!(!body_is_sync_request(&AnnotationMsg::ClearAll.encode()));
+        assert_eq!(
+            body_permission_state(&AnnotationMsg::PermissionState { allowed: false }.encode()),
+            Some(false)
+        );
+        assert_eq!(
+            body_permission_state(&AnnotationMsg::PermissionState { allowed: true }.encode()),
+            Some(true)
+        );
+        assert_eq!(body_permission_state(&AnnotationMsg::ClearAll.encode()), None);
     }
 }

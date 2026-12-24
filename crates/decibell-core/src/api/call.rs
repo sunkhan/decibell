@@ -633,6 +633,13 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 // The user's mute and deafen, as join_voice_channel hands them.
                 engine.set_mic(s.voice_mic);
                 crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
+                if let Some(peer_uid) = s.active_call.as_ref().map(|a| a.peer_uid) {
+                    crate::api::annotations::set_p2p_udp_transport(Some((
+                        engine.media_socket(),
+                        s.uid,
+                        peer_uid,
+                    )));
+                }
                 let is_muted = s.voice_mic.muted();
                 let is_deafened = s.voice_mic.deafened();
                 s.voice_engine = Some(engine);
@@ -697,7 +704,9 @@ pub async fn call_end() -> Result<(), CoreError> {
                 // Synchronously — a watch registered for the NEXT call must not
                 // be wiped by this engine's deferred stop.
                 crate::media::watched_streams_clear();
+                crate::media::clip::recorder().clear_session();
                 crate::remote_input::set_udp_transport(None);
+                crate::api::annotations::set_p2p_udp_transport(None);
                 (
                     s.voice_engine.take(),
                     s.video_engine.take(),

@@ -267,12 +267,17 @@ fn annexb_h264_parameter_sets(annexb_data: &[u8]) -> Option<Vec<u8>> {
 /// Persistent scaler context for pixel format conversion / scaling.
 /// Reused across frames to avoid re-creating the FFmpeg SwsContext each time.
 struct SwsScaler {
-    ctx: ffmpeg_next::software::scaling::Context,
-    src_frame: ffmpeg_next::frame::Video,
+    ctx: *mut ffmpeg_next::sys::SwsContext,
     src_w: u32,
     src_h: u32,
     src_fmt: ffmpeg_next::format::Pixel,
     dst_fmt: ffmpeg_next::format::Pixel,
+}
+
+impl Drop for SwsScaler {
+    fn drop(&mut self) {
+        unsafe { ffmpeg_next::sys::sws_freeContext(self.ctx) };
+    }
 }
 
 impl SwsScaler {
@@ -284,18 +289,67 @@ impl SwsScaler {
         dst_h: u32,
         dst_fmt: ffmpeg_next::format::Pixel,
     ) -> Result<Self, String> {
-        let ctx = ffmpeg_next::software::scaling::Context::get(
-            src_fmt, src_w, src_h,
-            dst_fmt, dst_w, dst_h,
-            ffmpeg_next::software::scaling::Flags::FAST_BILINEAR,
-        )
-        .map_err(|e| format!("sws_getContext: {}", e))?;
-        let src_frame = ffmpeg_next::frame::Video::new(src_fmt, src_w, src_h);
-        Ok(Self { ctx, src_frame, src_w, src_h, src_fmt, dst_fmt })
+        use ffmpeg_next::sys::*;
+        use std::ffi::c_void;
+        const SWS_FAST_BILINEAR: i64 = 1;
+        let threads = sws_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
+        unsafe {
+            let ctx = sws_alloc_context();
+            if ctx.is_null() {
+                return Err("sws_alloc_context failed".to_string());
+            }
+            let opts: [(&std::ffi::CStr, i64); 8] = [
+                (c"srcw", src_w as i64),
+                (c"srch", src_h as i64),
+                (c"src_format", AVPixelFormat::from(src_fmt) as i64),
+                (c"dstw", dst_w as i64),
+                (c"dsth", dst_h as i64),
+                (c"dst_format", AVPixelFormat::from(dst_fmt) as i64),
+                (c"sws_flags", SWS_FAST_BILINEAR),
+                (c"threads", threads),
+            ];
+            for (name, value) in opts {
+                let rc = av_opt_set_int(ctx as *mut c_void, name.as_ptr(), value, 0);
+                if rc < 0 {
+                    sws_freeContext(ctx);
+                    return Err(format!("swscale option {name:?}: {}", ffmpeg_next::Error::from(rc)));
+                }
+            }
+            let rc = sws_init_context(ctx, std::ptr::null_mut(), std::ptr::null_mut());
+            if rc < 0 {
+                sws_freeContext(ctx);
+                return Err(format!("sws_init_context: {}", ffmpeg_next::Error::from(rc)));
+            }
+            Ok(Self { ctx, src_w, src_h, src_fmt, dst_fmt })
+        }
     }
 
     fn matches(&self, src_w: u32, src_h: u32, src_fmt: ffmpeg_next::format::Pixel) -> bool {
         self.src_w == src_w && self.src_h == src_h && self.src_fmt == src_fmt
+    }
+
+    /// Scale directly from the caller's BGRA/RGBA capture slice into `dst`
+    /// (zero intermediate copy, multi-threaded slice scaling).
+    fn scale_direct(&mut self, data: &[u8], stride: usize, dst: &mut ffmpeg_next::frame::Video) -> Result<(), String> {
+        let src_ptrs: [*const u8; 4] = [data.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()];
+        let src_strides: [i32; 4] = [stride as i32, 0, 0, 0];
+        let dst_ptr = unsafe { (*dst.as_mut_ptr()).data };
+        let dst_linesize = unsafe { (*dst.as_ptr()).linesize };
+        let rc = unsafe {
+            ffmpeg_next::sys::sws_scale(
+                self.ctx,
+                src_ptrs.as_ptr(),
+                src_strides.as_ptr(),
+                0,
+                self.src_h as i32,
+                dst_ptr.as_ptr(),
+                dst_linesize.as_ptr(),
+            )
+        };
+        if rc <= 0 {
+            return Err(format!("sws_scale bgra returned {rc}"));
+        }
+        Ok(())
     }
 }
 
@@ -1192,10 +1246,7 @@ impl H264Encoder {
                     ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, tw, th)
                 });
                 let sws = self.bgra_scaler.as_mut().unwrap();
-                let src_stride_sws = sws.src_frame.stride(0);
-                copy_rows(data, stride, sws.src_frame.data_mut(0), src_stride_sws, row_bytes, rows);
-                sws.ctx.run(&sws.src_frame, frame)
-                    .map_err(|e| format!("sws_scale bgra: {}", e))?;
+                sws.scale_direct(data, stride, frame)?;
             }
             InputRoute::ConvertToNv12 => {
                 return Err("NV12 conversion requested on an encoder opened for BGRA".to_string());

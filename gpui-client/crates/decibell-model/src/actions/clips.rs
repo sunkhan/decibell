@@ -78,30 +78,34 @@ pub fn resolve_hotkey_target(
     }
 }
 
-fn sync_watched_stream(m: &Model, cx: &App) {
+fn watched_stream_meta(m: &Model, cx: &App) -> Option<(Uid, u32, u32, String)> {
     let own_uid = m.auth.read(cx).uid;
     let target = {
         let w = m.live.voice.watching.read(cx);
         effective_watched_stream(w.focused, w.pip, w.list(), own_uid)
+    }?;
+    let (width, height, fallback_name) = {
+        let sp = m.live.voice.streams.read(cx);
+        if let Some(loc) = sp.of_user(target) {
+            (loc.info.width, loc.info.height, loc.info.owner_name.to_string())
+        } else if let Some(call_info) = sp.session(None, true).into_iter().find(|s| s.owner_uid == target) {
+            (call_info.width, call_info.height, call_info.owner_name.to_string())
+        } else {
+            (1920, 1080, String::new())
+        }
     };
-    match target {
-        Some(uid) => {
-            let (width, height, fallback_name) = {
-                let sp = m.live.voice.streams.read(cx);
-                if let Some(loc) = sp.of_user(uid) {
-                    (loc.info.width, loc.info.height, loc.info.owner_name.to_string())
-                } else if let Some(call_info) = sp.session(None, true).into_iter().find(|s| s.owner_uid == uid) {
-                    (call_info.width, call_info.height, call_info.owner_name.to_string())
-                } else {
-                    (1920, 1080, String::new())
-                }
-            };
-            let fallback = SharedString::from(if fallback_name.is_empty() {
-                format!("user_{uid}")
-            } else {
-                fallback_name
-            });
-            let label = m.users.read(cx).name_of(uid, &fallback).to_string();
+    let fallback = SharedString::from(if fallback_name.is_empty() {
+        format!("user_{target}")
+    } else {
+        fallback_name
+    });
+    let label = m.users.read(cx).name_of(target, &fallback).to_string();
+    Some((target, width, height, label))
+}
+
+fn sync_watched_stream(m: &Model, cx: &App) {
+    match watched_stream_meta(m, cx) {
+        Some((uid, width, height, label)) => {
             core_clips::set_focused_watched_stream(Some(uid.to_string()), uid, label, width, height);
         }
         None => {
@@ -113,20 +117,32 @@ fn sync_watched_stream(m: &Model, cx: &App) {
 /// Install model observers that keep `decibell-core`'s clip recorder synchronized with
 /// settings, own UID, and the active watched stream target.
 pub(crate) fn install(m: &Model, cx: &mut App) {
-    // Initial sync.
-    core_clips::configure(m.settings.read(cx).get().clips.clone());
+    // Initial sync + one-time background sweep of stale (> 24 h) preview/share temp files.
+    let initial_clips = m.settings.read(cx).get().clips.clone();
+    core_clips::configure(initial_clips.clone());
     let uid = m.auth.read(cx).uid;
     if uid > 0 {
         core_clips::set_own_uid(uid);
     }
     sync_watched_stream(m, cx);
+    cx.background_executor()
+        .spawn(async {
+            core_clips::cleanup_stale_temp_files();
+        })
+        .detach();
 
     // Settings → core clip config (enable/disable, duration, privacy flag, etc.).
-    // Also re-sync the watched stream target so toggling clipping ON mid-watch starts
-    // buffering immediately without needing to re-focus the stream.
+    // Cache the last `ClipSettings` so unrelated `AppSettings` mutations never lock `ClipRecorder`.
     let m_for_settings = m.clone();
+    let mut last_clips = initial_clips;
     cx.observe(&m.settings, move |settings, cx| {
-        core_clips::configure(settings.read(cx).get().clips.clone());
+        let next = &settings.read(cx).get().clips;
+        if *next == last_clips {
+            return;
+        }
+        let next_cloned = next.clone();
+        last_clips = next_cloned.clone();
+        core_clips::configure(next_cloned);
         sync_watched_stream(&m_for_settings, cx);
     })
     .detach();
@@ -144,6 +160,18 @@ pub(crate) fn install(m: &Model, cx: &mut App) {
     let m_for_watch = m.clone();
     cx.observe(&m.live.voice.watching, move |_, cx| {
         sync_watched_stream(&m_for_watch, cx);
+    })
+    .detach();
+
+    // Stream metadata updates (dimensions / streamer label arriving after watch starts).
+    let m_for_streams = m.clone();
+    let mut last_watched_meta = watched_stream_meta(m, cx);
+    cx.observe(&m.live.voice.streams, move |_, cx| {
+        let next_meta = watched_stream_meta(&m_for_streams, cx);
+        if next_meta != last_watched_meta {
+            last_watched_meta = next_meta;
+            sync_watched_stream(&m_for_streams, cx);
+        }
     })
     .detach();
 }

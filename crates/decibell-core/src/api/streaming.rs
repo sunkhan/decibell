@@ -1324,6 +1324,9 @@ pub struct NativeEncoderCap {
     pub max_pixel_rate: u32,
     /// Whether this encoder passed the hardware HEVC 4:4:4 (`rext`) probe.
     pub chroma_444: bool,
+    /// Label of the hardware backend that passed HEVC 4:4:4 (may differ from
+    /// `label` on hybrid GPUs, e.g. AMF for 4:2:0 and NVENC for 4:4:4).
+    pub chroma_444_label: Option<String>,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1342,6 +1345,7 @@ fn native_caps(report: &crate::media::encoder_probe::ProbeReport) -> Vec<NativeE
             label: c.label.clone(),
             max_pixel_rate: c.max_pixel_rate.min(u32::MAX as u64) as u32,
             chroma_444: c.chroma_444,
+            chroma_444_label: c.chroma_444_label.clone(),
         })
         .collect()
 }

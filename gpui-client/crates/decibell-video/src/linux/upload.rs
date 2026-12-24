@@ -116,6 +116,8 @@ impl VulkanUploader {
             }
         }
         let half = chroma_width as usize;
+        let chroma_bytes = chroma_row * chroma_height as usize;
+        let chroma = &mut chroma[..chroma_bytes];
         match &picture.chroma {
             Chroma::Interleaved(plane) if source_sample == 1 => {
                 for (y, out) in chroma.chunks_exact_mut(chroma_row).enumerate() {
@@ -374,12 +376,20 @@ impl WgpuUploader {
         }
         let Some(slot) = self
             .slots
-            .iter()
+            .iter_mut()
             .find(|slot| Arc::strong_count(&slot.frame) == 1)
         else {
             cx.counters.no_slot.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
+        if slot.frame.color != color {
+            slot.frame = Arc::new(WgpuSurfaceFrame {
+                planes: slot.frame.planes.clone(),
+                color,
+                device: slot.frame.device.clone(),
+                in_use: None,
+            });
+        }
         let (chroma_width, chroma_height) = picture.chroma_size();
         let write = |texture: &wgpu::Texture, data: &[u8], stride: usize, width, height| {
             self.context.queue.write_texture(

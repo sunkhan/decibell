@@ -32,6 +32,22 @@ pub const PACKET_TYPE_BIND_ECHO: u8 = 11;
 pub const PACKET_TYPE_REMOTE_INPUT: u8 = 12;
 /// Remote game takeover input (MLS-sealed over the community media relay).
 pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
+/// Live stream annotation payload sent directly over a P2P DM call's `MediaSocket::Sealed`.
+pub const PACKET_TYPE_ANNOTATION: u8 = 14;
+/// Lightweight ACK for reliable P2P DM call `PACKET_TYPE_ANNOTATION` datagrams.
+pub const PACKET_TYPE_ANNOTATION_ACK: u8 = 15;
+pub const ANN_FLAG_RELIABLE: u8 = 1 << 0;
+pub const ANN_FLAG_POLICY_UPDATE: u8 = 1 << 1;
+pub const ANN_FLAG_POLICY_ENABLED: u8 = 1 << 2;
+pub const ANN_FLAG_POLICY_FRIENDS_ONLY: u8 = 1 << 3;
+/// Header size of `PACKET_TYPE_ANNOTATION`:
+/// 1 (type) + 1 (flags) + 4 (msg_id) + 8 (from_uid) + 8 (stream_owner_uid) + 2 (body_len) = 24.
+pub const ANNOTATION_HEADER_SIZE: usize = 1 + 1 + 4 + 8 + 8 + 2;
+/// Maximum annotation body inside one P2P UDP datagram (`24 + 1200 = 1224 <= 1245` inner cap).
+pub const ANNOTATION_MAX_BODY: usize = 1200;
+pub const ANNOTATION_MAX_PACKET: usize = ANNOTATION_HEADER_SIZE + ANNOTATION_MAX_BODY;
+/// Size of `PACKET_TYPE_ANNOTATION_ACK`: 1 (type) + 4 (msg_id LE) = 5.
+pub const ANNOTATION_ACK_SIZE: usize = 1 + 4;
 pub const BIND_COOKIE_SIZE: usize = 8;
 /// Header size of `UdpRemoteInputPacket`:
 /// 1 (type) + 32 (sender_id) + 32 (target_id) + 2 (sequence) + 2 (payload_size) = 69.
@@ -255,6 +271,75 @@ pub fn encode_remote_input_packet(
     out[seq_off + 2..seq_off + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
     out[REMOTE_INPUT_HEADER_SIZE..total].copy_from_slice(payload);
     Some(total)
+}
+
+/// Borrowed view of a parsed P2P DM call `PACKET_TYPE_ANNOTATION` datagram.
+pub struct AnnotationPacketView<'a> {
+    pub flags: u8,
+    pub msg_id: u32,
+    pub from_uid: i64,
+    pub stream_owner_uid: i64,
+    pub body: &'a [u8],
+}
+
+impl<'a> AnnotationPacketView<'a> {
+    pub fn parse(data: &'a [u8]) -> Option<Self> {
+        if data.len() < ANNOTATION_HEADER_SIZE || data[0] != PACKET_TYPE_ANNOTATION {
+            return None;
+        }
+        let flags = data[1];
+        let msg_id = u32::from_le_bytes(data[2..6].try_into().ok()?);
+        let from_uid = i64::from_le_bytes(data[6..14].try_into().ok()?);
+        let stream_owner_uid = i64::from_le_bytes(data[14..22].try_into().ok()?);
+        let body_len = u16::from_le_bytes(data[22..24].try_into().ok()?) as usize;
+        if body_len > ANNOTATION_MAX_BODY || data.len() < ANNOTATION_HEADER_SIZE + body_len {
+            return None;
+        }
+        Some(Self {
+            flags,
+            msg_id,
+            from_uid,
+            stream_owner_uid,
+            body: &data[ANNOTATION_HEADER_SIZE..ANNOTATION_HEADER_SIZE + body_len],
+        })
+    }
+}
+
+/// Encode a P2P DM call `PACKET_TYPE_ANNOTATION` datagram into `out`.
+pub fn encode_annotation_packet(
+    flags: u8,
+    msg_id: u32,
+    from_uid: i64,
+    stream_owner_uid: i64,
+    body: &[u8],
+    out: &mut [u8; ANNOTATION_MAX_PACKET],
+) -> Option<usize> {
+    if body.len() > ANNOTATION_MAX_BODY {
+        return None;
+    }
+    let total = ANNOTATION_HEADER_SIZE + body.len();
+    out[0] = PACKET_TYPE_ANNOTATION;
+    out[1] = flags;
+    out[2..6].copy_from_slice(&msg_id.to_le_bytes());
+    out[6..14].copy_from_slice(&from_uid.to_le_bytes());
+    out[14..22].copy_from_slice(&stream_owner_uid.to_le_bytes());
+    out[22..24].copy_from_slice(&(body.len() as u16).to_le_bytes());
+    out[ANNOTATION_HEADER_SIZE..total].copy_from_slice(body);
+    Some(total)
+}
+
+pub fn encode_annotation_ack(msg_id: u32) -> [u8; ANNOTATION_ACK_SIZE] {
+    let mut out = [0u8; ANNOTATION_ACK_SIZE];
+    out[0] = PACKET_TYPE_ANNOTATION_ACK;
+    out[1..5].copy_from_slice(&msg_id.to_le_bytes());
+    out
+}
+
+pub fn parse_annotation_ack(data: &[u8]) -> Option<u32> {
+    if data.len() < ANNOTATION_ACK_SIZE || data[0] != PACKET_TYPE_ANNOTATION_ACK {
+        return None;
+    }
+    Some(u32::from_le_bytes(data[1..5].try_into().ok()?))
 }
 
 #[cfg(test)]

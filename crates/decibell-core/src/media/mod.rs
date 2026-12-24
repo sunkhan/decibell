@@ -865,8 +865,10 @@ fn run_video_recv_thread(
         }
 
         if last_maintenance.elapsed() >= MAINTENANCE_EVERY {
-            path.receiver()
-                .retain_senders(|id| is_watched(id) && events::is_stream_frame_sink(id));
+            path.receiver().retain_senders(|id| {
+                is_watched(id)
+                    && (events::is_stream_frame_sink(id) || clip::wants_watched_stream(id))
+            });
             let (nacks, pli_targets) = path.receiver().check_missing();
             for nack in &nacks {
                 for part in nack.missing.chunks(NACK_MAX_ENTRIES) {
@@ -948,6 +950,28 @@ fn run_video_recv_thread(
                             sequence,
                             &payload[..len as usize],
                         );
+                    }
+                    video_recv::Control::Annotation {
+                        from_uid,
+                        stream_owner_uid,
+                        msg_id,
+                        flags,
+                        body,
+                    } => {
+                        if (flags & packet::ANN_FLAG_RELIABLE) != 0 && msg_id != 0 {
+                            let ack = packet::encode_annotation_ack(msg_id);
+                            let _ = socket.send(&ack);
+                        }
+                        crate::api::annotations::on_p2p_udp_annotation(
+                            from_uid,
+                            stream_owner_uid,
+                            msg_id,
+                            flags,
+                            body,
+                        );
+                    }
+                    video_recv::Control::AnnotationAck { msg_id } => {
+                        crate::api::annotations::on_p2p_udp_ack(msg_id);
                     }
                     video_recv::Control::None => {}
                 };
@@ -1268,7 +1292,9 @@ impl VideoEngine {
                     errors.push(format!("{}: {why}", choice.label));
                 }
                 Err(WinStartError::Encoder(e)) => {
-                    if !chroma_444 {
+                    if chroma_444 {
+                        encoder_probe::note_failed_444(choice.candidate, &e);
+                    } else {
                         encoder_probe::note_failed(choice.candidate, choice.codec, &e);
                     }
                     errors.push(format!("{}: {e}", choice.label));

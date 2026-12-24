@@ -242,6 +242,7 @@ pub fn encoder_caps(software: bool) -> Vec<EncoderCap> {
         max_fps: if hardware { 120 } else { 60 },
         max_pixel_rate: rate,
         chroma_444: hardware && codec == decibell_model::live::voice::VideoCodec::H265,
+        chroma_444_label: None,
     };
     use decibell_model::live::voice::VideoCodec::*;
     if software {

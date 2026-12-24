@@ -25,23 +25,17 @@ pub fn is_user_blocked(settings: &AppSettings, uid: Uid) -> bool {
     uid > 0 && settings.annotation_blocked_uids.contains(&uid)
 }
 
-/// Send an E2EE annotation payload (and/or policy update) in the background.
+/// Send an E2EE annotation payload (and/or policy update) in strict FIFO order.
+/// Uses direct P2P UDP in DM calls and a single persistent ordered Tokio worker in
+/// community voice channels (zero per-packet task spawns).
 fn dispatch(
     stream_owner_uid: Uid,
     target_uid: Uid,
     body: Vec<u8>,
     policy: Option<(bool, bool)>,
-    cx: &mut App,
+    _cx: &mut App,
 ) {
-    crate::call::call(
-        cx,
-        api::annotations::send_stream_annotation(stream_owner_uid, target_uid, body, policy),
-        |result, _| {
-            if let Err(e) = result {
-                log::debug!("send_stream_annotation: {e}");
-            }
-        },
-    );
+    api::annotations::enqueue_stream_annotation(stream_owner_uid, target_uid, body, policy);
 }
 
 /// Broadcast an annotation message to `stream_owner`'s stream participants.
@@ -213,6 +207,15 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
         let permitted = allow && (!friends_only || is_friend) && !blocked;
 
         if matches!(msg, AnnotationMsg::RequestSync) {
+            let now = Instant::now();
+            let allowed_now = model
+                .live
+                .voice
+                .annotations
+                .update(cx, |a, _| a.allow_sync_reply(p.from_uid, now));
+            if !allowed_now {
+                return;
+            }
             if blocked {
                 dispatch(
                     me,
@@ -222,13 +225,13 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                     cx,
                 );
             }
-            let items = model
+            let chunks = model
                 .live
                 .voice
                 .annotations
-                .update(cx, |a, _| a.sync_messages(me, Instant::now()));
-            for item_msg in items {
-                dispatch(me, p.from_uid, item_msg.encode(), None, cx);
+                .update(cx, |a, _| a.sync_messages(me, now));
+            for chunk_msg in chunks {
+                dispatch(me, p.from_uid, chunk_msg.encode(), None, cx);
             }
             return;
         }

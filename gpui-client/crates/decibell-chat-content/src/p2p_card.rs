@@ -779,9 +779,14 @@ pub(crate) fn render_card(
 
     // 6. Flush 2 px bottom progress rail (identical to InflightSlot)
     let rail: Option<AnyElement> = show_rail(p).then(|| {
-        let indeterminate = matches!(p.state, P2pTransferState::Preparing | P2pTransferState::Connecting)
-            || (p.direction == P2pTransferDirection::Send && p.state == P2pTransferState::Offered);
-        if indeterminate {
+        // Offered sender cards can sit idle for minutes waiting for peer acceptance — render a
+        // static subtle bar instead of spinning a 60/120 fps animation at idle.
+        let waiting_offer = p.direction == P2pTransferDirection::Send && p.state == P2pTransferState::Offered;
+        let indeterminate = matches!(p.state, P2pTransferState::Preparing | P2pTransferState::Connecting);
+        if waiting_offer {
+            let bar = div().h_full().w(gpui::relative(0.35)).bg(accent.opacity(0.45));
+            div().h(px(RAIL_H)).w_full().bg(secondary).child(bar).into_any_element()
+        } else if indeterminate {
             let bar: AnyElement = if reduce_motion {
                 div().h_full().w(gpui::relative(0.35)).bg(accent.opacity(0.75)).into_any_element()
             } else {

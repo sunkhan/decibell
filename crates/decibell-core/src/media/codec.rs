@@ -125,6 +125,22 @@ impl StereoOpusEncoder {
         Ok(StereoOpusEncoder { encoder })
     }
 
+    /// Offline stereo Opus encoder for MP4 clip export: moderate complexity (5)
+    /// and no in-band network FEC (`inband_fec(false)`), running ~2–3× faster
+    /// without wasting bits on packet-loss recovery inside a file.
+    pub fn new_offline(bitrate_bps: i32) -> Result<Self, String> {
+        let mut encoder =
+            Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+                .map_err(|e| format!("Failed to create offline stereo Opus encoder: {}", e))?;
+        encoder
+            .set_bitrate(audiopus::Bitrate::BitsPerSecond(clamp_bitrate(bitrate_bps)))
+            .map_err(|e| format!("Failed to set offline bitrate: {}", e))?;
+        let _ = encoder.set_complexity(5);
+        let _ = encoder.set_dtx(false);
+        let _ = encoder.set_inband_fec(false);
+        Ok(StereoOpusEncoder { encoder })
+    }
+
     pub fn set_bitrate(&mut self, bitrate_bps: i32) {
         let _ = self
             .encoder

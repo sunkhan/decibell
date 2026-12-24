@@ -128,11 +128,13 @@ impl DecodeBackend {
         }
     }
 
-    /// Whether this build has the decoder at all (the Vulkan, CUDA and VA-API ones are Linux's,
-    /// D3D11VA is Windows'). One that is not built fails to open with a reason like any other.
+    /// Whether this build has the decoder at all (Vulkan Video and VA-API are Linux's,
+    /// D3D11VA is Windows', and NVDEC is built on both Linux and Windows). One that is not
+    /// built fails to open with a reason like any other.
     pub fn built_here(self) -> bool {
         match self {
-            DecodeBackend::VulkanVideo | DecodeBackend::Nvdec | DecodeBackend::Vaapi => cfg!(vk),
+            DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => cfg!(vk),
+            DecodeBackend::Nvdec => cfg!(vk) || cfg!(d3d),
             DecodeBackend::D3d11va => cfg!(d3d),
             DecodeBackend::Software => true,
         }

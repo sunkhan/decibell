@@ -125,6 +125,18 @@ impl Encoders {
         })
     }
 
+    /// Display label of the planned encoder for `settings`. For Crisp 4:4:4,
+    /// prefers `chroma_444_label` so hybrid AMD-primary + NVIDIA/Intel machines
+    /// report the actual 4:4:4 backend instead of the 4:2:0 AMF cap's label.
+    pub fn planned_label(&self, settings: &StreamSettings) -> Option<gpui::SharedString> {
+        let cap = self.planned(settings)?;
+        if settings.chroma_444 {
+            Some(cap.chroma_444_label.clone().unwrap_or_else(|| cap.label.clone()))
+        } else {
+            Some(cap.label.clone())
+        }
+    }
+
     /// Source at 120 fps on an encoder whose ceiling is 4K: measured not to keep up at 4K120 (a12, D-13).
     pub fn may_not_keep_up(&self, settings: &StreamSettings) -> bool {
         self.loaded
@@ -172,6 +184,7 @@ mod tests {
             max_fps: if hardware { 120 } else { 60 },
             max_pixel_rate: rate,
             chroma_444: hardware && codec == VideoCodec::H265,
+            chroma_444_label: None,
         }
     }
 
@@ -244,5 +257,20 @@ mod tests {
         // Software-only caps: not shown.
         let sw = Encoders { caps: vec![cap(VideoCodec::Av1, false, 1920 * 1080 * 30)], loaded: true, pinned: false };
         assert!(!sw.may_not_keep_up(&source_120));
+    }
+
+    #[test]
+    fn planned_label_uses_chroma_444_backend_on_hybrid_gpus() {
+        let mut hevc = cap(VideoCodec::H265, true, 0);
+        hevc.label = "AMF (AMD)".into();
+        hevc.chroma_444 = true;
+        hevc.chroma_444_label = Some("NVENC (NVIDIA)".into());
+        let e = Encoders { caps: vec![hevc], loaded: true, pinned: false };
+
+        let normal = StreamSettings { enforced_codec: VideoCodec::H265, chroma_444: false, ..StreamSettings::default() };
+        assert_eq!(e.planned_label(&normal).as_deref(), Some("AMF (AMD)"));
+
+        let crisp = StreamSettings { enforced_codec: VideoCodec::H265, chroma_444: true, ..StreamSettings::default() };
+        assert_eq!(e.planned_label(&crisp).as_deref(), Some("NVENC (NVIDIA)"));
     }
 }

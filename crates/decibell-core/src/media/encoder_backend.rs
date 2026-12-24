@@ -301,6 +301,11 @@ pub struct EncoderCap {
     /// Whether this encoder passed the HEVC 4:4:4 (`rext`) test encode.
     #[serde(default)]
     pub chroma_444: bool,
+    /// Label of the hardware backend that passed the HEVC 4:4:4 probe when
+    /// it differs from (or confirms) `label`, e.g. `"NVENC (NVIDIA)"` on a
+    /// hybrid AMD-primary + NVIDIA-secondary machine.
+    #[serde(default)]
+    pub chroma_444_label: Option<String>,
 }
 
 /// A backend the probe tried and did not take, with the reason.
@@ -318,6 +323,10 @@ pub struct ProbeReport {
     /// order.
     pub caps: Vec<EncoderCap>,
     pub skipped: Vec<Skipped>,
+    /// Hardware candidates that failed HEVC 4:4:4 (`rext`), kept separate from
+    /// `skipped` so 4:4:4 failures never poison 4:2:0 HEVC.
+    #[serde(default)]
+    pub skipped_444: Vec<Skipped>,
 }
 
 /// What one test encode said.
@@ -503,6 +512,7 @@ pub fn run_probe(
                             .and_then(|i| adapters.get(i))
                             .and_then(|a| a.render_node.clone()),
                         chroma_444: false,
+                        chroma_444_label: None,
                     });
                     break;
                 }
@@ -537,12 +547,13 @@ pub fn software_cap(logical_cpus: usize) -> EncoderCap {
         max_pixel_rate: limits.max_pixel_rate,
         render_node: None,
         chroma_444: false,
+        chroma_444_label: None,
     }
 }
 
 /// What a 4:4:4 (`Crisp 4:4:4`) stream start tries, in order: only hardware
 /// HEVC candidates whose backend can attempt HEVC RExt 4:4:4 and did not fail
-/// HEVC in the probe. Never includes software SVT-AV1 (4:2:0-only).
+/// HEVC or HEVC 4:4:4 in the probe. Never includes software SVT-AV1 (4:2:0-only).
 pub fn start_plan_444(
     order: &[Candidate],
     adapters: &[Adapter],
@@ -550,10 +561,11 @@ pub fn start_plan_444(
 ) -> Vec<StartCandidate> {
     let failed = |c: Candidate| {
         let vendor_id = vendor_of(c, adapters);
-        report
-            .skipped
-            .iter()
-            .any(|s| s.backend == c.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265)
+        report.skipped.iter().any(|s| {
+            s.backend == c.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265
+        }) || report.skipped_444.iter().any(|s| {
+            s.backend == c.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265
+        })
     };
     let mut plan = Vec::new();
     for &candidate in order.iter().filter(|c| c.backend.supports_chroma_444_probe()) {
@@ -626,6 +638,48 @@ impl ProbeReport {
         }
     }
 
+    /// A 4:4:4 stream start saw `candidate` fail HEVC RExt: record it in
+    /// `skipped_444` without touching 4:2:0 HEVC caps or `skipped`.
+    pub fn mark_failed_444(&mut self, candidate: Candidate, adapters: &[Adapter], reason: &str) {
+        let vendor_id = vendor_of(candidate, adapters);
+        let label = backend_label(candidate.backend, vendor_id);
+        if !self.skipped_444.iter().any(|s| {
+            s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265
+        }) {
+            self.skipped_444.push(Skipped {
+                codec: CodecKind::H265,
+                backend: candidate.backend,
+                vendor_id,
+                reason: reason.to_string(),
+            });
+        }
+        if let Some(hevc) = self.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware) {
+            let matches_444_owner = hevc.chroma_444_label.as_deref() == Some(label.as_str())
+                || (hevc.chroma_444_label.is_none()
+                    && hevc.backend == candidate.backend
+                    && hevc.vendor_id == vendor_id);
+            if matches_444_owner {
+                hevc.chroma_444 = false;
+                hevc.chroma_444_label = None;
+            }
+        }
+    }
+
+    /// A 4:4:4 stream is running on `candidate`: record its 4:4:4 capability
+    /// and label without overwriting a different primary 4:2:0 HEVC cap on
+    /// hybrid GPU machines.
+    pub fn mark_working_444(&mut self, candidate: Candidate, adapters: &[Adapter]) {
+        let vendor_id = vendor_of(candidate, adapters);
+        let label = backend_label(candidate.backend, vendor_id);
+        self.skipped_444.retain(|s| {
+            !(s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265)
+        });
+        if let Some(hevc) = self.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware) {
+            hevc.chroma_444 = true;
+            hevc.chroma_444_label = Some(label);
+        }
+    }
+
     /// A stream start is running on `candidate` for `codec`: that is the
     /// cap for the codec from now on (it replaces one that failed, or fills
     /// a gap the probe left because it stopped at an earlier backend).
@@ -644,6 +698,14 @@ impl ProbeReport {
         let Some(name) = candidate.backend.encoder_name(codec) else {
             return;
         };
+        let existing_444 = (codec == CodecKind::H265)
+            .then(|| {
+                self.caps
+                    .iter()
+                    .find(|c| c.codec == CodecKind::H265 && c.hardware)
+                    .map(|c| (c.chroma_444, c.chroma_444_label.clone()))
+            })
+            .flatten();
         let cap = if candidate.backend == Backend::Software {
             // Software is reported only while no hardware cap is: a start
             // that fell to it with hardware caps left changes nothing.
@@ -653,6 +715,7 @@ impl ProbeReport {
             software_cap(logical_cpus)
         } else {
             let (max_width, max_height, max_fps) = hardware_ceiling(os, codec);
+            let (chroma_444, chroma_444_label) = existing_444.unwrap_or((false, None));
             EncoderCap {
                 codec,
                 backend: candidate.backend,
@@ -665,7 +728,8 @@ impl ProbeReport {
                 max_fps,
                 max_pixel_rate: 0,
                 render_node: candidate.adapter.and_then(|i| adapters.get(i)).and_then(|a| a.render_node.clone()),
-                chroma_444: false,
+                chroma_444,
+                chroma_444_label,
             }
         };
         if cap.hardware {
@@ -1050,5 +1114,41 @@ mod tests {
         // AMF is skipped (4:2:0-only); NVENC and QSV remain; software is excluded.
         let plan = start_plan_444(&order, &adapters, &report);
         assert_eq!(plan_ids(&plan), ["hevc_nvenc:3", "hevc_qsv:3"]);
+    }
+
+    #[test]
+    fn chroma_444_failures_do_not_poison_420_and_mark_working_preserves_444() {
+        use CodecKind::*;
+        let (nv, amd, intel) = (VENDOR_NVIDIA, VENDOR_AMD, VENDOR_INTEL);
+        let adapters = [gpu(amd, true, None), gpu(nv, false, None), gpu(intel, false, None)];
+        let works = [
+            (Backend::Amf, amd, H265),
+            (Backend::Nvenc, nv, H265),
+            (Backend::Qsv, intel, H265),
+        ];
+        let (order, mut report, _) = probe(Os::Windows, &adapters, &works);
+        let nv_cand = Candidate { backend: Backend::Nvenc, adapter: Some(1) };
+        let qsv_cand = Candidate { backend: Backend::Qsv, adapter: Some(2) };
+
+        // Hybrid GPU: primary 4:2:0 HEVC is AMF, 4:4:4 runs on NVENC.
+        report.mark_working_444(nv_cand, &adapters);
+        let hevc = report.cap(H265).unwrap();
+        assert_eq!(hevc.backend, Backend::Amf, "4:2:0 primary cap stays AMF");
+        assert!(hevc.chroma_444);
+        assert_eq!(hevc.chroma_444_label.as_deref(), Some("NVENC (NVIDIA)"));
+
+        // A 4:2:0 fallback to QSV via mark_working must preserve chroma_444 metadata.
+        report.mark_working(Os::Windows, qsv_cand, &adapters, H265, 16);
+        let hevc = report.cap(H265).unwrap();
+        assert_eq!(hevc.backend, Backend::Qsv);
+        assert!(hevc.chroma_444);
+        assert_eq!(hevc.chroma_444_label.as_deref(), Some("NVENC (NVIDIA)"));
+
+        // A 4:4:4 failure on NVENC removes NVENC from start_plan_444 without touching 4:2:0 caps.
+        report.mark_failed_444(nv_cand, &adapters, "unsupported");
+        assert!(report.cap(H265).is_some(), "4:2:0 HEVC cap must stay intact");
+        assert!(!report.cap(H265).unwrap().chroma_444);
+        let plan = start_plan_444(&order, &adapters, &report);
+        assert_eq!(plan_ids(&plan), ["hevc_qsv:3"]);
     }
 }

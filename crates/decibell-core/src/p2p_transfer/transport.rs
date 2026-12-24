@@ -33,13 +33,16 @@
 //!   `cwnd` to `MIN_CWND`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::media::media_socket::MediaSocket;
 use crate::media::packet::UdpAudioPacket;
-use crate::media::udp_recv::{self, RECV_BUF_SIZE, Waker};
+use crate::media::udp_recv::{self, RecvErrors, RECV_BUF_SIZE};
+#[cfg(not(target_os = "windows"))]
+use crate::media::udp_recv::Waker;
 
 pub const PKT_DATA: u8 = 0x40;
 pub const PKT_ACK: u8 = 0x41;
@@ -51,6 +54,7 @@ pub const CTRL_HELLO_RESUME: u8 = 1;
 pub const CTRL_BATCH_COMPLETE: u8 = 2;
 pub const CTRL_ABORT: u8 = 3;
 pub const CTRL_PAUSE: u8 = 4;
+pub const CTRL_WINDOW_PROBE: u8 = 5;
 
 /// Maximum raw payload bytes accepted in a `DATA` packet (wire-format upper bound).
 pub const DATA_CHUNK_SIZE: usize = 1200;
@@ -58,26 +62,33 @@ pub const DATA_CHUNK_SIZE: usize = 1200;
 /// comfortably under 1280 B IPv6/VPN/WireGuard/DS-Lite/PPPoE MTU ceilings).
 const SEND_CHUNK_SIZE: usize = 1152;
 const DATA_HEADER_LEN: usize = 1 + 8 + 1 + 2;
-const ACK_LEN: usize = 1 + 8 + 4 + 4 + 64;
+const ACK_BASE_LEN: usize = 1 + 8 + 4 + 4 + 64;
+const ACK_EXT_MAGIC: u8 = 0x53;
+const MAX_SACK_RANGES: usize = 32;
+const ACK_MAX_LEN: usize = ACK_BASE_LEN + 2 + MAX_SACK_RANGES * 4;
 const CTRL_HEADER_LEN: usize = 1 + 1 + 8 + 8 + 2;
 const MAX_CTRL_EXTRA: usize = 64;
 
-/// Receiver reorder buffer capacity in packets (~590 KiB at 1152 B/pkt),
-/// matching the 512-bit SACK bitmap so every buffered packet is SACKable.
-const REORDER_CAP: usize = 512;
-const SACK_BITS: usize = 512;
+/// Legacy 512-bit SACK bitmap span (kept in the first 81 B of `PKT_ACK` for wire compatibility).
+const LEGACY_SACK_BITS: usize = 512;
+/// Receiver reorder buffer capacity in packets (~2.35 MiB at 1152 B/pkt), supporting
+/// ~310+ Mbps over 60 ms WAN links when paired with compact SACK range blocks.
+const REORDER_CAP: usize = 2048;
+/// Soft cap on contiguous decoded bytes buffered in `ReliableReceiver::ready_bytes`.
+const READY_BYTES_CAP: usize = 256 * 1024;
 
 /// Congestion window bounds (in packets).
 const INIT_CWND: f64 = 16.0;
 const MIN_CWND: f64 = 6.0;
-const MAX_CWND: f64 = 512.0;
-const INIT_SSTHRESH: f64 = 256.0;
+const MAX_CWND: f64 = 2048.0;
+const INIT_SSTHRESH: f64 = 1024.0;
 
 const MIN_PTO: Duration = Duration::from_millis(90);
 const MAX_PTO: Duration = Duration::from_millis(1500);
 const INIT_PTO: Duration = Duration::from_millis(250);
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(150);
 const DELAYED_ACK_INTERVAL: Duration = Duration::from_millis(10);
 const ACK_EVERY_N_PACKETS: u32 = 4;
 const ACK_EVERY_N_OOO: u32 = 2;
@@ -97,11 +108,15 @@ struct AckPacket {
     rwnd_pkts: u32,
     echo_ts_us: u32,
     sack: [u64; 8],
+    /// True when the peer supports extended SACK range blocks (`REORDER_CAP = 2048`).
+    has_ext: bool,
+    sack_range_count: usize,
+    /// `(start_offset_from_cum_plus_one, run_len)` contiguous received ranges.
+    sack_ranges: [(u16, u16); MAX_SACK_RANGES],
 }
 
 impl AckPacket {
-    fn encode(&self) -> [u8; ACK_LEN] {
-        let mut out = [0u8; ACK_LEN];
+    fn encode(&self, out: &mut [u8; ACK_MAX_LEN]) -> usize {
         out[0] = PKT_ACK;
         out[1..9].copy_from_slice(&self.cum_ack.to_le_bytes());
         out[9..13].copy_from_slice(&self.rwnd_pkts.to_le_bytes());
@@ -110,11 +125,23 @@ impl AckPacket {
             let off = 17 + i * 8;
             out[off..off + 8].copy_from_slice(&w.to_le_bytes());
         }
-        out
+        let mut pos = ACK_BASE_LEN;
+        if self.has_ext {
+            let count = self.sack_range_count.min(MAX_SACK_RANGES);
+            out[pos] = ACK_EXT_MAGIC;
+            out[pos + 1] = count as u8;
+            pos += 2;
+            for &(start, len) in &self.sack_ranges[..count] {
+                out[pos..pos + 2].copy_from_slice(&start.to_le_bytes());
+                out[pos + 2..pos + 4].copy_from_slice(&len.to_le_bytes());
+                pos += 4;
+            }
+        }
+        pos
     }
 
     fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < ACK_LEN || buf[0] != PKT_ACK {
+        if buf.len() < ACK_BASE_LEN || buf[0] != PKT_ACK {
             return None;
         }
         let cum_ack = u64::from_le_bytes(buf[1..9].try_into().ok()?);
@@ -125,14 +152,61 @@ impl AckPacket {
             let off = 17 + i * 8;
             *w = u64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
         }
-        Some(Self { cum_ack, rwnd_pkts, echo_ts_us, sack })
+        let mut has_ext = false;
+        let mut sack_range_count = 0usize;
+        let mut sack_ranges = [(0u16, 0u16); MAX_SACK_RANGES];
+        if buf.len() >= ACK_BASE_LEN + 2 && buf[ACK_BASE_LEN] == ACK_EXT_MAGIC {
+            has_ext = true;
+            let count = (buf[ACK_BASE_LEN + 1] as usize).min(MAX_SACK_RANGES);
+            let mut pos = ACK_BASE_LEN + 2;
+            for slot in sack_ranges.iter_mut().take(count) {
+                if pos + 4 > buf.len() {
+                    break;
+                }
+                let start = u16::from_le_bytes(buf[pos..pos + 2].try_into().ok()?);
+                let len = u16::from_le_bytes(buf[pos + 2..pos + 4].try_into().ok()?);
+                *slot = (start, len);
+                sack_range_count += 1;
+                pos += 4;
+            }
+        }
+        Some(Self {
+            cum_ack,
+            rwnd_pkts,
+            echo_ts_us,
+            sack,
+            has_ext,
+            sack_range_count,
+            sack_ranges,
+        })
     }
 
-    fn sack_has(&self, offset_from_cum_plus_one: usize) -> bool {
-        if offset_from_cum_plus_one >= SACK_BITS {
-            return false;
+    #[inline]
+    fn has_any_sack(&self) -> bool {
+        if self.has_ext && self.sack_range_count > 0 {
+            return true;
         }
-        (self.sack[offset_from_cum_plus_one / 64] >> (offset_from_cum_plus_one % 64)) & 1 == 1
+        self.sack.iter().any(|&w| w != 0)
+    }
+
+    #[inline]
+    fn sack_has(&self, offset_from_cum_plus_one: usize) -> bool {
+        if offset_from_cum_plus_one < LEGACY_SACK_BITS
+            && ((self.sack[offset_from_cum_plus_one / 64] >> (offset_from_cum_plus_one % 64)) & 1
+                == 1)
+        {
+            return true;
+        }
+        if self.has_ext && self.sack_range_count > 0 {
+            let off = offset_from_cum_plus_one as u32;
+            for &(start, len) in &self.sack_ranges[..self.sack_range_count] {
+                let s = start as u32;
+                if off >= s && off < s + (len as u32) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -248,54 +322,222 @@ impl TokenPacer {
 struct InFlight {
     packet: Vec<u8>,
     payload_len: usize,
+    /// True for file payload bytes; false for manifest / framing headers so
+    /// `bytes_acked` reports accurate file payload progress.
+    is_payload: bool,
     sent_at: Instant,
+    /// Monotonic transmission order assigned on every initial send AND every retransmit.
+    tx_num: u64,
     retransmitted: bool,
     sacked: bool,
     lost: bool,
 }
 
-/// Wait on `sock` for up to `dur` using `WSAPoll`/`poll` when a waker is
-/// available, avoiding Windows `SO_RCVTIMEO` 15.6 ms timer quantization and
-/// `set_nonblocking` syscall thrashing.
-fn wait_socket(sock: &MediaSocket, waker: Option<&Waker>, dur: Duration) {
+/// High-resolution socket + timer waiter.
+///
+/// On Windows, `WSAPoll` quantizes timeouts to the legacy 15.6 ms system timer tick,
+/// capping paced UDP throughput. Using `WSAEventSelect` + `CreateWaitableTimerExW`
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) + `WaitForMultipleObjects` gives ~0.5 ms
+/// pacing precision without raising process-wide timer interrupts (`timeBeginPeriod`).
+#[cfg(target_os = "windows")]
+struct HighResWait {
+    sock_raw: windows::Win32::Networking::WinSock::SOCKET,
+    sock_event: windows::Win32::Networking::WinSock::WSAEVENT,
+    timer: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+impl HighResWait {
+    fn new(sock: &MediaSocket) -> Option<Self> {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            WSACloseEvent, WSACreateEvent, WSAEventSelect, FD_READ, SOCKET,
+        };
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+
+        let sock_raw = SOCKET(sock.raw_socket().as_raw_socket() as usize);
+        let sock_event = unsafe { WSACreateEvent() }.ok()?;
+        let rc = unsafe { WSAEventSelect(sock_raw, Some(sock_event), FD_READ as i32) };
+        if rc != 0 {
+            unsafe {
+                let _ = WSACloseEvent(sock_event);
+            }
+            return None;
+        }
+        let timer = match unsafe {
+            CreateWaitableTimerExW(
+                None,
+                windows_core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => {
+                unsafe {
+                    let _ = WSAEventSelect(sock_raw, None, 0);
+                    let _ = WSACloseEvent(sock_event);
+                }
+                return None;
+            }
+        };
+        Some(Self { sock_raw, sock_event, timer })
+    }
+
+    fn wait_socket(&self, dur: Duration) {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::Networking::WinSock::WSAResetEvent;
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects, INFINITE};
+
+        let clamped = dur.min(MAX_WAIT_SLICE);
+        if clamped.is_zero() {
+            return;
+        }
+        let ticks_100ns = (clamped.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due = -ticks_100ns;
+        if unsafe { SetWaitableTimer(self.timer, &due, 0, None, None, false) }.is_err() {
+            std::thread::sleep(clamped.min(Duration::from_millis(2)));
+            return;
+        }
+        let handles = [HANDLE(self.sock_event.0 as *mut std::ffi::c_void), self.timer];
+        let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if res == WAIT_OBJECT_0 {
+            unsafe {
+                let _ = WSAResetEvent(self.sock_event);
+            }
+        }
+    }
+
+    fn sleep(&self, dur: Duration) {
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject, INFINITE};
+
+        let clamped = dur.min(MAX_WAIT_SLICE);
+        if clamped.is_zero() {
+            return;
+        }
+        let ticks_100ns = (clamped.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due = -ticks_100ns;
+        if unsafe { SetWaitableTimer(self.timer, &due, 0, None, None, false) }.is_ok() {
+            unsafe {
+                let _ = WaitForSingleObject(self.timer, INFINITE);
+            }
+        } else {
+            std::thread::sleep(clamped);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResWait {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Networking::WinSock::{WSACloseEvent, WSAEventSelect};
+        unsafe {
+            let _ = WSAEventSelect(self.sock_raw, None, 0);
+            let _ = WSACloseEvent(self.sock_event);
+            let _ = CloseHandle(self.timer);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct HighResWait {
+    waker: Waker,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl HighResWait {
+    fn new(_sock: &MediaSocket) -> Option<Self> {
+        Some(Self { waker: Waker::new().ok()? })
+    }
+
+    fn wait_socket(&self, sock: &MediaSocket, dur: Duration) {
+        let clamped = dur.min(MAX_WAIT_SLICE);
+        if clamped.is_zero() {
+            return;
+        }
+        let _ = udp_recv::wait(sock, &self.waker, Some(clamped));
+    }
+
+    fn sleep(&self, dur: Duration) {
+        let clamped = dur.min(MAX_WAIT_SLICE);
+        if !clamped.is_zero() {
+            std::thread::sleep(clamped);
+        }
+    }
+}
+
+fn wait_socket(sock: &MediaSocket, waiter: Option<&HighResWait>, dur: Duration) {
     let clamped = dur.min(MAX_WAIT_SLICE);
     if clamped.is_zero() {
         return;
     }
-    if let Some(w) = waker {
-        let _ = udp_recv::wait(sock, w, Some(clamped));
+    if let Some(w) = waiter {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = sock;
+            w.wait_socket(clamped);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            w.wait_socket(sock, clamped);
+        }
     } else {
         std::thread::sleep(clamped.min(Duration::from_millis(2)));
+    }
+}
+
+fn sleep_paced(waiter: Option<&HighResWait>, dur: Duration) {
+    let clamped = dur.min(MAX_WAIT_SLICE);
+    if clamped.is_zero() {
+        return;
+    }
+    if let Some(w) = waiter {
+        w.sleep(clamped);
+    } else {
+        std::thread::sleep(clamped);
     }
 }
 
 /// Sender half of a reliable P2P byte stream over `MediaSocket::Sealed`.
 pub struct ReliableSender {
     sock: Arc<MediaSocket>,
-    waker: Option<Waker>,
+    waiter: Option<HighResWait>,
+    recv_errors: RecvErrors,
     self_id: String,
     stop: Arc<AtomicBool>,
     upload_limit_bps: Arc<AtomicU64>,
     pacer: TokenPacer,
     next_seq: u64,
+    tx_counter: u64,
+    /// Top 3 largest `tx_num` values acknowledged so far (descending).
+    /// A packet `info` has `>= 3` packets transmitted after it acknowledged iff
+    /// `top3_acked_tx[2] > info.tx_num`, and `>= 1` iff `top3_acked_tx[0] > info.tx_num`.
+    top3_acked_tx: [u64; 3],
     unacked: BTreeMap<u64, InFlight>,
+    inflight_unsacked: usize,
     retransmit_queue: VecDeque<u64>,
+    free_pkts: Vec<Vec<u8>>,
     cwnd: f64,
     ssthresh: f64,
     rwnd_pkts: u32,
+    peer_reorder_cap: u64,
     srtt_s: Option<f64>,
     latest_rtt_s: Option<f64>,
     rttvar_s: f64,
     pto_backoff: u32,
-    recovery_start: Option<Instant>,
+    /// `tx_counter` snapshot when entering congestion recovery; cuts `cwnd` at most once per RTT.
+    recovery_end_tx: u64,
     highest_sacked_seq: Option<u64>,
     last_rx: Instant,
     last_keepalive: Instant,
+    last_zwp: Instant,
     epoch: Instant,
     recv_buf: Vec<u8>,
-    tx_scratch: Vec<u8>,
     pending_ctrl: VecDeque<CtrlMessage>,
-    /// Cumulative payload bytes acknowledged (either cumulatively or via SACK).
+    /// Cumulative file payload bytes acknowledged (excluding framing/manifest headers).
     pub bytes_acked: u64,
 }
 
@@ -308,32 +550,63 @@ impl ReliableSender {
     ) -> Self {
         let now = Instant::now();
         let _ = sock.set_nonblocking(true);
+        let waiter = HighResWait::new(&sock);
         Self {
             sock,
-            waker: Waker::new().ok(),
+            waiter,
+            recv_errors: RecvErrors::new("p2p-tx"),
             self_id,
             stop,
             upload_limit_bps,
             pacer: TokenPacer::new((4 * SEND_CHUNK_SIZE) as f64),
             next_seq: 0,
+            tx_counter: 0,
+            top3_acked_tx: [0; 3],
             unacked: BTreeMap::new(),
+            inflight_unsacked: 0,
             retransmit_queue: VecDeque::new(),
+            free_pkts: Vec::with_capacity(64),
             cwnd: INIT_CWND,
             ssthresh: INIT_SSTHRESH,
             rwnd_pkts: REORDER_CAP as u32,
+            peer_reorder_cap: LEGACY_SACK_BITS as u64,
             srtt_s: None,
             latest_rtt_s: None,
             rttvar_s: 0.0,
             pto_backoff: 0,
-            recovery_start: None,
+            recovery_end_tx: 0,
             highest_sacked_seq: None,
             last_rx: now,
             last_keepalive: now,
+            last_zwp: now,
             epoch: now,
             recv_buf: vec![0u8; RECV_BUF_SIZE],
-            tx_scratch: Vec::with_capacity(DATA_HEADER_LEN + SEND_CHUNK_SIZE),
             pending_ctrl: VecDeque::new(),
             bytes_acked: 0,
+        }
+    }
+
+    #[inline]
+    fn record_acked_tx(&mut self, tx_num: u64) {
+        if tx_num > self.top3_acked_tx[0] {
+            self.top3_acked_tx[2] = self.top3_acked_tx[1];
+            self.top3_acked_tx[1] = self.top3_acked_tx[0];
+            self.top3_acked_tx[0] = tx_num;
+        } else if tx_num > self.top3_acked_tx[1] && tx_num != self.top3_acked_tx[0] {
+            self.top3_acked_tx[2] = self.top3_acked_tx[1];
+            self.top3_acked_tx[1] = tx_num;
+        } else if tx_num > self.top3_acked_tx[2]
+            && tx_num != self.top3_acked_tx[0]
+            && tx_num != self.top3_acked_tx[1]
+        {
+            self.top3_acked_tx[2] = tx_num;
+        }
+    }
+
+    #[inline]
+    fn recycle_pkt(&mut self, pkt: Vec<u8>) {
+        if self.free_pkts.len() < 256 {
+            self.free_pkts.push(pkt);
         }
     }
 
@@ -363,11 +636,19 @@ impl ReliableSender {
                 return Err(TransportError::Timeout);
             }
             if !self.drain_incoming()? {
-                wait_socket(&self.sock, self.waker.as_ref(), deadline.saturating_duration_since(now));
+                wait_socket(&self.sock, self.waiter.as_ref(), deadline.saturating_duration_since(now));
                 self.drain_incoming()?;
             }
             self.maybe_keepalive();
         }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn send_keepalive_if_due(&mut self) {
+        self.maybe_keepalive();
     }
 
     pub fn send_ctrl(&self, msg: &CtrlMessage) {
@@ -375,22 +656,41 @@ impl ReliableSender {
         let _ = self.sock.send(&bytes);
     }
 
-    /// Write `data` into the reliable stream, blocking as needed for congestion/flow control
-    /// and speed caps, calling `on_progress` with cumulative ACKed payload bytes.
+    /// Write framing / manifest control bytes (not counted toward file payload `bytes_acked`).
+    pub fn write_control(
+        &mut self,
+        data: &[u8],
+        fin_last: bool,
+    ) -> Result<(), TransportError> {
+        self.write_stream(data, fin_last, false, |_| {})
+    }
+
+    /// Write file payload `data` into the reliable stream, blocking as needed for congestion/flow
+    /// control and speed caps, calling `on_progress` with cumulative ACKed payload bytes.
     pub fn write_all(
+        &mut self,
+        data: &[u8],
+        fin_last: bool,
+        on_progress: impl FnMut(u64),
+    ) -> Result<(), TransportError> {
+        self.write_stream(data, fin_last, true, on_progress)
+    }
+
+    fn write_stream(
         &mut self,
         mut data: &[u8],
         fin_last: bool,
+        is_payload: bool,
         mut on_progress: impl FnMut(u64),
     ) -> Result<(), TransportError> {
         if data.is_empty() && fin_last {
-            return self.enqueue_chunk(&[], FLAG_FIN, &mut on_progress);
+            return self.enqueue_chunk(&[], FLAG_FIN, is_payload, &mut on_progress);
         }
         while !data.is_empty() {
             let take = data.len().min(SEND_CHUNK_SIZE);
             let is_last = take == data.len();
             let flags = if fin_last && is_last { FLAG_FIN } else { 0 };
-            self.enqueue_chunk(&data[..take], flags, &mut on_progress)?;
+            self.enqueue_chunk(&data[..take], flags, is_payload, &mut on_progress)?;
             data = &data[take..];
         }
         Ok(())
@@ -409,13 +709,13 @@ impl ReliableSender {
                 return Err(TransportError::Timeout);
             }
             if let Some(delay) = self.drive_retransmits()? {
-                wait_socket(&self.sock, self.waker.as_ref(), delay);
+                wait_socket(&self.sock, self.waiter.as_ref(), delay);
                 continue;
             }
             if !got && !self.unacked.is_empty() {
                 self.maybe_keepalive();
                 let wait = self.time_until_next_timer().unwrap_or(MAX_WAIT_SLICE);
-                wait_socket(&self.sock, self.waker.as_ref(), wait);
+                wait_socket(&self.sock, self.waiter.as_ref(), wait);
             }
         }
         on_progress(self.bytes_acked);
@@ -430,7 +730,7 @@ impl ReliableSender {
             }
             if !self.drain_incoming()? {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                wait_socket(&self.sock, self.waker.as_ref(), rem);
+                wait_socket(&self.sock, self.waiter.as_ref(), rem);
             }
             self.maybe_keepalive();
         }
@@ -438,23 +738,22 @@ impl ReliableSender {
     }
 
     fn effective_window(&self) -> usize {
+        if self.rwnd_pkts == 0 {
+            return 0;
+        }
         let cwnd = self.cwnd.floor().max(MIN_CWND) as usize;
-        let rwnd = (self.rwnd_pkts as usize).max(1);
-        cwnd.min(rwnd)
-    }
-
-    fn inflight_unsacked(&self) -> usize {
-        self.unacked.values().filter(|f| !f.sacked && !f.lost).count()
+        cwnd.min(self.rwnd_pkts as usize)
     }
 
     /// True if we have room in both `effective_window()` and the receiver's
-    /// 512-packet SACK/reorder window (`next_seq - oldest_unacked < REORDER_CAP`).
+    /// SACK/reorder window (`next_seq - oldest_unacked < peer_reorder_cap`).
     fn can_send_new(&self) -> bool {
-        if self.inflight_unsacked() >= self.effective_window() {
+        let win = self.effective_window();
+        if win == 0 || self.inflight_unsacked >= win {
             return false;
         }
         if let Some((&oldest, _)) = self.unacked.first_key_value() {
-            if self.next_seq.saturating_sub(oldest) >= REORDER_CAP as u64 {
+            if self.next_seq.saturating_sub(oldest) >= self.peer_reorder_cap {
                 return false;
             }
         }
@@ -495,18 +794,46 @@ impl ReliableSender {
         Duration::from_secs_f64((1.125 * srtt.max(latest)).max(0.012))
     }
 
+    /// Compute the earliest pending PTO or RACK loss timer across all unsacked packets.
     fn time_until_next_timer(&self) -> Option<Duration> {
         let now = Instant::now();
         let pto = self.current_pto();
+        let loss_delay = self.loss_delay();
+        let highest_acked_tx = self.top3_acked_tx[0];
         let mut earliest: Option<Duration> = None;
+
         for info in self.unacked.values() {
             if !info.sacked && !info.lost {
-                let rem = pto.saturating_sub(now.duration_since(info.sent_at));
+                let elapsed = now.duration_since(info.sent_at);
+                let pto_rem = pto.saturating_sub(elapsed);
+                let rem = if highest_acked_tx > info.tx_num {
+                    pto_rem.min(loss_delay.saturating_sub(elapsed))
+                } else {
+                    pto_rem
+                };
                 earliest = Some(earliest.map_or(rem, |e| e.min(rem)));
-                break;
+                if rem.is_zero() {
+                    break;
+                }
             }
         }
+        if self.rwnd_pkts == 0 {
+            let zwp_rem = ZERO_WINDOW_PROBE_INTERVAL.saturating_sub(self.last_zwp.elapsed());
+            earliest = Some(earliest.map_or(zwp_rem, |e| e.min(zwp_rem)));
+        }
         earliest
+    }
+
+    fn maybe_zero_window_probe(&mut self) {
+        if self.rwnd_pkts == 0 && self.last_zwp.elapsed() >= ZERO_WINDOW_PROBE_INTERVAL {
+            self.last_zwp = Instant::now();
+            self.send_ctrl(&CtrlMessage {
+                kind: CTRL_WINDOW_PROBE,
+                arg0: self.next_seq,
+                arg1: 0,
+                extra: Vec::new(),
+            });
+        }
     }
 
     /// Send queued retransmissions through the pacer before any new data.
@@ -532,9 +859,14 @@ impl ReliableSender {
                     self.sock
                         .send(&info.packet)
                         .map_err(|e| TransportError::Io(format!("UDP resend failed: {e}")))?;
+                    self.tx_counter += 1;
+                    info.tx_num = self.tx_counter;
                     info.sent_at = Instant::now();
                     info.retransmitted = true;
-                    info.lost = false;
+                    if info.lost {
+                        info.lost = false;
+                        self.inflight_unsacked += 1;
+                    }
                 }
             }
         }
@@ -545,6 +877,7 @@ impl ReliableSender {
         &mut self,
         payload: &[u8],
         flags: u8,
+        is_payload: bool,
         on_progress: &mut impl FnMut(u64),
     ) -> Result<(), TransportError> {
         loop {
@@ -559,28 +892,33 @@ impl ReliableSender {
             }
             // Priority 1: drain any queued retransmissions (paced).
             if let Some(delay) = self.drive_retransmits()? {
-                wait_socket(&self.sock, self.waker.as_ref(), delay);
+                wait_socket(&self.sock, self.waiter.as_ref(), delay);
                 continue;
             }
             // Priority 2: respect congestion, receiver, and SACK windows.
             if !self.can_send_new() {
                 self.maybe_keepalive();
+                self.maybe_zero_window_probe();
                 if !got {
                     let wait = self.time_until_next_timer().unwrap_or(MAX_WAIT_SLICE);
-                    wait_socket(&self.sock, self.waker.as_ref(), wait);
+                    wait_socket(&self.sock, self.waiter.as_ref(), wait);
                 }
                 continue;
             }
             // Priority 3: pace outgoing new data.
             let (rate, burst) = self.pacing_params();
             if let Some(delay) = self.pacer.take_or_delay(payload.len().max(1), rate, burst) {
-                wait_socket(&self.sock, self.waker.as_ref(), delay);
+                wait_socket(&self.sock, self.waiter.as_ref(), delay);
                 continue;
             }
             let seq = self.next_seq;
             self.next_seq += 1;
-            encode_data(seq, flags, payload, &mut self.tx_scratch);
-            let pkt = self.tx_scratch.clone();
+            self.tx_counter += 1;
+            let mut pkt = self
+                .free_pkts
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(DATA_HEADER_LEN + SEND_CHUNK_SIZE));
+            encode_data(seq, flags, payload, &mut pkt);
             self.sock
                 .send(&pkt)
                 .map_err(|e| TransportError::Io(format!("UDP send failed: {e}")))?;
@@ -589,12 +927,15 @@ impl ReliableSender {
                 InFlight {
                     packet: pkt,
                     payload_len: payload.len(),
+                    is_payload,
                     sent_at: Instant::now(),
+                    tx_num: self.tx_counter,
                     retransmitted: false,
                     sacked: false,
                     lost: false,
                 },
             );
+            self.inflight_unsacked += 1;
             return Ok(());
         }
     }
@@ -603,19 +944,31 @@ impl ReliableSender {
     /// Returns `true` if at least one packet was received.
     fn drain_incoming(&mut self) -> Result<bool, TransportError> {
         let mut got_any = false;
-        for _ in 0..128 {
-            match self.sock.recv(&mut self.recv_buf) {
-                Ok(n) if n > 0 => {
-                    got_any = true;
-                    self.last_rx = Instant::now();
-                    let pkt = self.recv_buf[..n].to_vec();
-                    self.handle_packet(&pkt)?;
+        let mut rx_buf = std::mem::take(&mut self.recv_buf);
+        let res = (|| -> Result<(), TransportError> {
+            for _ in 0..128 {
+                match self.sock.recv(&mut rx_buf) {
+                    Ok(n) if n > 0 => {
+                        got_any = true;
+                        self.recv_errors.ok();
+                        self.last_rx = Instant::now();
+                        self.handle_packet(&rx_buf[..n])?;
+                    }
+                    Ok(_) => break,
+                    Err(e) if udp_recv::is_idle(&e) => {
+                        self.recv_errors.ok();
+                        break;
+                    }
+                    Err(e) => {
+                        self.recv_errors.handle(&e);
+                        break;
+                    }
                 }
-                Ok(_) => break,
-                Err(e) if udp_recv::is_idle(&e) => break,
-                Err(_) => break,
             }
-        }
+            Ok(())
+        })();
+        self.recv_buf = rx_buf;
+        res?;
         Ok(got_any)
     }
 
@@ -646,45 +999,130 @@ impl ReliableSender {
         Ok(())
     }
 
+    /// Shared congestion-recovery window cut (RFC 9002 §7.3.2): cuts `cwnd` at most once per
+    /// recovery epoch (`max_lost_tx > recovery_end_tx`).
+    fn on_congestion_event(&mut self, max_lost_tx: u64) {
+        if max_lost_tx > self.recovery_end_tx {
+            self.recovery_end_tx = self.tx_counter;
+            self.ssthresh = (self.cwnd * 0.7).max(8.0);
+            self.cwnd = self.ssthresh;
+        }
+    }
+
     fn on_ack(&mut self, ack: AckPacket) {
         self.rwnd_pkts = ack.rwnd_pkts;
+        if ack.has_ext {
+            self.peer_reorder_cap = REORDER_CAP as u64;
+        }
         let now = Instant::now();
         let mut newly_acked: u32 = 0;
         let mut rtt_sample: Option<Duration> = None;
 
-        // 1. Cumulative ACK removes all packets < cum_ack.
-        // Only sample RTT for packets that were NEITHER retransmitted NOR previously
-        // SACKed (an already-SACKed packet's `now - sent_at` includes head-of-line
-        // stall time and would poison `srtt`).
-        let done_seqs: Vec<u64> = self.unacked.range(..ack.cum_ack).map(|(&s, _)| s).collect();
-        for seq in done_seqs {
-            if let Some(info) = self.unacked.remove(&seq) {
-                if !info.sacked {
-                    newly_acked += 1;
+        // 1. Cumulative ACK removes all packets < cum_ack in O(k) with 0 allocations.
+        // Only sample RTT for packets that were NEITHER retransmitted NOR previously SACKed.
+        while self
+            .unacked
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq < ack.cum_ack)
+        {
+            let (_, info) = self.unacked.pop_first().unwrap();
+            if !info.sacked {
+                if !info.lost {
+                    self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
+                }
+                newly_acked += 1;
+                if info.is_payload {
                     self.bytes_acked += info.payload_len as u64;
-                    if !info.retransmitted {
-                        rtt_sample = Some(now.duration_since(info.sent_at));
-                    }
+                }
+                self.record_acked_tx(info.tx_num);
+                if !info.retransmitted {
+                    rtt_sample = Some(now.duration_since(info.sent_at));
                 }
             }
+            self.recycle_pkt(info.packet);
         }
 
-        // 2. Apply SACK bitmap for seqs above cum_ack.
-        for (&seq, info) in self.unacked.iter_mut() {
-            if seq > ack.cum_ack {
-                let off = (seq - ack.cum_ack - 1) as usize;
-                if ack.sack_has(off) {
-                    if !info.sacked {
-                        info.sacked = true;
-                        info.lost = false;
-                        newly_acked += 1;
-                        self.bytes_acked += info.payload_len as u64;
-                        if !info.retransmitted {
-                            rtt_sample = Some(now.duration_since(info.sent_at));
+        // 2. Apply SACKs only when the ACK actually carries SACK info (skips O(W) scan on
+        //    the lossless fast path!).
+        let has_sacks = ack.has_any_sack();
+        if has_sacks {
+            if ack.has_ext && ack.sack_range_count > 0 {
+                for &(start_off, run_len) in &ack.sack_ranges[..ack.sack_range_count] {
+                    let lo = ack.cum_ack.saturating_add(1).saturating_add(start_off as u64);
+                    let hi = lo.saturating_add(run_len as u64);
+                    for (&seq, info) in self.unacked.range_mut(lo..hi) {
+                        if !info.sacked {
+                            if !info.lost {
+                                self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
+                            }
+                            info.sacked = true;
+                            info.lost = false;
+                            newly_acked += 1;
+                            if info.is_payload {
+                                self.bytes_acked += info.payload_len as u64;
+                            }
+                            let tx = info.tx_num;
+                            let sent_at = info.sent_at;
+                            let retx = info.retransmitted;
+                            // Update RTT & top3_acked_tx outside mutable borrow? We can collect or update via locals.
+                            if !retx {
+                                rtt_sample = Some(now.duration_since(sent_at));
+                            }
+                            if tx > self.top3_acked_tx[0] {
+                                self.top3_acked_tx[2] = self.top3_acked_tx[1];
+                                self.top3_acked_tx[1] = self.top3_acked_tx[0];
+                                self.top3_acked_tx[0] = tx;
+                            } else if tx > self.top3_acked_tx[1] && tx != self.top3_acked_tx[0] {
+                                self.top3_acked_tx[2] = self.top3_acked_tx[1];
+                                self.top3_acked_tx[1] = tx;
+                            } else if tx > self.top3_acked_tx[2]
+                                && tx != self.top3_acked_tx[0]
+                                && tx != self.top3_acked_tx[1]
+                            {
+                                self.top3_acked_tx[2] = tx;
+                            }
+                        }
+                        self.highest_sacked_seq =
+                            Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
+                    }
+                }
+            } else {
+                for (&seq, info) in self.unacked.iter_mut() {
+                    if seq > ack.cum_ack {
+                        let off = (seq - ack.cum_ack - 1) as usize;
+                        if ack.sack_has(off) {
+                            if !info.sacked {
+                                if !info.lost {
+                                    self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
+                                }
+                                info.sacked = true;
+                                info.lost = false;
+                                newly_acked += 1;
+                                if info.is_payload {
+                                    self.bytes_acked += info.payload_len as u64;
+                                }
+                                let tx = info.tx_num;
+                                if !info.retransmitted {
+                                    rtt_sample = Some(now.duration_since(info.sent_at));
+                                }
+                                if tx > self.top3_acked_tx[0] {
+                                    self.top3_acked_tx[2] = self.top3_acked_tx[1];
+                                    self.top3_acked_tx[1] = self.top3_acked_tx[0];
+                                    self.top3_acked_tx[0] = tx;
+                                } else if tx > self.top3_acked_tx[1] && tx != self.top3_acked_tx[0] {
+                                    self.top3_acked_tx[2] = self.top3_acked_tx[1];
+                                    self.top3_acked_tx[1] = tx;
+                                } else if tx > self.top3_acked_tx[2]
+                                    && tx != self.top3_acked_tx[0]
+                                    && tx != self.top3_acked_tx[1]
+                                {
+                                    self.top3_acked_tx[2] = tx;
+                                }
+                            }
+                            self.highest_sacked_seq =
+                                Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
                         }
                     }
-                    self.highest_sacked_seq =
-                        Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
                 }
             }
         }
@@ -705,44 +1143,47 @@ impl ReliableSender {
             self.pto_backoff = 0;
         }
 
-        // 3. RFC 9002 SACK packet-threshold (>= 3 higher SACKed packets) +
-        //    RACK time-threshold (higher SACKed packet & age >= 1.125 * rtt).
-        let loss_delay = self.loss_delay();
-        let mut higher_sacked: usize = 0;
-        let mut newly_lost: Vec<u64> = Vec::new();
-        let mut max_lost_sent_at: Option<Instant> = None;
-
-        for (&seq, info) in self.unacked.iter_mut().rev() {
-            if info.sacked {
-                higher_sacked += 1;
-            } else if !info.lost && higher_sacked > 0 {
-                let by_count = higher_sacked >= 3;
-                let by_time = now.duration_since(info.sent_at) >= loss_delay;
-                if by_count || by_time {
-                    info.lost = true;
-                    newly_lost.push(seq);
-                    max_lost_sent_at =
-                        Some(max_lost_sent_at.map_or(info.sent_at, |m| m.max(info.sent_at)));
+        // 3. Fast path: if no packets are SACKed above cum_ack, skip loss detection scan completely.
+        if self.highest_sacked_seq.is_none() {
+            if newly_acked > 0 {
+                if self.cwnd < self.ssthresh {
+                    self.cwnd = (self.cwnd + newly_acked as f64).min(MAX_CWND);
+                } else {
+                    self.cwnd = (self.cwnd + (newly_acked as f64) / self.cwnd).min(MAX_CWND);
                 }
+            }
+            return;
+        }
+
+        // 4. RFC 9002 transmission-ordered SACK packet-threshold + RACK time-threshold.
+        //    Using `tx_num` instead of raw `seq` ensures a retransmitted packet is NEVER
+        //    falsely re-declared lost by older SACKed packets that preceded its retransmission.
+        let loss_delay = self.loss_delay();
+        let top1_tx = self.top3_acked_tx[0];
+        let top3_tx = self.top3_acked_tx[2];
+        let mut newly_lost: Vec<u64> = Vec::new();
+        let mut max_lost_tx: u64 = 0;
+
+        for (&seq, info) in self.unacked.iter_mut() {
+            if info.sacked || info.lost {
+                continue;
+            }
+            let by_count = top3_tx > info.tx_num;
+            let by_time = top1_tx > info.tx_num && now.duration_since(info.sent_at) >= loss_delay;
+            if by_count || by_time {
+                info.lost = true;
+                self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
+                newly_lost.push(seq);
+                max_lost_tx = max_lost_tx.max(info.tx_num);
             }
         }
 
         if !newly_lost.is_empty() {
-            // Queue oldest missing packets first to unblock head-of-line quickly.
-            newly_lost.reverse();
+            // Already ordered oldest-seq first to unblock head-of-line quickly.
             for seq in newly_lost {
                 self.retransmit_queue.push_back(seq);
             }
-            // Cut cwnd at most once per recovery epoch (RFC 9002 §7.3.2).
-            let in_recovery = match (self.recovery_start, max_lost_sent_at) {
-                (Some(rs), Some(lost_at)) => lost_at <= rs,
-                _ => false,
-            };
-            if !in_recovery {
-                self.recovery_start = Some(now);
-                self.ssthresh = (self.cwnd * 0.7).max(8.0);
-                self.cwnd = self.ssthresh;
-            }
+            self.on_congestion_event(max_lost_tx);
         } else if newly_acked > 0 {
             // Normal slow-start / congestion-avoidance growth.
             if self.cwnd < self.ssthresh {
@@ -771,36 +1212,46 @@ impl ReliableSender {
     fn check_timeouts(&mut self) {
         let now = Instant::now();
 
-        // First: time-based RACK scan in case a higher packet was SACKed earlier
-        // and no newer ACK has arrived since `loss_delay` elapsed.
+        // First: time-based RACK scan in case a packet transmitted after an unsacked packet
+        // was SACKed earlier and no newer ACK has arrived since `loss_delay` elapsed.
         if self.highest_sacked_seq.is_some() {
             let loss_delay = self.loss_delay();
-            let mut higher_sacked = 0usize;
+            let top1_tx = self.top3_acked_tx[0];
             let mut rack_lost = Vec::new();
-            for (&seq, info) in self.unacked.iter_mut().rev() {
-                if info.sacked {
-                    higher_sacked += 1;
-                } else if !info.lost && higher_sacked > 0 && now.duration_since(info.sent_at) >= loss_delay {
+            let mut max_lost_tx: u64 = 0;
+            for (&seq, info) in self.unacked.iter_mut() {
+                if !info.sacked
+                    && !info.lost
+                    && top1_tx > info.tx_num
+                    && now.duration_since(info.sent_at) >= loss_delay
+                {
                     info.lost = true;
+                    self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
                     rack_lost.push(seq);
+                    max_lost_tx = max_lost_tx.max(info.tx_num);
                 }
             }
             if !rack_lost.is_empty() {
-                rack_lost.reverse();
                 for seq in rack_lost {
                     self.retransmit_queue.push_back(seq);
                 }
+                self.on_congestion_event(max_lost_tx);
                 return;
             }
         }
 
         // Second: Probe Timeout (PTO) for tail loss or complete flight loss.
         let pto = self.current_pto();
-        let max_probe = if self.pto_backoff == 0 { 2 } else { self.effective_window().min(8) };
+        let max_probe = if self.pto_backoff == 0 {
+            2
+        } else {
+            self.effective_window().clamp(2, 8)
+        };
         let mut timed_out = Vec::new();
         for (&seq, info) in self.unacked.iter_mut() {
             if !info.sacked && !info.lost && now.duration_since(info.sent_at) >= pto {
                 info.lost = true;
+                self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
                 timed_out.push(seq);
                 if timed_out.len() >= max_probe {
                     break;
@@ -811,7 +1262,7 @@ impl ReliableSender {
             if self.pto_backoff >= 1 {
                 self.ssthresh = (self.cwnd * 0.5).max(8.0);
                 self.cwnd = MIN_CWND;
-                self.recovery_start = Some(now);
+                self.recovery_end_tx = self.tx_counter;
             }
             self.pto_backoff = (self.pto_backoff + 1).min(4);
             for seq in timed_out {
@@ -833,7 +1284,8 @@ impl ReliableSender {
 /// Receiver half of a reliable P2P byte stream over `MediaSocket::Sealed`.
 pub struct ReliableReceiver {
     sock: Arc<MediaSocket>,
-    waker: Option<Waker>,
+    waiter: Option<HighResWait>,
+    recv_errors: RecvErrors,
     self_id: String,
     stop: Arc<AtomicBool>,
     download_limit_bps: Arc<AtomicU64>,
@@ -844,6 +1296,7 @@ pub struct ReliableReceiver {
     ready_bytes: VecDeque<u8>,
     packets_since_ack: u32,
     ooo_since_ack: u32,
+    last_rwnd_zero: bool,
     last_ack: Instant,
     last_rx: Instant,
     last_keepalive: Instant,
@@ -860,9 +1313,11 @@ impl ReliableReceiver {
     ) -> Self {
         let now = Instant::now();
         let _ = sock.set_nonblocking(true);
+        let waiter = HighResWait::new(&sock);
         Self {
             sock,
-            waker: Waker::new().ok(),
+            waiter,
+            recv_errors: RecvErrors::new("p2p-rx"),
             self_id,
             stop,
             download_limit_bps,
@@ -870,15 +1325,24 @@ impl ReliableReceiver {
             next_expected: 0,
             fin_seq: None,
             reorder: BTreeMap::new(),
-            ready_bytes: VecDeque::with_capacity(256 * 1024),
+            ready_bytes: VecDeque::with_capacity(READY_BYTES_CAP),
             packets_since_ack: 0,
             ooo_since_ack: 0,
+            last_rwnd_zero: false,
             last_ack: now,
             last_rx: now,
             last_keepalive: now,
             epoch: now,
             recv_buf: vec![0u8; RECV_BUF_SIZE],
         }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn send_keepalive_if_due(&mut self) {
+        self.maybe_keepalive();
     }
 
     pub fn send_ctrl(&self, msg: &CtrlMessage) {
@@ -915,17 +1379,41 @@ impl ReliableReceiver {
                 if cap > 0 {
                     let max_burst = (cap as f64 * 0.1).max(32.0 * 1024.0);
                     if let Some(delay) = self.pacer.take_or_delay(take, cap as f64, max_burst) {
-                        // Keep socket responsive while pacing down so ACKs and
-                        // rwnd updates continue flowing cleanly.
-                        wait_socket(&self.sock, self.waker.as_ref(), delay);
-                        self.pump_nonblocking()?;
+                        if self.stop.load(Ordering::Relaxed) {
+                            return Err(TransportError::Stopped);
+                        }
+                        if self.ready_bytes.len() >= READY_BYTES_CAP {
+                            // Buffer is full: sleep for `delay` directly instead of calling
+                            // `wait_socket` (which returns immediately when UDP datagrams are
+                            // queued, causing a 100% CPU spin & unbounded OOM).
+                            if self.last_ack.elapsed() >= Duration::from_millis(50) {
+                                self.flush_ack();
+                            }
+                            self.maybe_keepalive();
+                            sleep_paced(self.waiter.as_ref(), delay);
+                        } else {
+                            wait_socket(&self.sock, self.waiter.as_ref(), delay);
+                            self.pump_nonblocking()?;
+                        }
                         continue;
                     }
                 }
-                for dst in buf.iter_mut().take(take) {
-                    *dst = self.ready_bytes.pop_front().unwrap();
+                // Bulk slice copy out of VecDeque (1-2 memcpys instead of per-byte pop_front).
+                let mut copied = 0;
+                while copied < take {
+                    let r = self
+                        .ready_bytes
+                        .read(&mut buf[copied..take])
+                        .unwrap_or(0);
+                    if r == 0 {
+                        break;
+                    }
+                    copied += r;
                 }
-                buf = &mut buf[take..];
+                buf = &mut buf[copied..];
+                if self.last_rwnd_zero && self.ready_bytes.len() < READY_BYTES_CAP / 2 {
+                    self.flush_ack();
+                }
                 continue;
             }
             if self.is_eof() {
@@ -968,6 +1456,15 @@ impl ReliableReceiver {
         self.last_ack = Instant::now();
     }
 
+    fn maybe_keepalive(&mut self) {
+        if self.last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
+            self.last_keepalive = Instant::now();
+            let ts = self.epoch.elapsed().as_nanos() as u64;
+            let ping = UdpAudioPacket::new_ping(&self.self_id, ts).to_bytes();
+            let _ = self.sock.send(&ping);
+        }
+    }
+
     fn process_incoming_packet(&mut self, pkt: &[u8]) -> Result<bool, TransportError> {
         let mut need_ack = false;
         if pkt[0] == PKT_DATA {
@@ -993,7 +1490,7 @@ impl ReliableReceiver {
                     if filled_gap || (flags & FLAG_FIN) != 0 {
                         need_ack = true;
                     }
-                } else if (seq - self.next_expected) <= SACK_BITS as u64
+                } else if (seq - self.next_expected) <= REORDER_CAP as u64
                     && self.reorder.len() < REORDER_CAP
                 {
                     self.reorder.entry(seq).or_insert_with(|| (flags, payload.to_vec()));
@@ -1009,6 +1506,9 @@ impl ReliableReceiver {
                     let reason = String::from_utf8_lossy(&ctrl.extra).into_owned();
                     return Err(TransportError::PeerAborted(reason));
                 }
+                if ctrl.kind == CTRL_WINDOW_PROBE {
+                    need_ack = true;
+                }
             }
         }
         Ok(need_ack)
@@ -1016,42 +1516,50 @@ impl ReliableReceiver {
 
     fn pump_nonblocking(&mut self) -> Result<bool, TransportError> {
         let mut got_any = false;
-        for _ in 0..128 {
-            match self.sock.recv(&mut self.recv_buf) {
-                Ok(n) if n > 0 => {
-                    got_any = true;
-                    self.last_rx = Instant::now();
-                    let pkt = self.recv_buf[..n].to_vec();
-                    let immediate = self.process_incoming_packet(&pkt)?;
-                    // Send ACKs continuously inside the drain loop so the sender's
-                    // ACK clock and SACK loss detector stay smooth rather than
-                    // getting compressed into 1 ACK per 128 packets.
-                    if immediate
-                        || self.packets_since_ack >= ACK_EVERY_N_PACKETS
-                        || self.ooo_since_ack >= ACK_EVERY_N_OOO
-                    {
-                        self.flush_ack();
+        let mut rx_buf = std::mem::take(&mut self.recv_buf);
+        let res = (|| -> Result<(), TransportError> {
+            for _ in 0..128 {
+                if self.ready_bytes.len() >= READY_BYTES_CAP {
+                    break;
+                }
+                match self.sock.recv(&mut rx_buf) {
+                    Ok(n) if n > 0 => {
+                        got_any = true;
+                        self.recv_errors.ok();
+                        self.last_rx = Instant::now();
+                        let immediate = self.process_incoming_packet(&rx_buf[..n])?;
+                        // Send ACKs continuously inside the drain loop so the sender's
+                        // ACK clock and SACK loss detector stay smooth rather than
+                        // getting compressed into 1 ACK per 128 packets.
+                        if immediate
+                            || self.packets_since_ack >= ACK_EVERY_N_PACKETS
+                            || self.ooo_since_ack >= ACK_EVERY_N_OOO
+                            || self.ready_bytes.len() >= READY_BYTES_CAP
+                        {
+                            self.flush_ack();
+                        }
                     }
-                    if self.ready_bytes.len() >= 256 * 1024 {
+                    Ok(_) => break,
+                    Err(e) if udp_recv::is_idle(&e) => {
+                        self.recv_errors.ok();
+                        break;
+                    }
+                    Err(e) => {
+                        self.recv_errors.handle(&e);
                         break;
                     }
                 }
-                Ok(_) => break,
-                Err(e) if udp_recv::is_idle(&e) => break,
-                Err(_) => break,
             }
-        }
+            Ok(())
+        })();
+        self.recv_buf = rx_buf;
+        res?;
         if self.ooo_since_ack > 0
             || (self.packets_since_ack > 0 && self.last_ack.elapsed() >= DELAYED_ACK_INTERVAL)
         {
             self.flush_ack();
         }
-        if self.last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            self.last_keepalive = Instant::now();
-            let ts = self.epoch.elapsed().as_nanos() as u64;
-            let ping = UdpAudioPacket::new_ping(&self.self_id, ts).to_bytes();
-            let _ = self.sock.send(&ping);
-        }
+        self.maybe_keepalive();
         Ok(got_any)
     }
 
@@ -1063,32 +1571,75 @@ impl ReliableReceiver {
             } else {
                 MAX_WAIT_SLICE
             };
-            wait_socket(&self.sock, self.waker.as_ref(), wait);
+            wait_socket(&self.sock, self.waiter.as_ref(), wait);
             self.pump_nonblocking()?;
         }
         Ok(())
     }
 
-    fn send_ack(&self) {
+    fn send_ack(&mut self) {
         let mut sack = [0u64; 8];
+        let mut sack_ranges = [(0u16, 0u16); MAX_SACK_RANGES];
+        let mut sack_range_count = 0usize;
+
+        let mut cur_start: Option<u16> = None;
+        let mut cur_len: u16 = 0;
+
         for &seq in self.reorder.keys() {
             if seq > self.next_expected {
                 let off = (seq - self.next_expected - 1) as usize;
-                if off < SACK_BITS {
+                if off < LEGACY_SACK_BITS {
                     sack[off / 64] |= 1u64 << (off % 64);
+                }
+                if off < REORDER_CAP {
+                    let off16 = off as u16;
+                    match cur_start {
+                        Some(s) if (s as u32 + cur_len as u32) == off as u32 && cur_len < u16::MAX => {
+                            cur_len += 1;
+                        }
+                        Some(s) => {
+                            if sack_range_count < MAX_SACK_RANGES {
+                                sack_ranges[sack_range_count] = (s, cur_len);
+                                sack_range_count += 1;
+                            }
+                            cur_start = Some(off16);
+                            cur_len = 1;
+                        }
+                        None => {
+                            cur_start = Some(off16);
+                            cur_len = 1;
+                        }
+                    }
                 }
             }
         }
-        let queued_pkts = self.ready_bytes.len() / SEND_CHUNK_SIZE;
-        let used = self.reorder.len() + queued_pkts;
-        let rwnd = REORDER_CAP.saturating_sub(used).max(4) as u32;
+        if let Some(s) = cur_start {
+            if sack_range_count < MAX_SACK_RANGES {
+                sack_ranges[sack_range_count] = (s, cur_len);
+                sack_range_count += 1;
+            }
+        }
+
+        let rwnd = if self.ready_bytes.len() >= READY_BYTES_CAP {
+            0
+        } else {
+            let queued_pkts = self.ready_bytes.len() / SEND_CHUNK_SIZE;
+            let used = self.reorder.len() + queued_pkts;
+            REORDER_CAP.saturating_sub(used) as u32
+        };
+        self.last_rwnd_zero = rwnd == 0;
         let ack = AckPacket {
             cum_ack: self.next_expected,
             rwnd_pkts: rwnd,
             echo_ts_us: self.epoch.elapsed().as_micros() as u32,
             sack,
+            has_ext: true,
+            sack_range_count,
+            sack_ranges,
         };
-        let _ = self.sock.send(&ack.encode());
+        let mut out = [0u8; ACK_MAX_LEN];
+        let n = ack.encode(&mut out);
+        let _ = self.sock.send(&out[..n]);
     }
 }
 
@@ -1327,11 +1878,119 @@ mod tests {
         });
 
         let mut rx = ReliableReceiver::new(sb, "20".into(), stop, limit);
-        rx.handshake_hello(&CtrlMessage { kind: CTRL_HELLO_RESUME, arg0: 0, arg1: 0, extra: vec![] })
-            .unwrap();
-        let mut buf = vec![0u8; 8192];
-        let err = rx.read_exact(&mut buf).unwrap_err();
+        let err = match rx.handshake_hello(&CtrlMessage { kind: CTRL_HELLO_RESUME, arg0: 0, arg1: 0, extra: vec![] }) {
+            Ok(()) => {
+                let mut buf = vec![0u8; 8192];
+                rx.read_exact(&mut buf).unwrap_err()
+            }
+            Err(e) => e,
+        };
         tx_thread.join().unwrap();
         assert!(matches!(err, TransportError::PausedByPeer));
+    }
+
+    #[test]
+    fn retransmit_does_not_trigger_sack_storm_or_cwnd_collapse() {
+        let (sa, _sb) = mirrored_sockets();
+        let stop = Arc::new(AtomicBool::new(false));
+        let limit = Arc::new(AtomicU64::new(0));
+        let mut tx = ReliableSender::new(sa, "10".into(), stop, limit);
+        tx.cwnd = 40.0;
+        tx.ssthresh = 100.0;
+
+        let now = Instant::now();
+        // Simulate 6 sent packets (seqs 0..6, tx_nums 1..=6).
+        for seq in 0..6u64 {
+            tx.tx_counter += 1;
+            tx.unacked.insert(
+                seq,
+                InFlight {
+                    packet: vec![PKT_DATA; 32],
+                    payload_len: 1000,
+                    is_payload: true,
+                    sent_at: now,
+                    tx_num: tx.tx_counter,
+                    retransmitted: false,
+                    sacked: false,
+                    lost: false,
+                },
+            );
+            tx.inflight_unsacked += 1;
+        }
+        tx.next_seq = 6;
+
+        // ACK 1: seq 0 missing, seqs 1, 2, 3 SACKed -> seq 0 declared lost ONCE, cwnd cut once (40 -> 28).
+        let mut ack1 = AckPacket {
+            cum_ack: 0,
+            rwnd_pkts: 512,
+            echo_ts_us: 0,
+            sack: [0; 8],
+            has_ext: true,
+            sack_range_count: 1,
+            sack_ranges: [(0, 0); MAX_SACK_RANGES],
+        };
+        ack1.sack_ranges[0] = (0, 3); // seqs 1, 2, 3
+        tx.on_ack(ack1);
+        assert_eq!(tx.retransmit_queue.len(), 1);
+        assert_eq!(tx.retransmit_queue[0], 0);
+        let cwnd_after_first = tx.cwnd;
+        assert!((cwnd_after_first - 28.0).abs() < 0.01);
+
+        // Retransmit seq 0 (assigns tx_num = 7, clears lost).
+        tx.drive_retransmits().unwrap();
+        assert!(tx.retransmit_queue.is_empty());
+        assert_eq!(tx.unacked.get(&0).unwrap().tx_num, 7);
+
+        // ACK 2 arrives 1 ms later with seq 4 also SACKed (tx_num = 5 < 7).
+        // Must NOT re-declare seq 0 lost or cut cwnd again!
+        let mut ack2 = AckPacket {
+            cum_ack: 0,
+            rwnd_pkts: 512,
+            echo_ts_us: 0,
+            sack: [0; 8],
+            has_ext: true,
+            sack_range_count: 1,
+            sack_ranges: [(0, 0); MAX_SACK_RANGES],
+        };
+        ack2.sack_ranges[0] = (0, 4); // seqs 1..=4
+        tx.on_ack(ack2);
+        assert!(tx.retransmit_queue.is_empty(), "retransmit must not re-queue on older SACKs");
+        assert!(tx.cwnd >= cwnd_after_first, "cwnd must not collapse on same-epoch ACKs");
+    }
+
+    #[test]
+    fn download_cap_enforces_backpressure_without_unbounded_buffer() {
+        let (sa, sb) = mirrored_sockets();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tx_limit = Arc::new(AtomicU64::new(0));
+        let rx_limit = Arc::new(AtomicU64::new(256 * 1024));
+        let payload: Vec<u8> = (0usize..(256 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+        let expected = payload.clone();
+
+        let stop_tx = stop.clone();
+        let tx_thread = std::thread::spawn(move || {
+            let mut tx = ReliableSender::new(sa, "10".into(), stop_tx, tx_limit);
+            let _ = tx.wait_for_ctrl(CTRL_HELLO_RESUME, Duration::from_secs(5)).unwrap();
+            tx.write_all(&payload, true, |_| {}).unwrap();
+            tx.finish(|_| {}).unwrap();
+        });
+
+        let started = Instant::now();
+        let mut rx = ReliableReceiver::new(sb, "20".into(), stop, rx_limit);
+        rx.handshake_hello(&CtrlMessage { kind: CTRL_HELLO_RESUME, arg0: 0, arg1: 0, extra: vec![] })
+            .unwrap();
+        let mut received = vec![0u8; expected.len()];
+        rx.read_exact(&mut received).unwrap();
+        let max_ready = rx.ready_bytes.len();
+        rx.send_batch_complete();
+        tx_thread.join().unwrap();
+
+        assert_eq!(received, expected);
+        assert!(max_ready <= READY_BYTES_CAP + SEND_CHUNK_SIZE * 4);
+        assert!(
+            started.elapsed() >= Duration::from_millis(650),
+            "download cap 256 KiB/s finished too quickly: {:?}",
+            started.elapsed()
+        );
     }
 }

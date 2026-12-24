@@ -73,6 +73,13 @@ impl Default for DbvCudaPlane {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DbvCudaUvScratch {
+    ptr: u64,
+    pitch: usize,
+}
+
 unsafe extern "C" {
     fn dbv_cuda_open(uuid: *const u8, err: *mut c_char, err_len: c_int) -> *mut DbvCuda;
     fn dbv_cuda_close(cuda: *mut DbvCuda);
@@ -105,6 +112,27 @@ unsafe extern "C" {
         height: c_int,
         luma: *const DbvCudaPlane,
         chroma: *const DbvCudaPlane,
+        semaphore: *mut c_void,
+        err: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn dbv_cuda_alloc_uv_scratch(
+        cuda: *mut DbvCuda,
+        width: c_int,
+        height: c_int,
+        out: *mut DbvCudaUvScratch,
+        err: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn dbv_cuda_free_uv_scratch(cuda: *mut DbvCuda, scratch: *mut DbvCudaUvScratch);
+    fn dbv_cuda_copy_444(
+        cuda: *mut DbvCuda,
+        frame: *const ff::AVFrame,
+        width: c_int,
+        height: c_int,
+        luma: *const DbvCudaPlane,
+        chroma: *const DbvCudaPlane,
+        scratch: *const DbvCudaUvScratch,
         semaphore: *mut c_void,
         err: *mut c_char,
         err_len: c_int,
@@ -180,6 +208,9 @@ struct CudaSlots {
     ring: SlotRing,
     /// Luma and chroma of `ring.slots()[i]`.
     planes: Vec<[DbvCudaPlane; 2]>,
+    /// Per-stream pitch-linear `RG8` scratch buffer for 4:4:4 `YUV444P` UV interleaving
+    /// (zeroed / unused for 4:2:0 `NV12`).
+    uv_scratch: DbvCudaUvScratch,
     cuda: Arc<CudaDevice>,
 }
 
@@ -190,18 +221,47 @@ impl CudaSlots {
         width: u32,
         height: u32,
         color: gpui_wgpu::SurfaceColor,
+        chroma_full: bool,
     ) -> DecodeResult<Self> {
         let device = &work.device;
         let export = device.external_memory_fd().ok_or_else(|| {
             DecodeError::decoder("NVDEC: the GPU device has no VK_KHR_external_memory_fd")
         })?;
-        let ring = SlotRing::new(work, width, height, color, true, false, false)?;
+        let mut uv_scratch = DbvCudaUvScratch::default();
+        if chroma_full {
+            cuda_call(|err, err_len| unsafe {
+                dbv_cuda_alloc_uv_scratch(
+                    cuda.raw,
+                    width as c_int,
+                    height as c_int,
+                    &mut uv_scratch,
+                    err,
+                    err_len,
+                )
+            })
+            .map_err(|(_, message)| DecodeError::decoder(format!("NVDEC 4:4:4: {message}")))?;
+        }
+        let ring = match SlotRing::new(work, width, height, color, true, false, chroma_full) {
+            Ok(ring) => ring,
+            Err(error) => {
+                if uv_scratch.ptr != 0 {
+                    // Safety: allocated on `cuda.raw` above.
+                    unsafe { dbv_cuda_free_uv_scratch(cuda.raw, &mut uv_scratch) };
+                }
+                return Err(error);
+            }
+        };
         let mut slots = Self {
             planes: Vec::with_capacity(ring.slots().len()),
             ring,
+            uv_scratch,
             cuda: cuda.clone(),
         };
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let (chroma_width, chroma_height) = if chroma_full {
+            (width, height)
+        } else {
+            (width.div_ceil(2), height.div_ceil(2))
+        };
         for index in 0..slots.ring.slots().len() {
             let memory = slots.ring.slots()[index].memory;
             let mut planes = [DbvCudaPlane::default(); 2];
@@ -258,6 +318,10 @@ unsafe impl Send for CudaSlots {}
 
 impl Drop for CudaSlots {
     fn drop(&mut self) {
+        if self.uv_scratch.ptr != 0 {
+            // Safety: allocated on `self.cuda.raw` when `chroma_full == true`.
+            unsafe { dbv_cuda_free_uv_scratch(self.cuda.raw, &mut self.uv_scratch) };
+        }
         for planes in &mut self.planes {
             for plane in planes {
                 // Safety: imported by this context, or zero (the shim ignores those).
@@ -404,32 +468,53 @@ impl NvdecDecoder {
                 info.format
             )));
         }
-        if info.sw_format != ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
+        let is_444 = info.sw_format == ff::AVPixelFormat::AV_PIX_FMT_YUV444P as c_int;
+        let is_nv12 = info.sw_format == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+        if !is_nv12 && !is_444 {
             return Err(DecodeError::decoder(format!(
-                "unsupported picture format {} (only 8-bit 4:2:0)",
+                "unsupported picture format {} (only 8-bit 4:2:0 NV12 and 4:4:4 YUV444P)",
                 info.sw_format
             )));
         }
         let (width, height) = (info.width, info.height);
-        if width == 0
-            || height == 0
-            || info.data[0].is_null()
-            || info.data[1].is_null()
-            || info.linesize[0] <= 0
-            || info.linesize[1] <= 0
-        {
+        let missing_planes = if is_444 {
+            info.data[0].is_null()
+                || info.data[1].is_null()
+                || info.data[2].is_null()
+                || info.linesize[0] <= 0
+                || info.linesize[1] <= 0
+                || info.linesize[2] <= 0
+        } else {
+            info.data[0].is_null()
+                || info.data[1].is_null()
+                || info.linesize[0] <= 0
+                || info.linesize[1] <= 0
+        };
+        if width == 0 || height == 0 || missing_planes {
             return Err(DecodeError::decoder("the decoder returned an empty picture"));
         }
-        let color = surface_color(info.color);
+        let mut color_info = info.color;
+        if is_444 {
+            // 4:4:4 chroma is co-sited at every pixel (no 0.25-texel horizontal 4:2:0 offset).
+            color_info.chroma_centered = true;
+        }
+        let color = surface_color(color_info);
         if self
             .slots
             .as_ref()
-            .is_none_or(|slots| slots.ring.size != (width, height))
+            .is_none_or(|slots| slots.ring.size != (width, height) || slots.ring.chroma_full != is_444)
         {
             self.slots = None;
-            self.slots = Some(CudaSlots::new(&self.work, &self.cuda, width, height, color)?);
+            self.slots = Some(CudaSlots::new(
+                &self.work,
+                &self.cuda,
+                width,
+                height,
+                color,
+                is_444,
+            )?);
             cx.counters.set_size(width, height);
-            cx.counters.set_chroma_444(false);
+            cx.counters.set_chroma_444(is_444);
         }
         let Some(slots) = self.slots.as_mut() else {
             return Ok(false);
@@ -441,6 +526,7 @@ impl NvdecDecoder {
             return Ok(false);
         };
         let planes = &slots.planes[index];
+        let uv_scratch = &slots.uv_scratch;
         let semaphore = self
             .copy_done
             .as_ref()
@@ -448,17 +534,32 @@ impl NvdecDecoder {
         // Safety: the frame is a mapped CUDA frame of at least `width` x `height`; the planes
         // are imports of the free slot's images, which nothing reads now.
         cuda_call(|err, err_len| unsafe {
-            dbv_cuda_copy(
-                self.cuda.raw,
-                self.decoder.frame,
-                width as c_int,
-                height as c_int,
-                &planes[0],
-                &planes[1],
-                semaphore,
-                err,
-                err_len,
-            )
+            if is_444 {
+                dbv_cuda_copy_444(
+                    self.cuda.raw,
+                    self.decoder.frame,
+                    width as c_int,
+                    height as c_int,
+                    &planes[0],
+                    &planes[1],
+                    uv_scratch,
+                    semaphore,
+                    err,
+                    err_len,
+                )
+            } else {
+                dbv_cuda_copy(
+                    self.cuda.raw,
+                    self.decoder.frame,
+                    width as c_int,
+                    height as c_int,
+                    &planes[0],
+                    &planes[1],
+                    semaphore,
+                    err,
+                    err_len,
+                )
+            }
         })
         .map_err(|(_, message)| DecodeError::decoder(format!("NVDEC: {message}")))?;
         if let Some(done) = &self.copy_done {

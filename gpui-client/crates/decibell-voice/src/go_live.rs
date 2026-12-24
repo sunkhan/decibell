@@ -2296,7 +2296,7 @@ fn advanced_panel(
     let preview_codec = s.start_codecs(first_probed).0;
     let eff_kbps = s.effective_bitrate_kbps(preview_codec);
     let encoders = Encoders::global(cx);
-    let planned = encoders.read(cx).planned(s).map(|e| e.label.clone());
+    let planned = encoders.read(cx).planned_label(s);
     let supports_444 = encoders.read(cx).supports_chroma_444();
     let may_not_keep_up = probe_active && encoders.read(cx).may_not_keep_up(s);
     decibell_shell::probes::text("go-live-fps-note", &SharedString::new_static(if may_not_keep_up { FPS_NOTE } else { "" }));
@@ -2856,6 +2856,7 @@ mod tests {
             max_fps: 60,
             max_pixel_rate: 1920 * 1080 * 30,
             chroma_444: false,
+            chroma_444_label: None,
         }];
         assert!(!e.can_encode(StreamResolution::P1080, 60), "Smooth is past the ceiling");
         let best = best_encodable_preset(|p| e.can_encode_preset(p)).map(|p| p.id);

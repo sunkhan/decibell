@@ -543,20 +543,35 @@ impl OverlayManager {
     /// Reconciles the streamer's transparent, click-through, capture-excluded
     /// desktop annotation overlay independently from the gaming HUD widgets.
     fn reconcile_annotations(&mut self, cx: &mut Context<Self>) {
-        if !cx.windows().contains(&self.main_window) {
+        // Desktop annotation overlay requires true OS-level capture exclusion
+        // (`WDA_EXCLUDEFROMCAPTURE` on Windows). On Wayland `exclude_from_capture`
+        // is a no-op, so opening it while screen-sharing creates a video feedback loop.
+        let supported = cfg!(windows) && cx.supports_native_overlay();
+        if !supported || !cx.windows().contains(&self.main_window) {
             self.close_annotation_overlay(cx);
             return;
         }
-        let supported = cx.supports_native_overlay();
         let model = Model::global(cx).clone();
-        let app_settings = model.settings.read(cx).get().clone();
-        let my_uid = model.auth.read(cx).uid;
         let (own_live, source_id) = {
             let own = model.live.voice.own_stream.read(cx);
             (own.is_live(), own.source_id.clone())
         };
+        if !own_live {
+            self.close_annotation_overlay(cx);
+            return;
+        }
+        // Borrow settings fields without deep-cloning `AppSettings` on every 30 Hz laser tick.
+        let (ann_enabled, fallback_monitor) = {
+            let s = model.settings.read(cx).get();
+            (s.annotation_overlay_enabled, s.overlay.monitor.clone())
+        };
+        if !ann_enabled {
+            self.close_annotation_overlay(cx);
+            return;
+        }
+        let my_uid = model.auth.read(cx).uid;
 
-        let has_visible_marks = if own_live && my_uid > 0 {
+        let has_visible_marks = if my_uid > 0 {
             let now = Instant::now();
             model.live.voice.annotations.update(cx, |a, _| {
                 let _ = a.prune(my_uid, now);
@@ -579,7 +594,7 @@ impl OverlayManager {
 
         if !should_show_annotation_overlay(
             supported,
-            app_settings.annotation_overlay_enabled,
+            ann_enabled,
             own_live,
             has_visible_marks,
             edit_canvas_open,
@@ -589,7 +604,6 @@ impl OverlayManager {
             return;
         }
 
-        let fallback_monitor = app_settings.overlay.monitor.clone();
         let now = Instant::now();
         // Fast path: avoid re-querying OS displays/DWM at 30 Hz on every laser tick.
         if let Some(managed) = self.annotation_window.as_ref()

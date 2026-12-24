@@ -204,6 +204,8 @@ impl FocusView {
             self.poke(cx);
         }
         if focused != self.focused() {
+            let prev = self.focused();
+            self.annotations.cancel_active(prev, cx);
             self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
             self.sampler = StatsSampler::new();
             self.rates = None;
@@ -437,6 +439,10 @@ pub fn escape(cx: &mut App) -> bool {
     if model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
         return false;
     }
+    if model.live.voice.annotations.read(cx).active {
+        model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+        return true;
+    }
     let (focused, fullscreen) = {
         let w = model.live.voice.watching.read(cx);
         (w.focused, w.fullscreen)
@@ -572,8 +578,7 @@ fn format_encode_path(stats: &StreamStats, own_encoder: Option<&str>, current_co
 /// `StreamStatsOverlay`: diagnostic stats card over video in the shared obsidian HUD surface.
 /// Shows codec, chroma subsampling (4:4:4 vs 4:2:0), resolution, frame rates, queue/drops,
 /// and both the streamer's encode path/API and our local decode path/API.
-pub fn stats_overlay(info: &StreamInfo, viewer: &Viewer, rates: Option<StreamRates>, encoder: Option<SharedString>, cx: &App) -> impl IntoElement {
-    let stats = viewer.stream().stats();
+pub fn stats_overlay(info: &StreamInfo, stats: &decibell_video::StreamStats, rates: Option<StreamRates>, encoder: Option<SharedString>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let codec = stats
         .codec
@@ -802,7 +807,11 @@ impl Render for FocusView {
         }
         let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
         let annotate_active = can_annotate && !kbm_engaged_now && model.live.voice.annotations.read(cx).active;
-        if !annotate_active && (self.annotations.is_dragging() || self.annotations.is_editing_text()) {
+        if !annotate_active
+            && (self.annotations.is_dragging()
+                || self.annotations.is_editing_text()
+                || self.annotations.space_held())
+        {
             self.annotations.cancel_active(Some(uid), cx);
         }
         if kbm_engaged_now && !window.is_window_active() {
@@ -1230,7 +1239,7 @@ impl Render for FocusView {
                         .absolute()
                         .left_3()
                         .top(px(stats_top))
-                        .child(stats_overlay(&info, &viewer, self.rates, encoder.clone(), cx)),
+                        .child(stats_overlay(&info, &stats, self.rates, encoder.clone(), cx)),
                 )
             })
             // Top left: empty unless a plugin overlay capsule is active (stream owner & avatar live
@@ -1307,6 +1316,9 @@ impl Render for FocusView {
         };
         root.id("focus-backdrop")
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.annotations.take_click_suppressed() || annotate_active {
+                    return;
+                }
                 if this.zoom.take_drag_click_suppressed() || this.zoom.is_zoomed() {
                     return;
                 }

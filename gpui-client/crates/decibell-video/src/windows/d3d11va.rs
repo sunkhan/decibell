@@ -20,6 +20,7 @@ use gpui_windows::windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Textur
 use gpui_windows::windows::core::Interface;
 
 use super::slots::{SlotRing, SlotTextures, even, read_luma_row};
+use super::unpack::AyuvUnpacker;
 use super::{GpuDevice, classify, surface_color};
 use crate::codec::{Codec, DecodeBackend};
 use crate::decode::{DecodeError, DecodeResult, FfDecoder, FrameCx, FrameInfo, PictureDecoder};
@@ -41,6 +42,7 @@ pub(crate) struct D3d11vaDecoder {
     // the device (whose FFmpeg context the decoder refers to) last.
     decoder: FfDecoder,
     slots: Option<SlotRing>,
+    unpacker: Option<AyuvUnpacker>,
     surface: Arc<D3d11Surface>,
     device: Arc<GpuDevice>,
 }
@@ -64,13 +66,14 @@ impl D3d11vaDecoder {
         Ok(Self {
             decoder,
             slots: None,
+            unpacker: None,
             surface: target.surface.clone(),
             device,
         })
     }
 
-    /// Copies the decoded picture into a free slot and makes it the surface's newest. False: no
-    /// slot was free.
+    /// Copies (4:2:0 `NV12`) or GPU-unpacks (4:4:4 `AYUV` -> `R8 + R8G8`) the decoded picture
+    /// into a free slot and makes it the surface's newest. False: no slot was free.
     fn hand_over(&mut self, info: &FrameInfo, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         if info.format != ff::AVPixelFormat::AV_PIX_FMT_D3D11 as c_int {
             return Err(DecodeError::decoder(format!(
@@ -78,18 +81,22 @@ impl D3d11vaDecoder {
                 info.format
             )));
         }
-        if info.sw_format != ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
-            // 10-bit streams decode to P010: the same path with 16-bit planes. The streamer
-            // sends 8-bit; anything else goes to the software decoder, which says so too.
+        let is_ayuv = info.sw_format == ff::AVPixelFormat::AV_PIX_FMT_VUYX as c_int;
+        let is_nv12 = info.sw_format == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+        if !is_nv12 && !is_ayuv {
             return Err(DecodeError::decoder(format!(
-                "unsupported picture format {} (only 8-bit 4:2:0)",
+                "unsupported picture format {} (only 8-bit 4:2:0 NV12 and 4:4:4 AYUV)",
                 info.sw_format
             )));
         }
         let (width, height) = (info.width, info.height);
-        // The copy region is even (NV12) and inside the decoder's texture, which is the coded
-        // size rounded up to the codec's alignment.
-        let (copy_width, copy_height) = (even(width), even(height));
+        let (copy_width, copy_height) = if is_ayuv {
+            (width, height)
+        } else {
+            // The copy region is even (NV12) and inside the decoder's texture, which is the coded
+            // size rounded up to the codec's alignment.
+            (even(width), even(height))
+        };
         if width == 0
             || height == 0
             || copy_width > info.coded_width
@@ -113,17 +120,28 @@ impl D3d11vaDecoder {
             ));
         };
 
-        let color = surface_color(info.color);
+        let mut color_info = info.color;
+        if is_ayuv {
+            // 4:4:4 chroma is co-sited at every pixel (no 0.25-texel horizontal 4:2:0 offset).
+            color_info.chroma_centered = true;
+        }
+        let color = surface_color(color_info);
         if self
             .slots
             .as_ref()
-            .is_none_or(|slots| slots.size != (width, height))
+            .is_none_or(|slots| slots.size != (width, height) || slots.chroma_full != is_ayuv)
         {
-            // Slots of the old size live on until the renderer lets go of them.
+            // Slots of the old size/chroma live on until the renderer lets go of them.
             self.slots = None;
-            self.slots = Some(SlotRing::new(&self.device, width, height, color, true, false)?);
+            self.unpacker = None;
+            if is_ayuv {
+                self.unpacker = Some(AyuvUnpacker::new(&self.device, width, height)?);
+                self.slots = Some(SlotRing::new_unpack_444(&self.device, width, height, color)?);
+            } else {
+                self.slots = Some(SlotRing::new(&self.device, width, height, color, true, false)?);
+            }
             cx.counters.set_size(width, height);
-            cx.counters.set_chroma_444(false);
+            cx.counters.set_chroma_444(is_ayuv);
         }
         let Some(slot) = self.slots.as_mut().and_then(|slots| slots.free(color)) else {
             cx.counters
@@ -131,35 +149,52 @@ impl D3d11vaDecoder {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(false);
         };
-        let SlotTextures::Nv12(destination) = &slot.textures else {
-            return Err(DecodeError::decoder("a hardware slot without an NV12 texture"));
-        };
-        let region = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: copy_width,
-            bottom: copy_height,
-            back: 1,
-        };
-        {
-            // The context is held as FFmpeg holds it around its own calls (the same critical
-            // section), so the copy is not issued in the middle of a frame the renderer draws.
-            let _held = self.device.lock();
-            // Safety: both textures are NV12 on this device; the region is even, inside the
-            // source slice (checked above) and the size of the destination, which is ours and
-            // free (no draw issued after this samples its old content).
-            unsafe {
-                self.device.context().CopySubresourceRegion(
-                    destination,
-                    0,
-                    0,
-                    0,
-                    0,
-                    source,
-                    slice,
-                    Some(&region),
-                );
+        if is_ayuv {
+            let SlotTextures::Unpack444 {
+                luma_uav,
+                chroma_uav,
+                ..
+            } = &slot.textures
+            else {
+                return Err(DecodeError::decoder(
+                    "a 4:4:4 hardware slot without unpack UAVs",
+                ));
+            };
+            let Some(unpacker) = self.unpacker.as_ref() else {
+                return Err(DecodeError::decoder("AYUV unpacker missing"));
+            };
+            unpacker.unpack(&self.device, source, slice, luma_uav, chroma_uav);
+        } else {
+            let SlotTextures::Nv12(destination) = &slot.textures else {
+                return Err(DecodeError::decoder("a hardware slot without an NV12 texture"));
+            };
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: copy_width,
+                bottom: copy_height,
+                back: 1,
+            };
+            {
+                // The context is held as FFmpeg holds it around its own calls (the same critical
+                // section), so the copy is not issued in the middle of a frame the renderer draws.
+                let _held = self.device.lock();
+                // Safety: both textures are NV12 on this device; the region is even, inside the
+                // source slice (checked above) and the size of the destination, which is ours and
+                // free (no draw issued after this samples its old content).
+                unsafe {
+                    self.device.context().CopySubresourceRegion(
+                        destination,
+                        0,
+                        0,
+                        0,
+                        0,
+                        source,
+                        slice,
+                        Some(&region),
+                    );
+                }
             }
         }
         if self.device.lost() {

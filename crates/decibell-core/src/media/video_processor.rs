@@ -32,9 +32,9 @@ use windows_core::BOOL;
 use super::encode_util::aspect_fit_rect;
 
 /// Output views are cached per destination texture: FFmpeg's D3D11 pool
-/// recycles a handful of textures (6 pre-allocated), so this stays tiny.
-/// The cap is only a backstop against an unexpectedly growing pool.
-const MAX_CACHED_OUTPUT_VIEWS: usize = 16;
+/// recycles 6 pre-allocated textures. Keeping the cap at 6 avoids pinning
+/// hundreds of MB of 4K AYUV VRAM when QSV uses a dynamic D3D11 pool.
+const MAX_CACHED_OUTPUT_VIEWS: usize = 6;
 
 pub struct VideoProcessor {
     video_device: ID3D11VideoDevice,

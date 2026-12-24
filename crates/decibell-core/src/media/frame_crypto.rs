@@ -251,6 +251,10 @@ pub struct MemberKeys {
     remote_input: [u8; 32],
     plugin_data: [u8; 32],
     annotation: [u8; 32],
+    /// Pre-expanded AES-256-GCM ciphers for frequent TCP sideband messages so we
+    /// never re-run AES key schedule expansion on every 30 Hz annotation packet.
+    plugin_data_cipher: Arc<Aes256Gcm>,
+    annotation_cipher: Arc<Aes256Gcm>,
     replays: Arc<[Mutex<ReplayWindow>; 6]>,
 }
 
@@ -270,13 +274,23 @@ impl MemberKeys {
                 .expect("HKDF expand of a 32-byte key cannot fail");
             out
         };
+        let plugin_data = one(Kind::PluginData);
+        let annotation = one(Kind::Annotation);
+        let plugin_data_cipher = Arc::new(
+            Aes256Gcm::new_from_slice(&plugin_data).expect("32-byte AES-256-GCM key"),
+        );
+        let annotation_cipher = Arc::new(
+            Aes256Gcm::new_from_slice(&annotation).expect("32-byte AES-256-GCM key"),
+        );
         MemberKeys {
             voice: one(Kind::Voice),
             stream_audio: one(Kind::StreamAudio),
             video: one(Kind::Video),
             remote_input: one(Kind::RemoteInput),
-            plugin_data: one(Kind::PluginData),
-            annotation: one(Kind::Annotation),
+            plugin_data,
+            annotation,
+            plugin_data_cipher,
+            annotation_cipher,
             replays: Arc::new([
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
@@ -427,21 +441,27 @@ impl KeyRing {
         self.current.is_some() && !self.quarantined
     }
 
-    /// Our key for `kind` and its epoch. The clock is read only while a
-    /// sealing grace is set.
-    fn own_key_at(&self, kind: Kind, now: impl FnOnce() -> Instant) -> Option<(u32, &[u8; 32])> {
+    /// Our member keys and epoch. The clock is read only while a sealing grace is set.
+    fn own_member_at(&self, now: impl FnOnce() -> Instant) -> Option<(u32, &MemberKeys)> {
         if self.quarantined {
             return None;
         }
         if let (Some(until), Some((prev, _))) = (self.seal_previous_until, &self.previous) {
             if now() < until {
                 if let Some(own) = prev.members.get(&self.username) {
-                    return Some((prev.epoch, own.key(kind)));
+                    return Some((prev.epoch, own));
                 }
             }
         }
         let cur = self.current.as_ref()?;
-        Some((cur.epoch, cur.members.get(&self.username)?.key(kind)))
+        Some((cur.epoch, cur.members.get(&self.username)?))
+    }
+
+    /// Our key for `kind` and its epoch. The clock is read only while a
+    /// sealing grace is set.
+    fn own_key_at(&self, kind: Kind, now: impl FnOnce() -> Instant) -> Option<(u32, &[u8; 32])> {
+        let (epoch, own) = self.own_member_at(now)?;
+        Some((epoch, own.key(kind)))
     }
 
     fn peer_member(&self, username: &str, epoch: u32) -> Option<&MemberKeys> {
@@ -462,13 +482,13 @@ impl KeyRing {
     /// `Kind::PluginData` key. Output format:
     /// `[epoch u32 LE][counter u64 LE][AES-256-GCM ct][16 B tag]`.
     pub fn seal_plugin_data(&self, from_uid: i64, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
-        let (epoch, key) = self.own_key_at(Kind::PluginData, Instant::now)?;
+        let (epoch, own) = self.own_member_at(Instant::now)?;
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
         let aad = plugin_data_aad(from_uid, seq);
-        let ct = cipher
+        let ct = own
+            .plugin_data_cipher
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(12 + ct.len());
@@ -499,9 +519,9 @@ impl KeyRing {
         }
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(member.key(Kind::PluginData)).ok()?;
         let aad = plugin_data_aad(from_uid, seq);
-        let plain = cipher
+        let plain = member
+            .plugin_data_cipher
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
             .ok()?;
         if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
@@ -520,13 +540,13 @@ impl KeyRing {
         seq: u64,
         plaintext: &[u8],
     ) -> Option<Vec<u8>> {
-        let (epoch, key) = self.own_key_at(Kind::Annotation, Instant::now)?;
+        let (epoch, own) = self.own_member_at(Instant::now)?;
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
         let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let ct = cipher
+        let ct = own
+            .annotation_cipher
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(12 + ct.len());
@@ -558,9 +578,9 @@ impl KeyRing {
         }
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(member.key(Kind::Annotation)).ok()?;
         let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let plain = cipher
+        let plain = member
+            .annotation_cipher
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
             .ok()?;
         if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {

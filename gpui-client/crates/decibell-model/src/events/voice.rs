@@ -213,6 +213,7 @@ pub fn voice_force_notify(model: &Model, p: &VoiceForceNotifyPayload, cx: &mut A
     if moved {
         // Our watches were dropped server-side when we left the old channel.
         voice.watching.update(cx, |w, cx| w.clear_watches(cx));
+        voice.annotations.update(cx, |a, cx| a.clear_all(cx));
         // The destination's roster arrived before this notice, while the old channel was
         // still the connected one: rebuild from the per-channel rosters. Not optimistic:
         // the server already moved us. The core rebinds the MLS group itself.

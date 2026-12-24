@@ -541,6 +541,14 @@ pub fn announce_stream_stop(model: &Model, cx: &mut App) {
         }
         w.remove(me, cx);
     });
+    let focused_now = model.live.voice.watching.read(cx).focused;
+    if me > 0 {
+        model
+            .live
+            .voice
+            .annotations
+            .update(cx, |a, cx| a.clear_stream(me, focused_now, cx));
+    }
 }
 
 /// Open `owner`'s stream in the DM's full view (the peer's is gated through natively).

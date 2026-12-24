@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-pub use decibell_core::annotations::{AnnotationMsg, MAX_STROKE_POINTS, MAX_TEXT_BYTES, StrokeKind};
-use gpui::Context;
+pub use decibell_core::annotations::{
+    AnnotationMsg, MAX_STROKE_POINTS, MAX_TEXT_BYTES, SYNC_CHUNK_TARGET_BYTES, StrokeKind,
+    SyncSnapshotItem, SyncSnapshotShape, pack_sync_snapshots,
+};
+use gpui::{Context, Task};
 
 use super::streams::StreamInfo;
 use crate::ids::Uid;
@@ -18,14 +21,22 @@ use crate::ids::Uid;
 pub const LASER_TTL: Duration = Duration::from_millis(1200);
 /// Safety timeout for a held laser dot if a remote sender disconnects mid-hold.
 pub const LASER_HOLD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Safety timeout for an unfinished stroke (`finished: false`) if a remote sender
+/// disconnects or drops mid-drag — prevents orphaned strokes from pinning vsync forever.
+pub const UNFINISHED_STROKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Duration a non-pinned stroke/callout stays at full opacity before fading.
 pub const FADE_HOLD: Duration = Duration::from_secs(6);
 /// Smooth fade-out duration after `FADE_HOLD`.
 pub const FADE_OUT: Duration = Duration::from_secs(1);
 /// Hard cap on active items per author per stream (oldest dropped first).
 pub const MAX_ITEMS_PER_AUTHOR: usize = 64;
+/// Hard cap on total active items per stream board across all authors.
+pub const MAX_ITEMS_PER_BOARD: usize = 256;
 /// Maximum laser samples retained per author trail.
 pub const MAX_LASER_POINTS: usize = 120;
+/// Minimum interval between `RequestSync` snapshot replies to the same watcher UID
+/// (prevents sync amplification from malicious or buggy watchers).
+pub const SYNC_COOLDOWN: Duration = Duration::from_secs(4);
 /// Number of selectable swatches in the annotation color palette.
 pub const PALETTE_LEN: usize = 5;
 
@@ -85,7 +96,14 @@ pub struct AnnotationItem {
 impl AnnotationItem {
     /// Current opacity in `[0.0, 1.0]` (`0.0` means expired and ready to prune).
     pub fn opacity(&self, now: Instant) -> f32 {
-        if self.pinned || !self.finished {
+        if !self.finished {
+            return if now.saturating_duration_since(self.updated_at) >= UNFINISHED_STROKE_TIMEOUT {
+                0.0
+            } else {
+                1.0
+            };
+        }
+        if self.pinned {
             return 1.0;
         }
         let elapsed = now.saturating_duration_since(self.updated_at);
@@ -157,10 +175,71 @@ impl StreamAnnotationBoard {
         changed
     }
 
-    /// True iff any element on this board is actively animating (laser trail or
-    /// non-pinned item counting down / fading out).
+    /// True ONLY while visual pixels are actively changing frame-to-frame:
+    /// - A laser trail with >1 sample (comet fading) or released (`ended_at.is_some()`).
+    /// - A finished, non-pinned item currently inside its 1 s `FADE_OUT` window.
+    ///
+    /// Static items sitting in their 6 s `FADE_HOLD` or a stationary held laser dot do NOT
+    /// spin vsync — they wake cleanly via [`Self::next_wakeup`] and the one-shot store timer.
+    pub fn needs_vsync(&self, now: Instant) -> bool {
+        let laser_animating = self.lasers.values().any(|trail| {
+            trail.points.len() > 1 || trail.ended_at.is_some()
+        });
+        if laser_animating {
+            return true;
+        }
+        self.items.iter().any(|it| {
+            if !it.finished || it.pinned {
+                return false;
+            }
+            let elapsed = now.saturating_duration_since(it.updated_at);
+            elapsed >= FADE_HOLD && elapsed < FADE_HOLD + FADE_OUT
+        })
+    }
+
+    /// Earliest future instant when static board state transitions (start of fade-out or
+    /// item/laser expiry), so the store can schedule a single one-shot wakeup timer with
+    /// zero idle CPU/GPU cost and keep non-canvas observers (e.g. Dock "Clear all") accurate.
+    pub fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(earliest.map_or(t, |e| e.min(t)));
+        };
+
+        for trail in self.lasers.values() {
+            if let Some(&(_, _, last_ts)) = trail.points.last() {
+                if trail.ended_at.is_some() {
+                    consider(last_ts + LASER_TTL);
+                } else if trail.points.len() > 1 {
+                    if let Some(&(_, _, first_ts)) = trail.points.first() {
+                        consider(first_ts + LASER_TTL);
+                    }
+                } else {
+                    consider(last_ts + LASER_HOLD_TIMEOUT);
+                }
+            }
+        }
+
+        for it in &self.items {
+            if !it.finished {
+                consider(it.updated_at + UNFINISHED_STROKE_TIMEOUT);
+            } else if !it.pinned {
+                let fade_start = it.updated_at + FADE_HOLD;
+                let fade_end = fade_start + FADE_OUT;
+                if now < fade_start {
+                    consider(fade_start);
+                } else {
+                    consider(fade_end);
+                }
+            }
+        }
+
+        earliest
+    }
+
+    /// Backwards-compatible alias for [`Self::needs_vsync`].
     pub fn has_animating(&self) -> bool {
-        !self.lasers.is_empty() || self.items.iter().any(|it| !it.pinned)
+        self.needs_vsync(Instant::now())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -179,6 +258,11 @@ pub struct Annotations {
     /// Optional swatch override (`None` = deterministic per-UID color).
     pub color_override: Option<u8>,
     next_item_id: u32,
+    /// Per-watcher `RequestSync` cooldown timestamps on the stream host.
+    sync_cooldowns: HashMap<Uid, Instant>,
+    /// Single one-shot wakeup timer for the earliest fade-start or expiry across all boards.
+    expiry_deadline: Option<Instant>,
+    _expiry_timer: Option<Task<()>>,
 }
 
 impl Default for Annotations {
@@ -190,6 +274,9 @@ impl Default for Annotations {
             pinned: false,
             color_override: None,
             next_item_id: 1,
+            sync_cooldowns: HashMap::new(),
+            expiry_deadline: None,
+            _expiry_timer: None,
         }
     }
 }
@@ -361,7 +448,9 @@ impl Annotations {
                 {
                     existing.color = c;
                     existing.pinned = *pinned;
-                    existing.finished = *finished;
+                    // Never allow an out-of-order in-flight `finished: false` packet to
+                    // revert an already-finalized stroke back to unfinished.
+                    existing.finished = existing.finished || *finished;
                     existing.updated_at = now;
                     existing.shape = AnnotationShape::Stroke {
                         kind: *kind,
@@ -393,7 +482,8 @@ impl Annotations {
                 v,
                 text,
             } => {
-                let trimmed = text.trim();
+                let sanitized = decibell_core::annotations::sanitize_text_note(text);
+                let trimmed = sanitized.trim();
                 if trimmed.is_empty() {
                     return;
                 }
@@ -475,7 +565,153 @@ impl Annotations {
                 self.set_blocked_by_host(stream_owner, !*allowed, focused, cx);
             }
             AnnotationMsg::RequestSync => {}
+            AnnotationMsg::StrokeAppend { id, points } => {
+                if points.is_empty() {
+                    return;
+                }
+                if let Some(board) = self.boards.get_mut(&stream_owner)
+                    && let Some(existing) = board
+                        .items
+                        .iter_mut()
+                        .find(|it| it.id == *id && it.author_uid == from_uid && !it.finished)
+                    && let AnnotationShape::Stroke {
+                        points: existing_pts,
+                        ..
+                    } = &mut existing.shape
+                {
+                    let room = MAX_STROKE_POINTS.saturating_sub(existing_pts.len());
+                    if room > 0 {
+                        existing_pts.extend(points.iter().copied().take(room));
+                        existing.updated_at = now;
+                        cx.notify();
+                    }
+                }
+            }
+            AnnotationMsg::SyncSnapshot { items } => {
+                if !is_owner || items.is_empty() {
+                    return;
+                }
+                let total_life = FADE_HOLD + FADE_OUT;
+                let board = self.board_mut(stream_owner);
+                let mut changed = false;
+                for item in items {
+                    if item.author_uid <= 0 {
+                        continue;
+                    }
+                    if !item.pinned && item.remaining_ms == 0 {
+                        continue;
+                    }
+                    let shape = match &item.shape {
+                        SyncSnapshotShape::Stroke { kind, points } => {
+                            if points.is_empty() {
+                                continue;
+                            }
+                            AnnotationShape::Stroke {
+                                kind: *kind,
+                                points: points.iter().copied().take(MAX_STROKE_POINTS).collect(),
+                            }
+                        }
+                        SyncSnapshotShape::Text { u, v, text } => {
+                            let sanitized = decibell_core::annotations::sanitize_text_note(text);
+                            let trimmed = sanitized.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            AnnotationShape::Text {
+                                u: *u,
+                                v: *v,
+                                text: trimmed.to_string(),
+                            }
+                        }
+                    };
+                    let updated_at = if item.pinned {
+                        now
+                    } else {
+                        let rem = Duration::from_millis(item.remaining_ms as u64).min(total_life);
+                        let elapsed = total_life.saturating_sub(rem);
+                        now.checked_sub(elapsed).unwrap_or(now)
+                    };
+                    let c = item.color % PALETTE_LEN as u8;
+                    if let Some(existing) = board
+                        .items
+                        .iter_mut()
+                        .find(|it| it.id == item.id && it.author_uid == item.author_uid)
+                    {
+                        existing.color = c;
+                        existing.pinned = item.pinned;
+                        existing.finished = true;
+                        existing.updated_at = updated_at;
+                        existing.shape = shape;
+                    } else {
+                        enforce_author_cap(&mut board.items, item.author_uid);
+                        board.items.push(AnnotationItem {
+                            id: item.id,
+                            author_uid: item.author_uid,
+                            color: c,
+                            pinned: item.pinned,
+                            finished: true,
+                            created_at: updated_at,
+                            updated_at,
+                            shape,
+                        });
+                    }
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
         }
+        self.arm_expiry_timer(now, cx);
+    }
+
+    /// Schedule (or cancel) the single one-shot wakeup timer for the earliest fade-start or
+    /// expiry deadline across all boards. Zero timers run when all boards are idle/pinned.
+    fn arm_expiry_timer(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let next = self
+            .boards
+            .values()
+            .filter_map(|b| b.next_wakeup(now))
+            .min();
+        let Some(deadline) = next else {
+            self.expiry_deadline = None;
+            self._expiry_timer = None;
+            return;
+        };
+        // Avoid respawning an identical or already-earlier timer on 30 Hz laser/stroke ticks.
+        if let Some(cur) = self.expiry_deadline
+            && self._expiry_timer.is_some()
+            && cur <= deadline
+            && cur > now
+        {
+            return;
+        }
+        self.expiry_deadline = Some(deadline);
+        let delay = deadline
+            .saturating_duration_since(now)
+            .saturating_add(Duration::from_millis(16));
+        self._expiry_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.expiry_deadline = None;
+                this._expiry_timer = None;
+                let now = Instant::now();
+                let mut any_changed = false;
+                let mut any_fade_started = false;
+                for board in this.boards.values_mut() {
+                    if board.prune(now) {
+                        any_changed = true;
+                    }
+                    if board.needs_vsync(now) {
+                        any_fade_started = true;
+                    }
+                }
+                if any_changed || any_fade_started {
+                    cx.notify();
+                }
+                this.arm_expiry_timer(now, cx);
+            });
+        }));
     }
 
     /// Undo the newest item authored by `author_uid` on `stream_owner`'s board.
@@ -483,6 +719,7 @@ impl Annotations {
         let board = self.boards.get_mut(&stream_owner)?;
         let pos = board.items.iter().rposition(|it| it.author_uid == author_uid)?;
         let removed = board.items.remove(pos);
+        self.arm_expiry_timer(Instant::now(), cx);
         cx.notify();
         Some(removed.id)
     }
@@ -509,49 +746,81 @@ impl Annotations {
         has_item || has_laser
     }
 
-    /// Collect all currently visible finished items on `owner`'s board (authored by
-    /// the host or any viewer, both pinned and still-visible non-pinned) for
-    /// late-joiner sync. Viewer-authored items receive deterministic synthetic IDs
-    /// so items from different authors with the same local `id` never collide when
-    /// relayed by the host, while repeated sync requests stay idempotent.
+    /// Enforce a per-watcher cooldown on host `RequestSync` replies so a spamming
+    /// watcher cannot trigger repeated board snapshot floods.
+    pub fn allow_sync_reply(&mut self, requester: Uid, now: Instant) -> bool {
+        if let Some(&last) = self.sync_cooldowns.get(&requester)
+            && now.saturating_duration_since(last) < SYNC_COOLDOWN
+        {
+            return false;
+        }
+        if self.sync_cooldowns.len() >= 256 {
+            self.sync_cooldowns
+                .retain(|_, &mut t| now.saturating_duration_since(t) < SYNC_COOLDOWN);
+        }
+        self.sync_cooldowns.insert(requester, now);
+        true
+    }
+
+    /// Pack all currently visible finished items on `owner`'s board (authored by
+    /// the host or any viewer, both pinned and still-visible non-pinned) into
+    /// 1–3 [`AnnotationMsg::SyncSnapshot`] chunks preserving original author UIDs,
+    /// item IDs, and remaining fade lifetimes.
     pub fn sync_messages(&mut self, owner: Uid, now: Instant) -> Vec<AnnotationMsg> {
         let Some(board) = self.boards.get_mut(&owner) else {
             return Vec::new();
         };
         board.prune(now);
-        board
+        let total_life = FADE_HOLD + FADE_OUT;
+        let items: Vec<SyncSnapshotItem> = board
             .items
             .iter()
             .filter(|it| it.finished && !it.is_expired(now))
-            .map(|it| {
-                let wire_id = sync_wire_id(owner, it.author_uid, it.id);
-                match &it.shape {
-                    AnnotationShape::Stroke { kind, points } => AnnotationMsg::StrokeUpdate {
-                        id: wire_id,
+            .filter_map(|it| {
+                let remaining_ms = if it.pinned {
+                    0
+                } else {
+                    let elapsed = now.saturating_duration_since(it.updated_at);
+                    let rem = total_life.saturating_sub(elapsed).as_millis();
+                    let clamped = rem.min(u16::MAX as u128) as u16;
+                    if clamped == 0 {
+                        return None;
+                    }
+                    clamped
+                };
+                let shape = match &it.shape {
+                    AnnotationShape::Stroke { kind, points } => SyncSnapshotShape::Stroke {
                         kind: *kind,
-                        pinned: it.pinned,
-                        finished: true,
-                        color: it.color,
                         points: points.clone(),
                     },
-                    AnnotationShape::Text { u, v, text } => AnnotationMsg::TextNote {
-                        id: wire_id,
-                        pinned: it.pinned,
-                        color: it.color,
+                    AnnotationShape::Text { u, v, text } => SyncSnapshotShape::Text {
                         u: *u,
                         v: *v,
                         text: text.clone(),
                     },
-                }
+                };
+                Some(SyncSnapshotItem {
+                    author_uid: it.author_uid,
+                    id: it.id,
+                    color: it.color,
+                    pinned: it.pinned,
+                    remaining_ms,
+                    shape,
+                })
             })
-            .collect()
+            .collect();
+        pack_sync_snapshots(items, SYNC_CHUNK_TARGET_BYTES)
     }
 
     pub fn clear_stream(&mut self, owner: Uid, focused: Option<Uid>, cx: &mut Context<Self>) {
         let had = self.boards.remove(&owner).is_some();
+        self.sync_cooldowns.clear();
         let deactivated = focused == Some(owner) && self.active;
         if deactivated {
             self.active = false;
+        }
+        if had {
+            self.arm_expiry_timer(Instant::now(), cx);
         }
         if had || deactivated {
             cx.notify();
@@ -559,20 +828,14 @@ impl Annotations {
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        if !self.boards.is_empty() || self.active {
+        if !self.boards.is_empty() || self.active || !self.sync_cooldowns.is_empty() {
             self.boards.clear();
+            self.sync_cooldowns.clear();
             self.active = false;
+            self.expiry_deadline = None;
+            self._expiry_timer = None;
             cx.notify();
         }
-    }
-}
-
-fn sync_wire_id(owner: Uid, author: Uid, id: u32) -> u32 {
-    if author == owner {
-        id
-    } else {
-        let mixed = (author as u32).wrapping_mul(0x9E37_79B1) ^ id.rotate_left(13);
-        0x8000_0000 | (mixed & 0x7FFF_FFFF)
     }
 }
 
@@ -582,6 +845,9 @@ fn enforce_author_cap(items: &mut Vec<AnnotationItem>, author_uid: Uid) {
         && let Some(oldest) = items.iter().position(|it| it.author_uid == author_uid)
     {
         items.remove(oldest);
+    }
+    if items.len() >= MAX_ITEMS_PER_BOARD {
+        items.remove(0);
     }
 }
 
@@ -630,6 +896,42 @@ mod tests {
     }
 
     #[test]
+    fn needs_vsync_is_false_during_fade_hold_and_true_during_fade_out() {
+        let t0 = Instant::now();
+        let mut board = StreamAnnotationBoard::default();
+        board.items.push(AnnotationItem {
+            id: 1,
+            author_uid: 10,
+            color: 0,
+            pinned: false,
+            finished: true,
+            created_at: t0,
+            updated_at: t0,
+            shape: AnnotationShape::Text { u: 0.5, v: 0.5, text: "hi".into() },
+        });
+        // During the 6 s FADE_HOLD: 0 vsync frames needed, next_wakeup points to t0 + FADE_HOLD.
+        assert!(!board.needs_vsync(t0 + Duration::from_secs(2)));
+        assert_eq!(board.next_wakeup(t0 + Duration::from_secs(2)), Some(t0 + FADE_HOLD));
+        // During the 1 s FADE_OUT: vsync active, next_wakeup points to expiry.
+        assert!(board.needs_vsync(t0 + FADE_HOLD + Duration::from_millis(200)));
+        assert_eq!(
+            board.next_wakeup(t0 + FADE_HOLD + Duration::from_millis(200)),
+            Some(t0 + FADE_HOLD + FADE_OUT)
+        );
+        // Stationary single-point held laser dot does not spin vsync either.
+        board.items.clear();
+        board.lasers.insert(
+            20,
+            LaserTrail { color: 1, points: vec![(0.3, 0.3, t0)], ended_at: None },
+        );
+        assert!(!board.needs_vsync(t0 + Duration::from_millis(500)));
+        assert_eq!(board.next_wakeup(t0), Some(t0 + LASER_HOLD_TIMEOUT));
+        // Moving trail (> 1 point) or released laser animates smoothly.
+        board.lasers.get_mut(&20).unwrap().points.push((0.4, 0.4, t0 + Duration::from_millis(50)));
+        assert!(board.needs_vsync(t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
     fn non_pinned_items_hold_then_fade_and_pinned_stay() {
         let t0 = Instant::now();
         let fading = AnnotationItem {
@@ -675,11 +977,11 @@ mod tests {
     }
 
     #[test]
-    fn sync_messages_includes_all_authors_and_avoids_id_collisions() {
+    fn sync_messages_packs_snapshots_preserving_authors_and_fade_time() {
         let t0 = Instant::now();
         let mut store = Annotations::default();
         let board = store.board_mut(10);
-        // Host item (id = 1) and viewer item (also id = 1), plus an expired item.
+        // Host item (id = 1) and viewer item (also id = 1), plus a fading item.
         board.items.push(AnnotationItem {
             id: 1,
             author_uid: 10,
@@ -714,22 +1016,72 @@ mod tests {
             },
         });
 
-        let synced = store.sync_messages(10, t0 + Duration::from_secs(1));
-        assert_eq!(synced.len(), 3, "host, viewer pinned, and still-visible non-pinned all sync");
-        let ids: Vec<u32> = synced
-            .iter()
-            .map(|m| match m {
-                AnnotationMsg::TextNote { id, .. } | AnnotationMsg::StrokeUpdate { id, .. } => *id,
-                _ => 0,
-            })
-            .collect();
-        assert_eq!(ids[0], 1, "host item keeps its original id");
-        assert_ne!(ids[0], ids[1], "viewer item with same local id must not collide with host");
-        assert_ne!(ids[1], ids[2], "distinct viewer items get distinct wire ids");
-        // Idempotent across repeated sync requests.
-        assert_eq!(store.sync_messages(10, t0 + Duration::from_secs(1)), synced);
+        let synced = store.sync_messages(10, t0 + Duration::from_secs(2));
+        assert_eq!(synced.len(), 1, "3 small items pack into 1 SyncSnapshot chunk");
+        let AnnotationMsg::SyncSnapshot { items } = &synced[0] else {
+            panic!("expected SyncSnapshot");
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!((items[0].author_uid, items[0].id, items[0].remaining_ms), (10, 1, 0));
+        assert_eq!((items[1].author_uid, items[1].id, items[1].remaining_ms), (22, 1, 0));
+        // Fading item started at t0, total life = 7000 ms, queried at t0 + 2000 ms -> 5000 ms left.
+        assert_eq!((items[2].author_uid, items[2].id), (33, 2));
+        assert!((items[2].remaining_ms as i32 - 5000).abs() <= 20);
+
+        // Idempotent across repeated sync requests at the same timestamp.
+        assert_eq!(store.sync_messages(10, t0 + Duration::from_secs(2)), synced);
         // After FADE_HOLD + FADE_OUT, only the two pinned items remain.
         let after_fade = store.sync_messages(10, t0 + FADE_HOLD + FADE_OUT + Duration::from_secs(1));
-        assert_eq!(after_fade.len(), 2);
+        assert_eq!(after_fade.len(), 1);
+        let AnnotationMsg::SyncSnapshot { items: pinned_only } = &after_fade[0] else {
+            panic!("expected SyncSnapshot");
+        };
+        assert_eq!(pinned_only.len(), 2);
+
+        // Per-watcher RequestSync cooldown blocks repeat syncs for SYNC_COOLDOWN.
+        assert!(store.allow_sync_reply(44, t0));
+        assert!(!store.allow_sync_reply(44, t0 + Duration::from_secs(1)));
+        assert!(store.allow_sync_reply(55, t0 + Duration::from_secs(1)));
+        assert!(store.allow_sync_reply(44, t0 + SYNC_COOLDOWN));
+    }
+
+    #[test]
+    fn unfinished_stroke_expires_and_board_cap_enforced() {
+        let t0 = Instant::now();
+        let mut board = StreamAnnotationBoard::default();
+        board.items.push(AnnotationItem {
+            id: 1,
+            author_uid: 22,
+            color: 0,
+            pinned: false,
+            finished: false,
+            created_at: t0,
+            updated_at: t0,
+            shape: AnnotationShape::Stroke {
+                kind: StrokeKind::Pen,
+                points: vec![(0.1, 0.1), (0.2, 0.2)],
+            },
+        });
+        assert!(!board.items[0].is_expired(t0 + Duration::from_secs(5)));
+        assert!(board.items[0].is_expired(t0 + UNFINISHED_STROKE_TIMEOUT));
+        assert!(board.prune(t0 + UNFINISHED_STROKE_TIMEOUT));
+        assert!(board.items.is_empty());
+
+        for uid in 1..=10i64 {
+            for id in 1..=40u32 {
+                enforce_author_cap(&mut board.items, uid);
+                board.items.push(AnnotationItem {
+                    id,
+                    author_uid: uid,
+                    color: 0,
+                    pinned: true,
+                    finished: true,
+                    created_at: t0,
+                    updated_at: t0,
+                    shape: AnnotationShape::Text { u: 0.5, v: 0.5, text: "x".into() },
+                });
+            }
+        }
+        assert_eq!(board.items.len(), MAX_ITEMS_PER_BOARD);
     }
 }

@@ -99,6 +99,10 @@ pub struct EncoderCap {
     /// Whether this encoder passed the hardware HEVC 4:4:4 (`rext`) probe.
     #[serde(default)]
     pub chroma_444: bool,
+    /// Label of the hardware backend that passed HEVC 4:4:4 (may differ from
+    /// `label` on hybrid GPUs, e.g. AMF for 4:2:0 and NVENC for 4:4:4).
+    #[serde(default)]
+    pub chroma_444_label: Option<SharedString>,
 }
 
 impl EncoderCap {
@@ -451,6 +455,7 @@ mod tests {
             label: label.into(),
             max_pixel_rate: 0,
             chroma_444: codec == VideoCodec::H265,
+            chroma_444_label: None,
         }
     }
 

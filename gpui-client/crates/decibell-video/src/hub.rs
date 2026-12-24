@@ -1299,13 +1299,17 @@ fn open_decoder(
             continue;
         }
         if backend.path() == DecodePath::Hardware && stream.target.wide_chroma() {
-            // A 4:2:2 / 4:4:4 stream or file: hardware decoders hand over 4:2:0 slots only, so
-            // software decodes it (preserving full-res 4:4:4 chroma for 4:4:4 streams).
-            // Given up for this stream only: the decoder still takes the codec's 4:2:0 streams.
-            let reason = "4:2:2 and 4:4:4 pictures are decoded in software (the hardware decoders hand over 4:2:0 only)";
-            gave_up(hub, stream, decoding, backend, reason.into());
-            last_reason = Some(format!("{}: {reason}", backend.label()));
-            continue;
+            // Only try hardware backends that implement a GPU 4:4:4 unpack path on this GPU
+            // (e.g. Windows D3D11VA AYUV or Linux NVDEC YUV444P). Backends without 4:4:4
+            // support skip silently so software decodes without firing `BackendFailed` or
+            // poisoning 4:2:0 `Selector::skip`.
+            if !hub.backend.supports_wide_chroma(backend, codec) {
+                continue;
+            }
+            if let Some(reason) = hub.selector.skipped_wide(codec, backend) {
+                last_reason = Some(format!("{}: {reason}", backend.label()));
+                continue;
+            }
         }
         if let Some(reason) = hub.selector.skipped(codec, backend) {
             last_reason = Some(format!("{}: {reason}", backend.label()));
@@ -1341,7 +1345,9 @@ fn open_decoder(
             Err(error) if error.failure == Failure::DeviceLost => return Err(error),
             Err(error) => {
                 // A 10-bit or 4:4:4 stream's failure says nothing about the codec's 8-bit 4:2:0 streams.
-                if !stream.target.deep()
+                if stream.target.wide_chroma() && !stream.target.deep() {
+                    hub.selector.skip_wide(codec, backend, &error.message);
+                } else if !stream.target.deep()
                     && !stream.target.wide_chroma()
                     && hub.selector.skip(codec, backend, &error.message)
                 {
@@ -1411,12 +1417,16 @@ fn failed(
         (Failure::Decoder, Some(backend)) if backend.path() == DecodePath::Hardware => {
             stream.denied.fetch_or(1 << backend.index(), RELAXED);
             if pictures < FIRST_FRAMES
-                && !stream.target.deep()
-                && !stream.target.wide_chroma()
                 && let Some(codec) = codec
-                && hub.selector.skip(codec, backend, &error.message)
             {
-                hub.probed_answer_is_stale();
+                if stream.target.wide_chroma() && !stream.target.deep() {
+                    hub.selector.skip_wide(codec, backend, &error.message);
+                } else if !stream.target.deep()
+                    && !stream.target.wide_chroma()
+                    && hub.selector.skip(codec, backend, &error.message)
+                {
+                    hub.probed_answer_is_stale();
+                }
             }
             gave_up(hub, stream, decoding, backend, error.message);
         }

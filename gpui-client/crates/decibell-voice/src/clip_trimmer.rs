@@ -31,7 +31,7 @@ use decibell_ui::{
 use decibell_video::{Fit, VideoHub, VideoView};
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, App, ClickEvent, Context, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Render, SharedString, Task, Window, div, prelude::*, px,
 };
 
@@ -39,6 +39,73 @@ use gpui::{
 const MIN_SELECTION_MS: u64 = 500;
 /// Width of each draggable trim handle pill.
 const HANDLE_W: f32 = 12.;
+
+/// Isolated 10 Hz timecode display so 30 Hz playhead ticks never re-render the full modal.
+struct PlayheadTimecode {
+    playhead_ms: u64,
+    duration_ms: u64,
+    last_tenth: u64,
+}
+
+impl PlayheadTimecode {
+    fn set(&mut self, playhead_ms: u64, duration_ms: u64, cx: &mut Context<Self>) {
+        let tenth = playhead_ms / 100;
+        let changed = tenth != self.last_tenth || duration_ms != self.duration_ms;
+        self.playhead_ms = playhead_ms;
+        self.duration_ms = duration_ms;
+        self.last_tenth = tenth;
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for PlayheadTimecode {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        Label::new(SharedString::from(format!(
+            "{} / {}",
+            clip_actions::format_clip_duration(self.playhead_ms),
+            clip_actions::format_clip_duration(self.duration_ms.max(1)),
+        )))
+        .font(FontRole::Mono)
+        .size(12.)
+        .color(theme.color_text_primary)
+    }
+}
+
+/// Isolated 30 Hz playhead needle overlay inside `#trimmer-timeline`.
+struct PlayheadNeedle {
+    playhead_ms: u64,
+    duration_ms: u64,
+}
+
+impl PlayheadNeedle {
+    fn set(&mut self, playhead_ms: u64, duration_ms: u64, cx: &mut Context<Self>) {
+        if self.playhead_ms != playhead_ms || self.duration_ms != duration_ms {
+            self.playhead_ms = playhead_ms;
+            self.duration_ms = duration_ms;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for PlayheadNeedle {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let dur_ms = self.duration_ms.max(1);
+        let play_pct = (self.playhead_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+        div().absolute().inset_0().child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui::relative(play_pct))
+                .w(px(2.))
+                .bg(gpui::white())
+                .shadow_sm(),
+        )
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
@@ -75,6 +142,8 @@ pub struct ClipTrimmerOverlay {
     start_ms: u64,
     end_ms: u64,
     playhead_ms: u64,
+    playhead_time: Entity<PlayheadTimecode>,
+    playhead_needle: Entity<PlayheadNeedle>,
     loop_range: bool,
     volume: f32,
     preview_muted: bool,
@@ -99,11 +168,26 @@ pub struct ClipTrimmerOverlay {
     _watch: Watch,
 }
 
+impl Drop for ClipTrimmerOverlay {
+    fn drop(&mut self) {
+        self.teardown_players();
+    }
+}
+
 impl ClipTrimmerOverlay {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         watch.store(&model.overlays, cx);
+        let playhead_time = cx.new(|_| PlayheadTimecode {
+            playhead_ms: 0,
+            duration_ms: 1,
+            last_tenth: 0,
+        });
+        let playhead_needle = cx.new(|_| PlayheadNeedle {
+            playhead_ms: 0,
+            duration_ms: 1,
+        });
         Self {
             active_clip_id: None,
             clip: None,
@@ -117,6 +201,8 @@ impl ClipTrimmerOverlay {
             start_ms: 0,
             end_ms: 0,
             playhead_ms: 0,
+            playhead_time,
+            playhead_needle,
             loop_range: true,
             volume: 1.0,
             preview_muted: false,
@@ -170,8 +256,9 @@ impl ClipTrimmerOverlay {
         };
 
         self.start_ms = 0;
-        self.end_ms = info.duration_ms.max(MIN_SELECTION_MS);
+        self.end_ms = info.duration_ms;
         self.playhead_ms = 0;
+        self.sync_playhead_views(0, info.duration_ms, cx);
         self.include_stream_audio = info.has_stream_audio;
         self.include_voice = info.include_voice_default;
         self.muted_speakers.clear();
@@ -179,8 +266,22 @@ impl ClipTrimmerOverlay {
         self.preview_mix_rendering = false;
         self.export_tracks = model.settings.read(cx).get().clips.export_tracks;
         self.refresh_share_channels(cx);
+        let needs_dual_preview = info.export_tracks == ClipExportTracks::Dual
+            && info.has_stream_audio
+            && info.include_voice_default
+            && info.speakers.iter().any(|s| !s.opted_out);
         self.open_video_player(&info, cx);
         self.clip = Some(info);
+        if needs_dual_preview {
+            self.rebuild_custom_audio_preview(cx);
+        }
+    }
+
+    fn sync_playhead_views(&self, playhead_ms: u64, duration_ms: u64, cx: &mut App) {
+        self.playhead_time
+            .update(cx, |v, cx| v.set(playhead_ms, duration_ms, cx));
+        self.playhead_needle
+            .update(cx, |v, cx| v.set(playhead_ms, duration_ms, cx));
     }
 
     fn teardown_players(&mut self) {
@@ -251,12 +352,15 @@ impl ClipTrimmerOverlay {
                             else {
                                 return false;
                             };
+                            let dur_ms = this.clip.as_ref().map_or(1, |c| c.duration_ms);
                             if this.dragging.is_none() {
                                 this.playhead_ms = pos_ms;
+                                this.sync_playhead_views(pos_ms, dur_ms, cx);
                             }
+                            let mut state_changed = false;
                             if playing && pos_ms >= this.end_ms && this.end_ms > this.start_ms {
                                 if this.loop_range {
-                                    this.seek_all(this.start_ms);
+                                    this.seek_all(this.start_ms, cx);
                                 } else {
                                     if let Some(p) = this.player.as_ref() {
                                         p.pause();
@@ -264,9 +368,12 @@ impl ClipTrimmerOverlay {
                                     if let Some(a) = this.preview_audio.as_ref() {
                                         a.pause();
                                     }
+                                    state_changed = true;
                                 }
                             }
-                            cx.notify();
+                            if state_changed {
+                                cx.notify();
+                            }
                             this.player.as_ref().is_some_and(Player::is_playing)
                         })
                         .unwrap_or(false);
@@ -283,10 +390,11 @@ impl ClipTrimmerOverlay {
         }
     }
 
-    fn seek_all(&mut self, ms: u64) {
+    fn seek_all(&mut self, ms: u64, cx: &mut App) {
         let dur = self.clip.as_ref().map_or(0, |c| c.duration_ms);
         let clamped = ms.min(dur);
         self.playhead_ms = clamped;
+        self.sync_playhead_views(clamped, dur, cx);
         let us = (clamped as i64).saturating_mul(1000);
         if let Some(p) = self.player.as_ref() {
             p.seek(us);
@@ -304,8 +412,9 @@ impl ClipTrimmerOverlay {
                 a.pause();
             }
         } else {
-            if self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms {
-                self.seek_all(self.start_ms);
+            let ended = matches!(player.status().phase, Phase::Ended);
+            if ended || self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms {
+                self.seek_all(self.start_ms, cx);
             }
             if let Some(p) = self.player.as_ref() {
                 p.play();
@@ -365,6 +474,9 @@ impl ClipTrimmerOverlay {
                 }
                 this.preview_mix_rendering = false;
                 if let Ok(wav_path) = res {
+                    // Drop the previous audio player before deleting its WAV so Windows releases
+                    // the open file handle first.
+                    this.preview_audio = None;
                     if let Some(old) = this.preview_wav_path.replace(wav_path.clone()) {
                         let _ = std::fs::remove_file(old);
                     }
@@ -439,7 +551,8 @@ impl ClipTrimmerOverlay {
         if clip.duration_ms == 0 {
             return clip.file_size_bytes;
         }
-        let span = self.end_ms.saturating_sub(self.start_ms).max(MIN_SELECTION_MS);
+        let min_span = MIN_SELECTION_MS.min(clip.duration_ms);
+        let span = self.end_ms.saturating_sub(self.start_ms).max(min_span);
         let ratio = (span as f64 / clip.duration_ms as f64).clamp(0.02, 1.0);
         (clip.file_size_bytes as f64 * ratio).round() as u64
     }
@@ -479,31 +592,32 @@ impl ClipTrimmerOverlay {
         };
 
         self.dragging = Some(target);
-        self.apply_drag_x(f32::from(event.position.x));
+        self.apply_drag_x(f32::from(event.position.x), cx);
         cx.notify();
     }
 
-    fn apply_drag_x(&mut self, x: f32) {
+    fn apply_drag_x(&mut self, x: f32, cx: &mut App) {
         let Some(target) = self.dragging else { return };
         let Some(clip) = self.clip.as_ref() else { return };
         let dur = clip.duration_ms;
+        let min_span = MIN_SELECTION_MS.min(dur);
         let ms = self.pointer_to_ms(x);
         match target {
             DragTarget::Start => {
-                let max_start = self.end_ms.saturating_sub(MIN_SELECTION_MS);
+                let max_start = self.end_ms.saturating_sub(min_span);
                 self.start_ms = ms.min(max_start);
-                self.seek_all(self.start_ms);
+                self.seek_all(self.start_ms, cx);
             }
             DragTarget::End => {
-                let min_end = (self.start_ms + MIN_SELECTION_MS).min(dur);
+                let min_end = (self.start_ms + min_span).min(dur);
                 self.end_ms = ms.clamp(min_end, dur);
                 if self.playhead_ms > self.end_ms {
-                    self.seek_all(self.end_ms.saturating_sub(100));
+                    self.seek_all(self.end_ms.saturating_sub(100), cx);
                 }
             }
             DragTarget::Playhead => {
                 let clamped = ms.clamp(self.start_ms, self.end_ms);
-                self.seek_all(clamped);
+                self.seek_all(clamped, cx);
             }
         }
     }
@@ -568,6 +682,12 @@ impl ClipTrimmerOverlay {
                             if target.max_attachment_bytes > 0
                                 && exported.file_size_bytes > target.max_attachment_bytes as u64
                             {
+                                let orphan = PathBuf::from(&exported.path);
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = std::fs::remove_file(orphan);
+                                    })
+                                    .detach();
                                 this.error_note = Some(SharedString::from(format!(
                                     "Exported clip ({}) exceeds this server's {} limit — trim it slightly shorter.",
                                     clip_actions::format_clip_size(exported.file_size_bytes),
@@ -604,8 +724,40 @@ impl ClipTrimmerOverlay {
                                 clip_actions::format_clip_size(exported.file_size_bytes),
                             )));
                             if overwrite {
-                                if let Some(ref info) = this.clip.clone() {
+                                // Clear any stale custom audio preview and refresh modal state from
+                                // the newly overwritten clip metadata.
+                                this._preview_mix_task = None;
+                                this.preview_audio = None;
+                                this.preview_mix_dirty = false;
+                                this.preview_mix_rendering = false;
+                                if let Some(old_wav) = this.preview_wav_path.take() {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let _ = std::fs::remove_file(old_wav);
+                                        })
+                                        .detach();
+                                }
+                                if let Some(updated) = exported.updated_clip {
+                                    this.start_ms = 0;
+                                    this.end_ms = updated.duration_ms;
+                                    this.playhead_ms = 0;
+                                    this.sync_playhead_views(0, updated.duration_ms, cx);
+                                    this.include_stream_audio = updated.has_stream_audio;
+                                    this.include_voice = updated.include_voice_default;
+                                    this.muted_speakers.clear();
+                                    let needs_dual = updated.export_tracks == ClipExportTracks::Dual
+                                        && updated.has_stream_audio
+                                        && updated.include_voice_default
+                                        && updated.speakers.iter().any(|s| !s.opted_out);
+                                    this.open_video_player(&updated, cx);
+                                    this.clip = Some(updated);
+                                    this.apply_audio_routing();
+                                    if needs_dual {
+                                        this.rebuild_custom_audio_preview(cx);
+                                    }
+                                } else if let Some(ref info) = this.clip.clone() {
                                     this.open_video_player(info, cx);
+                                    this.apply_audio_routing();
                                 }
                             }
                             toasts.update(cx, |t, cx| {
@@ -915,16 +1067,7 @@ impl Render for ClipTrimmerOverlay {
                                     .color(theme.color_text_secondary),
                                 ),
                         )
-                        .child(
-                            Label::new(SharedString::from(format!(
-                                "{} / {}",
-                                clip_actions::format_clip_duration(self.playhead_ms),
-                                clip_actions::format_clip_duration(dur_ms),
-                            )))
-                            .font(FontRole::Mono)
-                            .size(12.)
-                            .color(theme.color_text_primary),
-                        ),
+                        .child(self.playhead_time.clone()),
                 )
                 .child(
                     div()
@@ -1004,8 +1147,8 @@ impl Render for ClipTrimmerOverlay {
                                 .size(ButtonSize::Sm)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_ms = 0;
-                                    this.end_ms = dur_ms;
-                                    this.seek_all(0);
+                                    this.end_ms = clip.duration_ms;
+                                    this.seek_all(0, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -1014,7 +1157,6 @@ impl Render for ClipTrimmerOverlay {
             // ── Interactive Dual-Handle Timeline ─────────────────────────────────────────────
             let start_pct = (self.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
             let end_pct = (self.end_ms as f32 / dur_ms as f32).clamp(start_pct, 1.0);
-            let play_pct = (self.playhead_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
 
             // Keyframe tick markers
             let keyframe_ticks = clip.keyframe_ms.iter().enumerate().map(|(i, &kf_ms)| {
@@ -1078,11 +1220,19 @@ impl Render for ClipTrimmerOverlay {
                 )
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                     if this.dragging.is_some() {
-                        this.apply_drag_x(f32::from(ev.position.x));
+                        this.apply_drag_x(f32::from(ev.position.x), cx);
                         cx.notify();
                     }
                 }))
                 .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        if this.dragging.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, cx| {
                         if this.dragging.take().is_some() {
@@ -1156,17 +1306,8 @@ impl Render for ClipTrimmerOverlay {
                         .justify_center()
                         .child(div().w(px(2.)).h(px(18.)).rounded_full().bg(theme.color_on_accent)),
                 )
-                // Playhead needle
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(gpui::relative(play_pct))
-                        .w(px(2.))
-                        .bg(gpui::white())
-                        .shadow_sm(),
-                );
+                // Isolated 30 Hz playhead needle
+                .child(self.playhead_needle.clone());
 
             // ── Per-Speaker Audio Mixer Panel ────────────────────────────────────────────────
             let mut speaker_chips: Vec<AnyElement> = Vec::new();

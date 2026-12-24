@@ -45,16 +45,16 @@ pub struct PluginCallKeys {
 
 /// Sealed TCP `CallSignal::PLUGIN_DATA` cipher state for an active DM call.
 pub struct PluginCallCrypto {
-    tx_key: [u8; KEY_LEN],
-    rx_key: [u8; KEY_LEN],
+    tx_cipher: Aes256Gcm,
+    rx_cipher: Aes256Gcm,
     rx_replay: Mutex<ReplayWindow>,
 }
 
 impl PluginCallCrypto {
     pub fn new(keys: PluginCallKeys) -> Self {
         Self {
-            tx_key: keys.tx_key,
-            rx_key: keys.rx_key,
+            tx_cipher: Aes256Gcm::new_from_slice(&keys.tx_key).expect("32-byte AES-256-GCM key"),
+            rx_cipher: Aes256Gcm::new_from_slice(&keys.rx_key).expect("32-byte AES-256-GCM key"),
             rx_replay: Mutex::new(ReplayWindow::new()),
         }
     }
@@ -64,9 +64,9 @@ impl PluginCallCrypto {
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(&self.tx_key).ok()?;
         let aad = plugin_data_aad(from_uid, seq);
-        let ct = cipher
+        let ct = self
+            .tx_cipher
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(8 + ct.len());
@@ -87,9 +87,9 @@ impl PluginCallCrypto {
         }
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(&self.rx_key).ok()?;
         let aad = plugin_data_aad(from_uid, seq);
-        let plain = cipher
+        let plain = self
+            .rx_cipher
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad })
             .ok()?;
         if !self.rx_replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
@@ -98,8 +98,7 @@ impl PluginCallCrypto {
         Some(plain)
     }
 
-    /// Seal a DM call `CallSignal::ANNOTATION` payload, domain-separated via
-    /// `annotation_aad` from `PLUGIN_DATA`.
+    /// Seal a DM call annotation payload, domain-separated via `annotation_aad` from `PLUGIN_DATA`.
     pub fn seal_annotation(
         &self,
         from_uid: i64,
@@ -111,9 +110,9 @@ impl PluginCallCrypto {
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(&self.tx_key).ok()?;
         let aad = super::frame_crypto::annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let ct = cipher
+        let ct = self
+            .tx_cipher
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(8 + ct.len());
@@ -122,7 +121,7 @@ impl PluginCallCrypto {
         Some(out)
     }
 
-    /// Open a sealed DM call `CallSignal::ANNOTATION` payload from the call peer.
+    /// Open a sealed DM call annotation payload from the call peer.
     pub fn open_annotation(
         &self,
         from_uid: i64,
@@ -140,9 +139,9 @@ impl PluginCallCrypto {
         }
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(&self.rx_key).ok()?;
         let aad = super::frame_crypto::annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let plain = cipher
+        let plain = self
+            .rx_cipher
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad })
             .ok()?;
         if !self.rx_replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {

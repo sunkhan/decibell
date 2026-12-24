@@ -80,8 +80,11 @@ pub(crate) fn forced_by_environment() -> Option<Order> {
 
 #[derive(Default)]
 pub(crate) struct Selector {
-    /// Why a decoder is not tried for a codec any more, by `[codec][backend]`.
+    /// Why a decoder is not tried for a 4:2:0 codec any more, by `[codec][backend]`.
     skipped: Mutex<[[Option<Arc<str>>; DecodeBackend::ALL.len()]; Codec::EVERY.len()]>,
+    /// Why a hardware decoder is not tried for a 4:4:4 / wide-chroma stream any more,
+    /// kept completely independent of 4:2:0 `skipped`.
+    skipped_wide: Mutex<[[Option<Arc<str>>; DecodeBackend::ALL.len()]; Codec::EVERY.len()]>,
     forced: Mutex<Option<Order>>,
 }
 
@@ -89,6 +92,7 @@ impl Selector {
     pub fn new(forced: Option<Order>) -> Self {
         Self {
             skipped: Mutex::default(),
+            skipped_wide: Mutex::default(),
             forced: Mutex::new(forced),
         }
     }
@@ -127,6 +131,28 @@ impl Selector {
         self.skipped.lock()[codec.index()][backend.index()].clone()
     }
 
+    /// Records that `backend` does not decode 4:4:4 / wide-chroma `codec` on this GPU.
+    /// Kept separate from [`Self::skip`] so 4:2:0 hardware decode is never affected.
+    pub fn skip_wide(&self, codec: Codec, backend: DecodeBackend, reason: &str) -> bool {
+        let mut skipped = self.skipped_wide.lock();
+        let entry = &mut skipped[codec.index()][backend.index()];
+        if entry.is_some() {
+            return false;
+        }
+        *entry = Some(reason.into());
+        drop(skipped);
+        log::info!(
+            "video: {} 4:4:4 decode with {} is unavailable here (using software for 4:4:4): {reason}",
+            codec.label(),
+            backend.label(),
+        );
+        true
+    }
+
+    pub fn skipped_wide(&self, codec: Codec, backend: DecodeBackend) -> Option<Arc<str>> {
+        self.skipped_wide.lock()[codec.index()][backend.index()].clone()
+    }
+
     /// Every decoder given up on this session, with the reason.
     pub fn report(&self) -> Vec<SkippedBackend> {
         let skipped = self.skipped.lock();
@@ -148,6 +174,7 @@ impl Selector {
     /// Forgets every failure (tests; a new GPU).
     pub fn forget(&self) {
         *self.skipped.lock() = Default::default();
+        *self.skipped_wide.lock() = Default::default();
     }
 }
 
@@ -191,6 +218,22 @@ mod tests {
         );
         selector.forget();
         assert!(selector.report().is_empty());
+    }
+
+    #[test]
+    fn wide_chroma_skip_does_not_poison_420_skip() {
+        let selector = Selector::default();
+        assert!(selector.skip_wide(Codec::Hevc, DecodeBackend::D3d11va, "no AYUV"));
+        assert!(!selector.skip_wide(Codec::Hevc, DecodeBackend::D3d11va, "again"));
+        assert!(selector.skipped(Codec::Hevc, DecodeBackend::D3d11va).is_none());
+        assert_eq!(
+            selector
+                .skipped_wide(Codec::Hevc, DecodeBackend::D3d11va)
+                .as_deref(),
+            Some("no AYUV")
+        );
+        selector.forget();
+        assert!(selector.skipped_wide(Codec::Hevc, DecodeBackend::D3d11va).is_none());
     }
 
     #[test]

@@ -16,10 +16,12 @@ use std::sync::atomic::Ordering;
 
 use gpui_windows::windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use gpui_windows::windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
+    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use gpui_windows::windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
@@ -51,12 +53,21 @@ impl Drop for LivePlanes {
 
 /// What a slot is made of.
 pub(crate) enum SlotTextures {
-    /// One `NV12` texture of even size.
+    /// One `NV12` texture of even size (4:2:0 D3D11VA).
     Nv12(ID3D11Texture2D),
-    /// Luma (`R8`, picture size) and chroma (`R8G8`, half size, rounded up).
+    /// Luma (`R8`, picture size) and chroma (`R8G8`, half or full size) for CPU upload.
     Planes {
         luma: ID3D11Texture2D,
         chroma: ID3D11Texture2D,
+    },
+    /// Full-resolution 4:4:4 luma (`R8`) and chroma (`R8G8`) textures with pre-created
+    /// UAVs for GPU-side `AYUV` compute unpack (zero CPU readback / upload).
+    Unpack444 {
+        luma: ID3D11Texture2D,
+        #[allow(dead_code)]
+        chroma: ID3D11Texture2D,
+        luma_uav: ID3D11UnorderedAccessView,
+        chroma_uav: ID3D11UnorderedAccessView,
     },
 }
 
@@ -126,6 +137,30 @@ fn view(
     }
     .map_err(|error| d3d_error(device, "CreateShaderResourceView", error))?;
     view.ok_or_else(|| DecodeError::decoder("CreateShaderResourceView returned no view"))
+}
+
+/// An unordered access view of `texture` for GPU compute writes (`R8_UNORM` or `R8G8_UNORM`).
+fn uav_view(
+    device: &GpuDevice,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> DecodeResult<ID3D11UnorderedAccessView> {
+    let desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+        },
+    };
+    let mut uav = None;
+    // Safety: a valid description and out pointer; the device is free-threaded.
+    unsafe {
+        device
+            .device()
+            .CreateUnorderedAccessView(texture, Some(&desc), Some(&mut uav))
+    }
+    .map_err(|error| d3d_error(device, "CreateUnorderedAccessView", error))?;
+    uav.ok_or_else(|| DecodeError::decoder("CreateUnorderedAccessView returned no view"))
 }
 
 /// A stream's slots for one picture size.
@@ -240,6 +275,99 @@ impl SlotRing {
         })
     }
 
+    /// Creates full-resolution 4:4:4 slots (`R8_UNORM` + `R8G8_UNORM`) bound as both SRV
+    /// (for GPUI sampling) and UAV (for the D3D11VA `AYUV` compute unpack shader).
+    pub fn new_unpack_444(
+        device: &Arc<GpuDevice>,
+        width: u32,
+        height: u32,
+        color: SurfaceColor,
+    ) -> DecodeResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(DecodeError::decoder("the decoder returned an empty picture"));
+        }
+        let bind = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS).0 as u32;
+        let mut slots = Vec::with_capacity(SLOT_COUNT);
+        for _ in 0..SLOT_COUNT {
+            let luma_tex = texture(
+                device,
+                DXGI_FORMAT_R8_UNORM,
+                width,
+                height,
+                D3D11_USAGE_DEFAULT,
+                bind,
+                0,
+            )?;
+            let chroma_tex = texture(
+                device,
+                DXGI_FORMAT_R8G8_UNORM,
+                width,
+                height,
+                D3D11_USAGE_DEFAULT,
+                bind,
+                0,
+            )?;
+            let luma = view(device, &luma_tex, DXGI_FORMAT_R8_UNORM)?;
+            let chroma = view(device, &chroma_tex, DXGI_FORMAT_R8G8_UNORM)?;
+            let luma_uav = uav_view(device, &luma_tex, DXGI_FORMAT_R8_UNORM)?;
+            let chroma_uav = uav_view(device, &chroma_tex, DXGI_FORMAT_R8G8_UNORM)?;
+            slots.push(Slot {
+                frame: Arc::new(D3d11SurfaceFrame {
+                    planes: Arc::new(D3d11SurfacePlanes {
+                        luma,
+                        chroma,
+                        size: (width, height),
+                        texture_size: (width, height),
+                    }),
+                    color,
+                    device: device.device().clone(),
+                    in_use: Some(Box::new(LivePlanes::new())),
+                }),
+                textures: SlotTextures::Unpack444 {
+                    luma: luma_tex,
+                    chroma: chroma_tex,
+                    luma_uav,
+                    chroma_uav,
+                },
+            });
+        }
+        Ok(Self {
+            size: (width, height),
+            chroma_full: true,
+            slots,
+            device: device.clone(),
+        })
+    }
+
+    /// Number of slots in this ring.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Borrow all slots (used by Windows NVDEC to register their D3D11 textures with CUDA once).
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// A slot nobody but us refers to, carrying `color`, together with its index.
+    pub fn free_indexed(&mut self, color: SurfaceColor) -> Option<(usize, &Slot)> {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.frame) == 1)?;
+        let slot = &mut self.slots[index];
+        if slot.frame.color != color {
+            let planes = slot.frame.planes.clone();
+            slot.frame = Arc::new(D3d11SurfaceFrame {
+                planes,
+                color,
+                device: self.device.device().clone(),
+                in_use: Some(Box::new(LivePlanes::new())),
+            });
+        }
+        Some((index, &self.slots[index]))
+    }
+
     /// A slot nobody but us refers to, carrying `color`. `None`: the renderer holds them all.
     pub fn free(&mut self, color: SurfaceColor) -> Option<&Slot> {
         let slot = self
@@ -275,7 +403,9 @@ pub(crate) fn read_luma_row(
     // An `NV12` copy region must be even on both axes: the two rows the wanted one is in.
     let (source, format, top, rows, copy_width) = match &slot.textures {
         SlotTextures::Nv12(texture) => (texture, DXGI_FORMAT_NV12, row & !1, 2, even(width)),
-        SlotTextures::Planes { luma, .. } => (luma, DXGI_FORMAT_R8_UNORM, row, 1, width),
+        SlotTextures::Planes { luma, .. } | SlotTextures::Unpack444 { luma, .. } => {
+            (luma, DXGI_FORMAT_R8_UNORM, row, 1, width)
+        }
     };
     let staging = texture(
         device,

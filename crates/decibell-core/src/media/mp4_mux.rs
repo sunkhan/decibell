@@ -13,6 +13,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// MPEG standard 90 kHz video clock (exact for 5, 15, 24, 25, 30, 60, 120 fps).
 pub const VIDEO_TIMESCALE: u32 = 90_000;
@@ -58,16 +59,16 @@ impl ClipVideoCodec {
     }
 }
 
-/// One compressed video frame in Decibell's wire format (Annex B for H.264/HEVC,
-/// OBU temporal unit for AV1).
+/// One compressed video frame in Decibell's wire format (Annex B or HVCC for H.264/HEVC,
+/// OBU temporal unit for AV1). Uses `Arc<[u8]>` so clip snapshotting does zero byte copies.
 #[derive(Debug, Clone)]
 pub struct VideoInputFrame {
     /// Monotonic presentation timestamp in microseconds (relative to clip start or epoch).
     pub pts_us: i64,
     pub is_keyframe: bool,
-    pub data: Vec<u8>,
-    /// Optional out-of-band codec description bytes (parameter sets / sequence header).
-    pub description: Option<Vec<u8>>,
+    pub data: Arc<[u8]>,
+    /// Optional out-of-band codec description bytes (parameter sets / `hvcC` / `av1C` / sequence header).
+    pub description: Option<Arc<[u8]>>,
 }
 
 /// One Opus audio track (48 kHz stereo, 20 ms packets).
@@ -101,6 +102,38 @@ pub struct FormattedVideoSample {
     pub data: Vec<u8>,
 }
 
+/// Sample-table metadata for a video track (no compressed payload bytes held in RAM).
+#[derive(Debug, Clone)]
+pub struct VideoTrackMeta {
+    pub entry_tag: [u8; 4],
+    pub config_tag: [u8; 4],
+    pub config_payload: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub timescale: u32,
+    pub durations: Vec<u32>,
+    pub sizes: Vec<u32>,
+    pub is_key: Vec<bool>,
+}
+
+/// Metadata for a GOP-aligned trimmed video slice inside an existing MP4 file on disk.
+/// Allows streaming the selected byte ranges straight to a destination MP4 without loading
+/// hundreds of megabytes into RAM or doing per-sample syscalls.
+#[derive(Debug, Clone)]
+pub struct TrimmedVideoMeta {
+    pub meta: VideoTrackMeta,
+    /// Absolute file byte offset in the source MP4 for each selected sample.
+    pub sample_offsets: Vec<u64>,
+    /// Keyframe timestamps in milliseconds relative to `actual_start_us`.
+    pub keyframe_ms: Vec<u64>,
+    /// Actual snapped start offset in microseconds (at the chosen keyframe ≤ requested start).
+    pub actual_start_us: u64,
+    /// Actual end offset in microseconds.
+    pub actual_end_us: u64,
+    /// Total duration of the original source MP4 in microseconds.
+    pub source_duration_us: u64,
+}
+
 /// Result of reading a trimmed GOP-aligned video slice from an existing MP4 file.
 #[derive(Debug, Clone)]
 pub struct TrimmedVideoSlice {
@@ -113,8 +146,9 @@ pub struct TrimmedVideoSlice {
     pub source_duration_us: u64,
 }
 
-/// Convert raw wire-format video frames into an MP4-formatted video track and write a
-/// faststart MP4 file to `dest`.
+/// Stream raw wire-format video frames directly into a faststart MP4 file (`ftyp` + `moov` + `mdat`)
+/// in two passes (pass 1 computes exact formatted sample sizes with 0 payload allocations; pass 2
+/// writes formatted frames directly into a 256 KiB `BufWriter`).
 pub fn write_mp4(
     dest: &Path,
     codec: ClipVideoCodec,
@@ -123,8 +157,88 @@ pub fn write_mp4(
     frames: &[VideoInputFrame],
     audio_tracks: &[OpusAudioTrack],
 ) -> Result<u64, String> {
-    let video = format_video_track(codec, width, height, frames)?;
-    write_formatted_mp4(dest, &video, audio_tracks)
+    let first_key = frames
+        .iter()
+        .position(|f| f.is_keyframe)
+        .ok_or_else(|| "clip buffer contains no keyframe".to_string())?;
+    let slice = &frames[first_key..];
+    if slice.is_empty() {
+        return Err("clip buffer contains no frames after keyframe".into());
+    }
+
+    let config_payload = extract_codec_config(codec, slice)?;
+    let durations = compute_video_durations_ticks(slice);
+    let mut sizes = Vec::with_capacity(slice.len());
+    let mut is_key = Vec::with_capacity(slice.len());
+    for frame in slice {
+        let sz = formatted_frame_len(codec, &frame.data);
+        sizes.push(sz.min(u32::MAX as usize) as u32);
+        is_key.push(frame.is_keyframe);
+    }
+
+    let meta = VideoTrackMeta {
+        entry_tag: codec.sample_entry_tag(),
+        config_tag: codec.config_box_tag(),
+        config_payload,
+        width: width.clamp(16, u16::MAX as u32) as u16,
+        height: height.clamp(16, u16::MAX as u32) as u16,
+        timescale: VIDEO_TIMESCALE,
+        durations,
+        sizes,
+        is_key,
+    };
+
+    write_mp4_with_video_writer(dest, &meta, audio_tracks, |writer| {
+        for frame in slice {
+            write_formatted_frame(codec, &frame.data, writer)?;
+        }
+        Ok(())
+    })
+}
+
+/// Stream a GOP-aligned trimmed video slice from `source_path` directly into `dest` alongside
+/// `audio_tracks`, collapsing contiguous samples into large sequential reads/writes with a
+/// single 256 KiB buffer (0 MiB video RAM, minimal syscalls).
+pub fn write_trimmed_mp4(
+    source_path: &Path,
+    dest: &Path,
+    trimmed: &TrimmedVideoMeta,
+    audio_tracks: &[OpusAudioTrack],
+) -> Result<u64, String> {
+    let mut src = File::open(source_path)
+        .map_err(|e| format!("open source {}: {e}", source_path.display()))?;
+    let mut copy_buf = vec![0u8; 256 * 1024];
+
+    write_mp4_with_video_writer(dest, &trimmed.meta, audio_tracks, |writer| {
+        // Merge adjacent contiguous samples into single sequential byte ranges.
+        let mut idx = 0usize;
+        let total = trimmed.sample_offsets.len();
+        while idx < total {
+            let run_start = trimmed.sample_offsets[idx];
+            let mut run_len = trimmed.meta.sizes[idx] as u64;
+            idx += 1;
+            while idx < total && trimmed.sample_offsets[idx] == run_start + run_len {
+                run_len += trimmed.meta.sizes[idx] as u64;
+                idx += 1;
+            }
+            if run_len == 0 {
+                continue;
+            }
+            src.seek(SeekFrom::Start(run_start))
+                .map_err(|e| format!("seek source MP4: {e}"))?;
+            let mut remaining = run_len;
+            while remaining > 0 {
+                let want = (remaining as usize).min(copy_buf.len());
+                src.read_exact(&mut copy_buf[..want])
+                    .map_err(|e| format!("read source MP4: {e}"))?;
+                writer
+                    .write_all(&copy_buf[..want])
+                    .map_err(|e| format!("write trimmed video: {e}"))?;
+                remaining -= want as u64;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Write a pre-formatted video track + 0..N Opus audio tracks into a faststart MP4 file
@@ -134,20 +248,44 @@ pub fn write_formatted_mp4(
     video: &FormattedVideoTrack,
     audio_tracks: &[OpusAudioTrack],
 ) -> Result<u64, String> {
-    if video.samples.is_empty() {
+    let meta = VideoTrackMeta {
+        entry_tag: video.entry_tag,
+        config_tag: video.config_tag,
+        config_payload: video.config_payload.clone(),
+        width: video.width,
+        height: video.height,
+        timescale: video.timescale,
+        durations: video.samples.iter().map(|s| s.duration).collect(),
+        sizes: video.samples.iter().map(|s| s.data.len() as u32).collect(),
+        is_key: video.samples.iter().map(|s| s.is_keyframe).collect(),
+    };
+    write_mp4_with_video_writer(dest, &meta, audio_tracks, |writer| {
+        for s in &video.samples {
+            writer
+                .write_all(&s.data)
+                .map_err(|e| format!("write video sample: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+fn write_mp4_with_video_writer(
+    dest: &Path,
+    video: &VideoTrackMeta,
+    audio_tracks: &[OpusAudioTrack],
+    write_video: impl FnOnce(&mut io::BufWriter<&mut File>) -> Result<(), String>,
+) -> Result<u64, String> {
+    if video.sizes.is_empty() {
         return Err("cannot mux MP4 with zero video frames".into());
     }
     let ftyp = build_ftyp(video.entry_tag);
+    let active_audio: Vec<&OpusAudioTrack> =
+        audio_tracks.iter().filter(|t| !t.packets.is_empty()).collect();
 
-    // Prepare mdat payload layout: video samples concatenated, followed by each non-empty audio track.
-    // All samples in each track live in a single contiguous chunk (or small GOP chunks) so stco stays tiny.
-    let active_audio: Vec<&OpusAudioTrack> = audio_tracks.iter().filter(|t| !t.packets.is_empty()).collect();
-
-    // Compute relative offsets inside mdat payload (after the 8-byte mdat header).
     let mut mdat_len: u64 = 0;
     let video_chunk_rel = mdat_len;
-    for s in &video.samples {
-        mdat_len += s.data.len() as u64;
+    for &sz in &video.sizes {
+        mdat_len += sz as u64;
     }
     let mut audio_chunk_rels = Vec::with_capacity(active_audio.len());
     for track in &active_audio {
@@ -157,15 +295,10 @@ pub fn write_formatted_mp4(
         }
     }
 
-    // Use 64-bit mdat header if payload + 8 exceeds u32::MAX (defensive; clips are < 256 MiB).
     let mdat_header_len: u64 = if mdat_len + 8 <= u32::MAX as u64 { 8 } else { 16 };
-
-    // Pass 1: build moov with 0 base offset to discover exact moov size.
     let use_co64 = (ftyp.len() as u64) + 1_048_576 + mdat_header_len + mdat_len > u32::MAX as u64;
     let dummy_moov = build_moov(video, &active_audio, 0, video_chunk_rel, &audio_chunk_rels, use_co64);
     let mdat_data_start = ftyp.len() as u64 + dummy_moov.len() as u64 + mdat_header_len;
-
-    // Pass 2: build final moov with exact absolute chunk offsets (faststart!).
     let moov = build_moov(
         video,
         &active_audio,
@@ -192,9 +325,7 @@ pub fn write_formatted_mp4(
         writer.write_all(&total.to_be_bytes()).map_err(|e| format!("write mdat size64: {e}"))?;
     }
 
-    for s in &video.samples {
-        writer.write_all(&s.data).map_err(|e| format!("write video sample: {e}"))?;
-    }
+    write_video(&mut writer)?;
     for track in &active_audio {
         for pkt in &track.packets {
             writer.write_all(pkt).map_err(|e| format!("write audio packet: {e}"))?;
@@ -205,37 +336,23 @@ pub fn write_formatted_mp4(
     Ok(total_bytes)
 }
 
-/// Convert raw wire video frames (Annex B / OBU) into MP4 samples + codec configuration box.
-pub fn format_video_track(
-    codec: ClipVideoCodec,
-    width: u32,
-    height: u32,
-    frames: &[VideoInputFrame],
-) -> Result<FormattedVideoTrack, String> {
-    // Start at the first keyframe so the clip is always cleanly decodable.
-    let first_key = frames
-        .iter()
-        .position(|f| f.is_keyframe)
-        .ok_or_else(|| "clip buffer contains no keyframe".to_string())?;
-    let slice = &frames[first_key..];
-    if slice.is_empty() {
-        return Err("clip buffer contains no frames after keyframe".into());
-    }
-
-    let (config_payload, formatted_payloads) = match codec {
-        ClipVideoCodec::H264 => format_h264_frames(slice)?,
-        ClipVideoCodec::Hevc => format_hevc_frames(slice)?,
-        ClipVideoCodec::Av1 => format_av1_frames(slice)?,
-    };
-
-    // Compute per-frame durations in 90 kHz ticks from PTS differences.
+/// Compute per-frame durations in 90 kHz ticks cumulatively from absolute `pts_us`
+/// (zero cumulative rounding drift over long 120 fps clips, and no 2 s cap that would
+/// desync static desktop / 5 fps video from audio).
+fn compute_video_durations_ticks(slice: &[VideoInputFrame]) -> Vec<u32> {
+    let base_pts = slice[0].pts_us;
     let mut deltas_ticks: Vec<u32> = Vec::with_capacity(slice.len());
     let mut positive_deltas: Vec<u32> = Vec::with_capacity(slice.len());
-    for pair in slice.windows(2) {
-        let dt_us = (pair[1].pts_us - pair[0].pts_us).max(1_000) as u64;
-        // Cap single frame gap at 2 s so a brief network drop doesn't stretch forever.
-        let clamped_us = dt_us.min(2_000_000);
-        let ticks = ((clamped_us * VIDEO_TIMESCALE as u64) / 1_000_000).max(1) as u32;
+    let mut emitted_ticks: u64 = 0;
+
+    for i in 0..slice.len().saturating_sub(1) {
+        let rel_us = (slice[i + 1].pts_us - base_pts).max(0) as u64;
+        let target_ticks = (rel_us.saturating_mul(VIDEO_TIMESCALE as u64) + 500_000) / 1_000_000;
+        let ticks = target_ticks
+            .saturating_sub(emitted_ticks)
+            .max(1)
+            .min(u32::MAX as u64) as u32;
+        emitted_ticks += ticks as u64;
         deltas_ticks.push(ticks);
         positive_deltas.push(ticks);
     }
@@ -246,17 +363,38 @@ pub fn format_video_track(
         positive_deltas[positive_deltas.len() / 2]
     };
     deltas_ticks.push(fallback_delta);
+    deltas_ticks
+}
 
-    let samples = slice
+/// Convert raw wire video frames (Annex B / HVCC / OBU) into MP4 samples + codec configuration box.
+pub fn format_video_track(
+    codec: ClipVideoCodec,
+    width: u32,
+    height: u32,
+    frames: &[VideoInputFrame],
+) -> Result<FormattedVideoTrack, String> {
+    let first_key = frames
         .iter()
-        .zip(formatted_payloads)
-        .zip(deltas_ticks)
-        .map(|((f, data), duration)| FormattedVideoSample {
+        .position(|f| f.is_keyframe)
+        .ok_or_else(|| "clip buffer contains no keyframe".to_string())?;
+    let slice = &frames[first_key..];
+    if slice.is_empty() {
+        return Err("clip buffer contains no frames after keyframe".into());
+    }
+
+    let config_payload = extract_codec_config(codec, slice)?;
+    let deltas_ticks = compute_video_durations_ticks(slice);
+
+    let mut samples = Vec::with_capacity(slice.len());
+    for (f, duration) in slice.iter().zip(deltas_ticks) {
+        let mut data = Vec::with_capacity(formatted_frame_len(codec, &f.data));
+        write_formatted_frame(codec, &f.data, &mut data)?;
+        samples.push(FormattedVideoSample {
             duration,
             is_keyframe: f.is_keyframe,
             data,
-        })
-        .collect();
+        });
+    }
 
     Ok(FormattedVideoTrack {
         entry_tag: codec.sample_entry_tag(),
@@ -312,14 +450,314 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-fn format_h264_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+/// Whether `data` begins with an Annex B start code (`00 00 01` or `00 00 00 01`).
+fn is_annex_b(data: &[u8]) -> bool {
+    (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+        || (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+}
+
+/// Split 4-byte big-endian length-prefixed AVCC/HVCC NAL units.
+fn split_length_prefixed_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len == 0 || pos.checked_add(len).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        nals.push(&data[pos..pos + len]);
+        pos += len;
+    }
+    nals
+}
+
+/// Split a frame or description buffer into NAL units, auto-detecting Annex B vs 4-byte
+/// length-prefixed HVCC/AVCC framing.
+fn split_nals_auto(data: &[u8]) -> Vec<&[u8]> {
+    if is_annex_b(data) {
+        split_annex_b_nals(data)
+    } else {
+        let lp = split_length_prefixed_nals(data);
+        if !lp.is_empty() {
+            lp
+        } else {
+            split_annex_b_nals(data)
+        }
+    }
+}
+
+/// Whether `desc` is an already-serialized ISO/IEC 14496-15 `hvcC` configuration record
+/// (as emitted by Linux `encoder_linux.rs::build_hevc_hvcc`).
+fn is_iso_hvcc(desc: &[u8]) -> bool {
+    desc.len() >= 23 && desc[0] == 1 && !is_annex_b(desc)
+}
+
+/// Whether `desc` is an already-serialized AV1-ISOBMFF `av1C` configuration record
+/// (marker=1, version=1 -> `0x81`, followed by at least 3 header bytes + configOBUs).
+fn is_iso_av1c(desc: &[u8]) -> bool {
+    desc.len() >= 4 && desc[0] == 0x81
+}
+
+/// Minimal MSB-first bit reader for parsing HEVC SPS RBSP `chroma_format_idc`.
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos / 8;
+        let bit_idx = 7 - (self.bit_pos % 8);
+        let b = *self.data.get(byte_idx)?;
+        self.bit_pos += 1;
+        Some(((b >> bit_idx) & 1) as u32)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.read_bit()?;
+        }
+        Some(v)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        let next = self.bit_pos.checked_add(n)?;
+        if next > self.data.len() * 8 {
+            return None;
+        }
+        self.bit_pos = next;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0usize;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        Some((1u32 << leading_zeros) - 1 + suffix)
+    }
+}
+
+/// Parse `chroma_format_idc` (`0..=3`: 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4) from an unescaped
+/// HEVC SPS RBSP (`nal_header` + `seq_parameter_set_rbsp`, ITU-T H.265 §7.3.2.2.1).
+fn parse_hevc_sps_chroma_format(rbsp: &[u8]) -> Option<u8> {
+    // Skip 2-byte NAL unit header.
+    let mut br = BitReader::new(rbsp.get(2..)?);
+    let _vps_id = br.read_bits(4)?;
+    let max_sub_layers_minus1 = br.read_bits(3)? as usize;
+    let _temporal_id_nesting_flag = br.read_bit()?;
+    // profile_tier_level(1, max_sub_layers_minus1):
+    // general_profile_space(2) + tier(1) + profile_idc(5) + compat(32) + constraint(48) + level_idc(8) = 96 bits.
+    br.skip_bits(96)?;
+    let mut sub_profile_present = [false; 8];
+    let mut sub_level_present = [false; 8];
+    for i in 0..max_sub_layers_minus1.min(8) {
+        sub_profile_present[i] = br.read_bit()? != 0;
+        sub_level_present[i] = br.read_bit()? != 0;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            br.skip_bits(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_minus1.min(8) {
+        if sub_profile_present[i] {
+            br.skip_bits(88)?;
+        }
+        if sub_level_present[i] {
+            br.skip_bits(8)?;
+        }
+    }
+    let _sps_id = br.read_ue()?;
+    let chroma_format_idc = br.read_ue()?;
+    (chroma_format_idc <= 3).then_some(chroma_format_idc as u8)
+}
+
+fn extract_codec_config(codec: ClipVideoCodec, frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
+    match codec {
+        ClipVideoCodec::H264 => extract_h264_avcc(frames),
+        ClipVideoCodec::Hevc => extract_hevc_hvcc(frames),
+        ClipVideoCodec::Av1 => extract_av1_av1c(frames),
+    }
+}
+
+fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8]) -> usize {
+    match codec {
+        ClipVideoCodec::H264 => {
+            let mut total = 0usize;
+            for nal in split_nals_auto(data) {
+                let nal_type = nal[0] & 0x1F;
+                if matches!(nal_type, 7 | 8 | 9) {
+                    continue;
+                }
+                total += 4 + nal.len();
+            }
+            total
+        }
+        ClipVideoCodec::Hevc => {
+            let mut total = 0usize;
+            for nal in split_nals_auto(data) {
+                if nal.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nal[0] >> 1) & 0x3F;
+                if matches!(nal_type, 32 | 33 | 34 | 35) {
+                    continue;
+                }
+                total += 4 + nal.len();
+            }
+            total
+        }
+        ClipVideoCodec::Av1 => {
+            let obus = parse_av1_obus(data);
+            if obus.is_empty() {
+                data.len()
+            } else {
+                obus.into_iter().filter(|(ty, _, _)| *ty != 2).map(|(_, full, _)| full.len()).sum()
+            }
+        }
+    }
+}
+
+fn write_formatted_frame(
+    codec: ClipVideoCodec,
+    data: &[u8],
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    match codec {
+        ClipVideoCodec::H264 => {
+            for nal in split_nals_auto(data) {
+                let nal_type = nal[0] & 0x1F;
+                if matches!(nal_type, 7 | 8 | 9) {
+                    continue;
+                }
+                writer
+                    .write_all(&(nal.len() as u32).to_be_bytes())
+                    .map_err(|e| format!("write h264 nal len: {e}"))?;
+                writer
+                    .write_all(nal)
+                    .map_err(|e| format!("write h264 nal: {e}"))?;
+            }
+            Ok(())
+        }
+        ClipVideoCodec::Hevc => {
+            for nal in split_nals_auto(data) {
+                if nal.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nal[0] >> 1) & 0x3F;
+                if matches!(nal_type, 32 | 33 | 34 | 35) {
+                    continue;
+                }
+                writer
+                    .write_all(&(nal.len() as u32).to_be_bytes())
+                    .map_err(|e| format!("write hevc nal len: {e}"))?;
+                writer
+                    .write_all(nal)
+                    .map_err(|e| format!("write hevc nal: {e}"))?;
+            }
+            Ok(())
+        }
+        ClipVideoCodec::Av1 => {
+            let obus = parse_av1_obus(data);
+            if obus.is_empty() {
+                writer.write_all(data).map_err(|e| format!("write av1 frame: {e}"))?;
+            } else {
+                for (ty, full, _) in obus {
+                    if ty != 2 {
+                        writer.write_all(full).map_err(|e| format!("write av1 obu: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Extract a compact parameter-set fingerprint from a keyframe so `StreamBuffer` can detect
+/// mid-stream resolution or encoder-reopen parameter-set changes without full parsing.
+pub fn keyframe_param_fingerprint(
+    codec: ClipVideoCodec,
+    data: &[u8],
+    description: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    match codec {
+        ClipVideoCodec::H264 => {
+            let mut out = Vec::new();
+            if let Some(d) = description {
+                for nal in split_nals_auto(d) {
+                    if matches!(nal[0] & 0x1F, 7 | 8) {
+                        out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                        out.extend_from_slice(nal);
+                    }
+                }
+            }
+            if out.is_empty() {
+                for nal in split_nals_auto(data) {
+                    if matches!(nal[0] & 0x1F, 7 | 8) {
+                        out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                        out.extend_from_slice(nal);
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        ClipVideoCodec::Hevc => {
+            if let Some(d) = description.filter(|d| is_iso_hvcc(d)) {
+                return Some(d.to_vec());
+            }
+            let mut out = Vec::new();
+            let scan = |buf: &[u8], dst: &mut Vec<u8>| {
+                for nal in split_nals_auto(buf) {
+                    if nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 32 | 33 | 34) {
+                        dst.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                        dst.extend_from_slice(nal);
+                    }
+                }
+            };
+            if let Some(d) = description {
+                scan(d, &mut out);
+            }
+            if out.is_empty() {
+                scan(data, &mut out);
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        ClipVideoCodec::Av1 => {
+            if let Some(d) = description.filter(|d| is_iso_av1c(d)) {
+                return Some(d.to_vec());
+            }
+            for (ty, full, _) in parse_av1_obus(data) {
+                if ty == 1 {
+                    return Some(full.to_vec());
+                }
+            }
+            None
+        }
+    }
+}
+
+fn extract_h264_avcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
 
     // Scan description + keyframes for SPS (7) and PPS (8).
     for frame in frames.iter().filter(|f| f.is_keyframe) {
         if let Some(desc) = &frame.description {
-            for nal in split_annex_b_nals(desc) {
+            for nal in split_nals_auto(desc) {
                 match nal[0] & 0x1F {
                     7 if sps.is_none() => sps = Some(nal.to_vec()),
                     8 if pps.is_none() => pps = Some(nal.to_vec()),
@@ -327,7 +765,7 @@ fn format_h264_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
                 }
             }
         }
-        for nal in split_annex_b_nals(&frame.data) {
+        for nal in split_nals_auto(&frame.data) {
             match nal[0] & 0x1F {
                 7 if sps.is_none() => sps = Some(nal.to_vec()),
                 8 if pps.is_none() => pps = Some(nal.to_vec()),
@@ -362,23 +800,7 @@ fn format_h264_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
         // High profile extension: chroma_format = 1 (4:2:0), 8-bit luma/chroma, 0 SPS-ext.
         avcc.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]);
     }
-
-    // Convert each frame's Annex B NALs to 4-byte length-prefixed AVCC (stripping AUD / parameter sets).
-    let mut out_frames = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let mut buf = Vec::with_capacity(frame.data.len());
-        for nal in split_annex_b_nals(&frame.data) {
-            let nal_type = nal[0] & 0x1F;
-            if matches!(nal_type, 7 | 8 | 9) {
-                continue;
-            }
-            buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            buf.extend_from_slice(nal);
-        }
-        out_frames.push(buf);
-    }
-
-    Ok((avcc, out_frames))
+    Ok(avcc)
 }
 
 /// Remove H.264/HEVC emulation prevention bytes (`00 00 03` → `00 00`) from a NAL payload.
@@ -400,14 +822,24 @@ fn unescape_rbsp(nal: &[u8]) -> Vec<u8> {
     out
 }
 
-fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+fn extract_hevc_hvcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
+    // Fast path: Linux HEVC streams already ship a valid ISO `hvcC` configuration record
+    // in `frame.description` — reuse it verbatim!
+    for frame in frames.iter().filter(|f| f.is_keyframe) {
+        if let Some(desc) = frame.description.as_deref() {
+            if is_iso_hvcc(desc) {
+                return Ok(desc.to_vec());
+            }
+        }
+    }
+
     let mut vps: Option<Vec<u8>> = None;
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
 
     for frame in frames.iter().filter(|f| f.is_keyframe) {
         if let Some(desc) = &frame.description {
-            for nal in split_annex_b_nals(desc) {
+            for nal in split_nals_auto(desc) {
                 if nal.len() < 2 {
                     continue;
                 }
@@ -419,7 +851,7 @@ fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
                 }
             }
         }
-        for nal in split_annex_b_nals(&frame.data) {
+        for nal in split_nals_auto(&frame.data) {
             if nal.len() < 2 {
                 continue;
             }
@@ -438,11 +870,6 @@ fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
     let sps = sps.ok_or_else(|| "HEVC clip missing SPS NAL unit".to_string())?;
     let pps = pps.ok_or_else(|| "HEVC clip missing PPS NAL unit".to_string())?;
 
-    // Parse profile_tier_level from unescaped SPS RBSP (ITU-T H.265 §7.3.2.2.1):
-    // bytes 0..2: NAL header
-    // byte 2: sps_video_parameter_set_id(4) | sps_max_sub_layers_minus1(3) | sps_temporal_id_nesting_flag(1)
-    // bytes 3..15: general_profile_space/tier/profile_idc (1B), compatibility_flags (4B),
-    //              constraint_indicator_flags (6B), general_level_idc (1B).
     let rbsp = unescape_rbsp(&sps);
     let (ptl_0, compat, constraint, level_idc, num_temporal_layers, temporal_nested) = if rbsp.len() >= 15 {
         let max_sub_minus1 = (rbsp[2] >> 1) & 0x07;
@@ -453,9 +880,12 @@ fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
         c6.copy_from_slice(&rbsp[8..14]);
         (rbsp[3], c4, c6, rbsp[14], max_sub_minus1 + 1, nested)
     } else {
-        // Safe Main profile Level 5.1 fallback.
         (1, [0x60, 0, 0, 0], [0x90, 0, 0, 0, 0, 0], 153, 1, 1)
     };
+
+    // Parse exact chroma_format_idc from SPS RBSP (falling back to profile_idc heuristic only if truncated).
+    let chroma_format: u8 = parse_hevc_sps_chroma_format(&rbsp)
+        .unwrap_or_else(|| if (ptl_0 & 0x1F) == 4 { 3 } else { 1 });
 
     // Build hvcC box payload (ISO/IEC 14496-15 §8.3.3.1).
     let mut hvcc = Vec::with_capacity(64 + sps.len() + pps.len());
@@ -466,9 +896,7 @@ fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
     hvcc.push(level_idc);
     hvcc.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc = 0
     hvcc.push(0xFC); // parallelismType = 0
-    // chromaFormat: 1 = 4:2:0 (3 = 4:4:4 when profile_idc == 4 RExt; decoders read exact chroma from SPS)
-    let chroma_format: u8 = if (ptl_0 & 0x1F) == 4 { 3 } else { 1 };
-    hvcc.push(0xFC | chroma_format);
+    hvcc.push(0xFC | (chroma_format & 0x03));
     hvcc.push(0xF8); // bitDepthLumaMinus8 = 0
     hvcc.push(0xF8); // bitDepthChromaMinus8 = 0
     hvcc.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate = 0 (unspecified)
@@ -488,26 +916,7 @@ fn format_hevc_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8
     }
     push_array(&mut hvcc, 33, &sps);
     push_array(&mut hvcc, 34, &pps);
-
-    // Convert each frame's Annex B NALs to 4-byte length-prefixed HVCC (stripping VPS/SPS/PPS/AUD).
-    let mut out_frames = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let mut buf = Vec::with_capacity(frame.data.len());
-        for nal in split_annex_b_nals(&frame.data) {
-            if nal.len() < 2 {
-                continue;
-            }
-            let nal_type = (nal[0] >> 1) & 0x3F;
-            if matches!(nal_type, 32 | 33 | 34 | 35) {
-                continue;
-            }
-            buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            buf.extend_from_slice(nal);
-        }
-        out_frames.push(buf);
-    }
-
-    Ok((hvcc, out_frames))
+    Ok(hvcc)
 }
 
 /// Read an unsigned LEB128 integer from `data[pos..]`, returning `(value, bytes_read)`.
@@ -555,12 +964,27 @@ fn parse_av1_obus(data: &[u8]) -> Vec<(u8, &[u8], &[u8])> {
     out
 }
 
-fn format_av1_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+fn extract_av1_av1c(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
+    // Fast path: Linux NVENC AV1 ships a valid `av1C` box payload (`0x81 ...` + configOBUs)
+    // in `frame.description` — reuse it verbatim if it contains a Sequence Header OBU.
+    for frame in frames.iter().filter(|f| f.is_keyframe) {
+        if let Some(desc) = frame.description.as_deref() {
+            if is_iso_av1c(desc)
+                && parse_av1_obus(&desc[4..])
+                    .iter()
+                    .any(|(ty, _, payload)| *ty == 1 && !payload.is_empty())
+            {
+                return Ok(desc.to_vec());
+            }
+        }
+    }
+
     let mut seq_obu: Option<(Vec<u8>, Vec<u8>)> = None;
 
     for frame in frames.iter().filter(|f| f.is_keyframe) {
         if let Some(desc) = &frame.description {
-            for (ty, full, payload) in parse_av1_obus(desc) {
+            let scan_slice = if is_iso_av1c(desc) { &desc[4..] } else { desc.as_ref() };
+            for (ty, full, payload) in parse_av1_obus(scan_slice) {
                 if ty == 1 && !payload.is_empty() {
                     seq_obu = Some((full.to_vec(), payload.to_vec()));
                     break;
@@ -583,8 +1007,6 @@ fn format_av1_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8>
     let (seq_full, seq_payload) = seq_obu.ok_or_else(|| "AV1 clip missing Sequence Header OBU".to_string())?;
     let seq_profile = (seq_payload[0] >> 5) & 0x07;
     // Build av1C (AV1-ISOBMFF §2.3.3): 4-byte header + Sequence Header OBU.
-    // Default level 5.1 (13) / tier 0 / 8-bit 4:2:0 when reduced/complex header; decoders read
-    // exact parameters from the embedded configOBUs Sequence Header OBU.
     let seq_level_idx_0: u8 = 13;
     let mut av1c = Vec::with_capacity(4 + seq_full.len());
     av1c.push(0x81); // marker=1, version=1
@@ -592,25 +1014,7 @@ fn format_av1_frames(frames: &[VideoInputFrame]) -> Result<(Vec<u8>, Vec<Vec<u8>
     av1c.push(0x0C); // tier=0, high_bitdepth=0, twelve_bit=0, mono=0, sub_x=1, sub_y=1, pos=0
     av1c.push(0x00); // reserved + initial_presentation_delay_present=0
     av1c.extend_from_slice(&seq_full);
-
-    // Strip Temporal Delimiter OBUs (type 2) per AV1-ISOBMFF §2.4.
-    let mut out_frames = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let obus = parse_av1_obus(&frame.data);
-        if obus.is_empty() {
-            out_frames.push(frame.data.clone());
-        } else {
-            let mut buf = Vec::with_capacity(frame.data.len());
-            for (ty, full, _) in obus {
-                if ty != 2 {
-                    buf.extend_from_slice(full);
-                }
-            }
-            out_frames.push(buf);
-        }
-    }
-
-    Ok((av1c, out_frames))
+    Ok(av1c)
 }
 
 // ── ISO BMFF box writers ─────────────────────────────────────────────────────────────────────
@@ -648,14 +1052,14 @@ fn build_ftyp(video_tag: [u8; 4]) -> Vec<u8> {
 }
 
 fn build_moov(
-    video: &FormattedVideoTrack,
+    video: &VideoTrackMeta,
     audio_tracks: &[&OpusAudioTrack],
     mdat_data_start: u64,
     video_chunk_rel: u64,
     audio_chunk_rels: &[u64],
     use_co64: bool,
 ) -> Vec<u8> {
-    let video_dur_ticks: u64 = video.samples.iter().map(|s| s.duration as u64).sum();
+    let video_dur_ticks: u64 = video.durations.iter().map(|&d| d as u64).sum();
     let movie_timescale: u32 = 1000; // ms
     let video_dur_ms = (video_dur_ticks * movie_timescale as u64) / video.timescale.max(1) as u64;
     let audio_max_ms = audio_tracks
@@ -723,7 +1127,7 @@ fn build_moov(
 fn build_video_trak(
     out: &mut Vec<u8>,
     track_id: u32,
-    video: &FormattedVideoTrack,
+    video: &VideoTrackMeta,
     dur_ticks: u64,
     dur_ms: u64,
     chunk_offset: u64,
@@ -794,11 +1198,11 @@ fn build_video_trak(
 
                     // stts (run-length encoded frame durations)
                     let mut stts_runs: Vec<(u32, u32)> = Vec::new();
-                    for s in &video.samples {
-                        if let Some(last) = stts_runs.last_mut().filter(|(_, d)| *d == s.duration) {
+                    for &dur in &video.durations {
+                        if let Some(last) = stts_runs.last_mut().filter(|(_, d)| *d == dur) {
                             last.0 += 1;
                         } else {
-                            stts_runs.push((1, s.duration));
+                            stts_runs.push((1, dur));
                         }
                     }
                     push_full_box(st, b"stts", 0, 0, |ts| {
@@ -811,10 +1215,10 @@ fn build_video_trak(
 
                     // stss (1-based keyframe sample indices)
                     let keyframes: Vec<u32> = video
-                        .samples
+                        .is_key
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, s)| s.is_keyframe.then_some((i + 1) as u32))
+                        .filter_map(|(i, &k)| k.then_some((i + 1) as u32))
                         .collect();
                     if !keyframes.is_empty() {
                         push_full_box(st, b"stss", 0, 0, |ss| {
@@ -829,16 +1233,16 @@ fn build_video_trak(
                     push_full_box(st, b"stsc", 0, 0, |sc| {
                         sc.extend_from_slice(&1u32.to_be_bytes());
                         sc.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-                        sc.extend_from_slice(&(video.samples.len() as u32).to_be_bytes());
+                        sc.extend_from_slice(&(video.sizes.len() as u32).to_be_bytes());
                         sc.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
                     });
 
                     // stsz
                     push_full_box(st, b"stsz", 0, 0, |sz| {
                         sz.extend_from_slice(&0u32.to_be_bytes()); // variable sample sizes
-                        sz.extend_from_slice(&(video.samples.len() as u32).to_be_bytes());
-                        for s in &video.samples {
-                            sz.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
+                        sz.extend_from_slice(&(video.sizes.len() as u32).to_be_bytes());
+                        for &s in &video.sizes {
+                            sz.extend_from_slice(&s.to_be_bytes());
                         }
                     });
 
@@ -1073,11 +1477,14 @@ fn read_moov_bytes(file: &mut File) -> Result<Vec<u8>, String> {
     Err("MP4 has no moov box".into())
 }
 
-/// Read a GOP-aligned trimmed video slice `[start_us, end_us]` directly from a saved MP4 on disk.
-/// Snaps `start_us` back to the nearest keyframe at or before `start_us` so the resulting clip
-/// is 100% lossless and immediately decodable.
-pub fn read_video_slice(path: &Path, start_us: u64, end_us: u64) -> Result<TrimmedVideoSlice, String> {
+/// Read only the sample-table metadata for a GOP-aligned trimmed video slice `[start_us, end_us]`
+/// from a saved MP4 on disk (0 video payload bytes loaded into RAM).
+pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<TrimmedVideoMeta, String> {
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat MP4: {e}"))?
+        .len();
     let moov = read_moov_bytes(&mut file)?;
 
     for trak in iter_boxes(&moov).into_iter().filter(|b| &b.tag == b"trak") {
@@ -1169,14 +1576,26 @@ pub fn read_video_slice(path: &Path, start_us: u64, end_us: u64) -> Result<Trimm
         // Parse stco / co64 + stsc to compute each sample's file byte offset.
         let chunk_offsets: Vec<u64> = if let Some(stco) = find_box(stbl, b"stco") {
             let count = read_be_u32(stco.get(4..8).ok_or("short stco")?).unwrap() as usize;
-            (0..count)
-                .map(|i| read_be_u32(&stco[8 + i * 4..12 + i * 4]).unwrap() as u64)
-                .collect()
+            let mut offsets = Vec::with_capacity(count.min(stco.len() / 4));
+            for i in 0..count {
+                let off = 8usize.checked_add(i.checked_mul(4).ok_or("stco overflow")?)
+                    .ok_or("stco overflow")?;
+                let end = off.checked_add(4).ok_or("stco overflow")?;
+                let bytes = stco.get(off..end).ok_or("short stco entry")?;
+                offsets.push(read_be_u32(bytes).unwrap() as u64);
+            }
+            offsets
         } else if let Some(co64) = find_box(stbl, b"co64") {
             let count = read_be_u32(co64.get(4..8).ok_or("short co64")?).unwrap() as usize;
-            (0..count)
-                .map(|i| read_be_u64(&co64[8 + i * 8..16 + i * 8]).unwrap())
-                .collect()
+            let mut offsets = Vec::with_capacity(count.min(co64.len() / 8));
+            for i in 0..count {
+                let off = 8usize.checked_add(i.checked_mul(8).ok_or("co64 overflow")?)
+                    .ok_or("co64 overflow")?;
+                let end = off.checked_add(8).ok_or("co64 overflow")?;
+                let bytes = co64.get(off..end).ok_or("short co64 entry")?;
+                offsets.push(read_be_u64(bytes).unwrap());
+            }
+            offsets
         } else {
             return Err("missing stco/co64".into());
         };
@@ -1248,34 +1667,46 @@ pub fn read_video_slice(path: &Path, start_us: u64, end_us: u64) -> Result<Trimm
             end_idx = (start_idx + 1).min(sample_count);
         }
 
-        // Read the selected compressed sample bytes from disk.
-        let mut samples = Vec::with_capacity(end_idx - start_idx);
-        for i in start_idx..end_idx {
-            let mut data = vec![0u8; sizes[i] as usize];
-            file.seek(SeekFrom::Start(sample_offsets[i]))
-                .map_err(|e| format!("seek video sample: {e}"))?;
-            file.read_exact(&mut data)
-                .map_err(|e| format!("read video sample: {e}"))?;
-            samples.push(FormattedVideoSample {
-                duration: durations[i],
-                is_keyframe: is_key[i],
-                data,
-            });
-        }
-
+        // Validate every selected sample's byte range against file_len without reading payloads.
+        let mut sel_offsets = Vec::with_capacity(end_idx - start_idx);
+        let mut sel_durations = Vec::with_capacity(end_idx - start_idx);
+        let mut sel_sizes = Vec::with_capacity(end_idx - start_idx);
+        let mut sel_is_key = Vec::with_capacity(end_idx - start_idx);
+        let mut keyframe_ms = Vec::new();
         let actual_start_us = sample_pts_us[start_idx];
         let actual_end_us = sample_pts_us[end_idx];
 
-        return Ok(TrimmedVideoSlice {
-            track: FormattedVideoTrack {
+        for i in start_idx..end_idx {
+            let size = sizes[i] as u64;
+            let end_off = sample_offsets[i]
+                .checked_add(size)
+                .ok_or("sample offset overflow")?;
+            if end_off > file_len {
+                return Err("MP4 sample extends past end of file".into());
+            }
+            sel_offsets.push(sample_offsets[i]);
+            sel_durations.push(durations[i]);
+            sel_sizes.push(sizes[i]);
+            sel_is_key.push(is_key[i]);
+            if is_key[i] {
+                keyframe_ms.push(sample_pts_us[i].saturating_sub(actual_start_us) / 1000);
+            }
+        }
+
+        return Ok(TrimmedVideoMeta {
+            meta: VideoTrackMeta {
                 entry_tag: entry_box.tag,
                 config_tag: cfg_box.tag,
                 config_payload: cfg_box.payload.to_vec(),
                 width,
                 height,
                 timescale,
-                samples,
+                durations: sel_durations,
+                sizes: sel_sizes,
+                is_key: sel_is_key,
             },
+            sample_offsets: sel_offsets,
+            keyframe_ms,
             actual_start_us,
             actual_end_us,
             source_duration_us,
@@ -1283,6 +1714,41 @@ pub fn read_video_slice(path: &Path, start_us: u64, end_us: u64) -> Result<Trimm
     }
 
     Err("MP4 contains no video track".into())
+}
+
+/// Read a GOP-aligned trimmed video slice `[start_us, end_us]` directly from a saved MP4 on disk.
+/// Snaps `start_us` back to the nearest keyframe at or before `start_us` so the resulting clip
+/// is 100% lossless and immediately decodable.
+pub fn read_video_slice(path: &Path, start_us: u64, end_us: u64) -> Result<TrimmedVideoSlice, String> {
+    let trimmed = read_video_slice_meta(path, start_us, end_us)?;
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut samples = Vec::with_capacity(trimmed.meta.sizes.len());
+    for i in 0..trimmed.meta.sizes.len() {
+        let mut data = vec![0u8; trimmed.meta.sizes[i] as usize];
+        file.seek(SeekFrom::Start(trimmed.sample_offsets[i]))
+            .map_err(|e| format!("seek video sample: {e}"))?;
+        file.read_exact(&mut data)
+            .map_err(|e| format!("read video sample: {e}"))?;
+        samples.push(FormattedVideoSample {
+            duration: trimmed.meta.durations[i],
+            is_keyframe: trimmed.meta.is_key[i],
+            data,
+        });
+    }
+    Ok(TrimmedVideoSlice {
+        track: FormattedVideoTrack {
+            entry_tag: trimmed.meta.entry_tag,
+            config_tag: trimmed.meta.config_tag,
+            config_payload: trimmed.meta.config_payload,
+            width: trimmed.meta.width,
+            height: trimmed.meta.height,
+            timescale: trimmed.meta.timescale,
+            samples,
+        },
+        actual_start_us: trimmed.actual_start_us,
+        actual_end_us: trimmed.actual_end_us,
+        source_duration_us: trimmed.source_duration_us,
+    })
 }
 
 #[cfg(test)]
@@ -1295,12 +1761,12 @@ mod tests {
         data.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9]);
         data.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]);
         data.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0, 0x11, 0x22]);
-        VideoInputFrame { pts_us, is_keyframe: true, data, description: None }
+        VideoInputFrame { pts_us, is_keyframe: true, data: data.into(), description: None }
     }
 
     fn fake_h264_delta(pts_us: i64) -> VideoInputFrame {
         let data = vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33, 0x44];
-        VideoInputFrame { pts_us, is_keyframe: false, data, description: None }
+        VideoInputFrame { pts_us, is_keyframe: false, data: data.into(), description: None }
     }
 
     fn fake_hevc_keyframe(pts_us: i64) -> VideoInputFrame {
@@ -1313,13 +1779,13 @@ mod tests {
         ]);
         data.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73, 0xD1]);
         data.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]);
-        VideoInputFrame { pts_us, is_keyframe: true, data, description: None }
+        VideoInputFrame { pts_us, is_keyframe: true, data: data.into(), description: None }
     }
 
     fn fake_av1_keyframe(pts_us: i64) -> VideoInputFrame {
         // Sequence Header OBU (type 1 -> 0x0A, size 4) + Frame OBU (type 6 -> 0x32, size 4)
         let data = vec![0x0A, 0x04, 0x00, 0x00, 0x00, 0x42, 0x32, 0x04, 0x10, 0x20, 0x30, 0x40];
-        VideoInputFrame { pts_us, is_keyframe: true, data, description: None }
+        VideoInputFrame { pts_us, is_keyframe: true, data: data.into(), description: None }
     }
 
     #[test]
@@ -1398,6 +1864,75 @@ mod tests {
         assert_eq!(&av1_slice.track.entry_tag, b"av01");
         assert_eq!(&av1_slice.track.config_tag, b"av1C");
         assert_eq!(av1_slice.track.samples.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mux_linux_hvcc_and_nvenc_av1c_and_streaming_trim() {
+        let dir = std::env::temp_dir().join(format!("decibell_mp4_linux_fmt_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Linux HEVC: ISO hvcC description + 4-byte length-prefixed HVCC frame (no Annex B start codes).
+        let hvcc = vec![1u8, 4, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 153, 0xF0, 0, 0xFC, 0xFF, 0xF8, 0xF8, 0, 0, 0x0F, 0];
+        let hvcc_arc: Arc<[u8]> = hvcc.clone().into();
+        // Length-prefixed IDR NAL (type 19: 0x26 0x01 + payload) + length-prefixed VPS (32, must be stripped).
+        let mut hvcc_frame = Vec::new();
+        hvcc_frame.extend_from_slice(&4u32.to_be_bytes());
+        hvcc_frame.extend_from_slice(&[0x40, 0x01, 0xAA, 0xBB]); // VPS -> stripped
+        hvcc_frame.extend_from_slice(&6u32.to_be_bytes());
+        hvcc_frame.extend_from_slice(&[0x26, 0x01, 0x00, 0x00, 0x01, 0xFF]); // IDR containing 00 00 01!
+        let f0 = VideoInputFrame {
+            pts_us: 0,
+            is_keyframe: true,
+            data: hvcc_frame.clone().into(),
+            description: Some(hvcc_arc.clone()),
+        };
+        let f1 = VideoInputFrame {
+            pts_us: 5_000_000, // 5 s gap -> must NOT be clamped to 2 s!
+            is_keyframe: true,
+            data: hvcc_frame.into(),
+            description: Some(hvcc_arc),
+        };
+        let hevc_path = dir.join("linux_hevc.mp4");
+        write_mp4(&hevc_path, ClipVideoCodec::Hevc, 2560, 1440, &[f0, f1], &[]).unwrap();
+        let meta = read_video_slice_meta(&hevc_path, 0, 10_000_000).unwrap();
+        assert_eq!(meta.meta.config_payload, hvcc);
+        assert_eq!(meta.meta.durations[0], 5 * VIDEO_TIMESCALE, "5 s gap preserved without 2 s clamp");
+        assert_eq!(meta.meta.sizes[0], 4 + 6, "VPS stripped, IDR with embedded 00 00 01 preserved intact");
+
+        // Streaming trim round-trip.
+        let trimmed_path = dir.join("linux_hevc_trimmed.mp4");
+        write_trimmed_mp4(&hevc_path, &trimmed_path, &meta, &[]).unwrap();
+        let re = read_video_slice_meta(&trimmed_path, 0, 10_000_000).unwrap();
+        assert_eq!(re.meta.sizes, meta.meta.sizes);
+
+        // Linux NVENC AV1: pre-built av1C header (0x81 ...) + Sequence Header OBU inside desc.
+        let av1c = vec![0x81u8, 0x0D, 0x0C, 0x00, 0x0A, 0x04, 0x00, 0x00, 0x00, 0x42];
+        let av1_frame = VideoInputFrame {
+            pts_us: 0,
+            is_keyframe: true,
+            data: vec![0x32, 0x04, 0x10, 0x20, 0x30, 0x40].into(),
+            description: Some(av1c.clone().into()),
+        };
+        let av1_path = dir.join("linux_av1.mp4");
+        write_mp4(&av1_path, ClipVideoCodec::Av1, 1920, 1080, &[av1_frame], &[]).unwrap();
+        let av1_meta = read_video_slice_meta(&av1_path, 0, 1_000_000).unwrap();
+        assert_eq!(av1_meta.meta.config_payload, av1c);
+
+        // Verify SPS RBSP chroma_format_idc parser distinguishes 4:2:0 (1) vs 4:4:4 (3) on RExt profile.
+        let sps_444 = [
+            0x42, 0x01, 0x01, // NAL hdr + vps=0, max_sub=0, nested=1
+            0x04, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 153, // RExt profile_idc=4, level=153
+            0x90, // ue(0)=1, ue(3)=00100 -> bits: 1_00100_00 = 0x90 -> chroma_format_idc = 3
+        ];
+        assert_eq!(parse_hevc_sps_chroma_format(&sps_444), Some(3));
+        let sps_420 = [
+            0x42, 0x01, 0x01,
+            0x04, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 153,
+            0xA0, // ue(0)=1, ue(1)=010 -> bits: 1_010_0000 = 0xA0 -> chroma_format_idc = 1
+        ];
+        assert_eq!(parse_hevc_sps_chroma_format(&sps_420), Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -429,7 +429,11 @@ fn run_encode_loop(
         }
         if proven.get() && !told_working {
             told_working = true;
-            super::encoder_probe::note_working(current.0, current.1);
+            if cfg.chroma_444 {
+                super::encoder_probe::note_working_444(current.0);
+            } else {
+                super::encoder_probe::note_working(current.0, current.1);
+            }
         }
         // An encoder that fails before its first packet opened but cannot
         // encode: the software encoder takes over on the same device when
@@ -439,7 +443,11 @@ fn run_encode_loop(
             && (fatal.is_some() || consecutive_failures + 1 >= EARLY_FAILURES);
         if early && cfg.software_fallback && current.0.backend != Backend::Software {
             let why = failure.clone().unwrap_or_default();
-            super::encoder_probe::note_failed(current.0, current.1, &why);
+            if cfg.chroma_444 {
+                super::encoder_probe::note_failed_444(current.0, &why);
+            } else {
+                super::encoder_probe::note_failed(current.0, current.1, &why);
+            }
             match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail, false) {
                 Ok(software) => {
                     log::warn!(
@@ -461,7 +469,11 @@ fn run_encode_loop(
         }
         if let Some(fatal) = fatal {
             if !proven.get() {
-                super::encoder_probe::note_failed(current.0, current.1, &fatal);
+                if cfg.chroma_444 {
+                    super::encoder_probe::note_failed_444(current.0, &fatal);
+                } else {
+                    super::encoder_probe::note_failed(current.0, current.1, &fatal);
+                }
             }
             return LoopExit::Failed(format!("encoder error: {fatal}"));
         }
@@ -472,7 +484,11 @@ fn run_encode_loop(
                 frames_dropped += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     if !proven.get() {
-                        super::encoder_probe::note_failed(current.0, current.1, &reason);
+                        if cfg.chroma_444 {
+                            super::encoder_probe::note_failed_444(current.0, &reason);
+                        } else {
+                            super::encoder_probe::note_failed(current.0, current.1, &reason);
+                        }
                     }
                     return LoopExit::Failed(format!(
                         "{consecutive_failures} consecutive frames failed (last: {reason})"

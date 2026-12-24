@@ -199,6 +199,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         let switching = s.voice_engine.is_some();
         if switching {
             crate::media::watched_streams_clear();
+            crate::media::clip::recorder().clear_channel_switch(s.video_engine.is_some());
         }
         stop_voice_engine_background(s.voice_engine.take());
         s.voice_mls = None;
@@ -911,6 +912,7 @@ pub(crate) fn rebind_voice_group(
     s.connected_voice_channel = Some(channel_id.to_string());
     // The server dropped our watches with the old channel.
     crate::media::watched_streams_clear();
+    crate::media::clip::recorder().clear_channel_switch(s.video_engine.is_some());
     if s.uid <= 0 {
         return Err("Not signed in".into());
     }

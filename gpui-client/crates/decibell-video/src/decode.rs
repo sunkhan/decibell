@@ -170,6 +170,12 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn deep_planes(&self) -> bool {
         false
     }
+    /// Whether `backend` has a hardware 4:4:4 unpack path for `codec` on the current GPU.
+    /// When `false`, 4:4:4 streams skip `backend` silently (without firing `BackendFailed` or
+    /// poisoning 4:2:0 `Selector::skip`) and go straight to the next backend / software decode.
+    fn supports_wide_chroma(&self, _backend: DecodeBackend, _codec: Codec) -> bool {
+        false
+    }
     /// Plane textures alive in the process (tests: that a closed stream frees them).
     fn live_textures(&self) -> i64;
     /// Lets the renderer's device notice which of its submissions the GPU has finished, so the

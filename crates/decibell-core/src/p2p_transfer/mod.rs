@@ -46,6 +46,15 @@ const MAX_HOST_IPS: usize = 6;
 const MAX_AUTO_RETRIES: u8 = 3;
 const RETRY_BACKOFFS_SECS: [u64; 3] = [2, 5, 10];
 const SENDER_RECONNECT_WAIT: Duration = Duration::from_secs(25);
+const OFFER_EXPIRY: Duration = Duration::from_secs(300);
+
+fn clear_entry_payloads(entry: &mut TransferEntry) {
+    entry.local_batch = None;
+    entry.remote_manifest = None;
+    entry.pending_offer_pub = None;
+    entry.pending_offer_candidates.clear();
+    entry.pending_handshake = None;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -591,7 +600,44 @@ pub async fn start_send(
         };
         if let Err(e) = send_central_signal(&state_bg, sig).await {
             fail_transfer(&state_bg, &id_for_task, e).await;
+            return;
         }
+
+        // Client-side 300 s offer expiry timer so unanswered sender UDP sockets never leak.
+        let state_exp = state_bg.clone();
+        let tid_exp = id_for_task.clone();
+        crate::rt::spawn(async move {
+            tokio::time::sleep(OFFER_EXPIRY).await;
+            let expired_peer = {
+                let mut s = state_exp.lock().await;
+                if let Some(entry) = s.p2p_transfers.entries.get_mut(&tid_exp) {
+                    if entry.snapshot.direction == TransferDirection::Send
+                        && entry.snapshot.state == TransferState::Offered
+                    {
+                        clear_entry_payloads(entry);
+                        entry.snapshot.state = TransferState::Failed;
+                        entry.snapshot.resumable = false;
+                        entry.snapshot.speed_bps = 0.0;
+                        entry.snapshot.eta_s = -1;
+                        entry.snapshot.finished_at = Some(now_ms());
+                        entry.snapshot.error = Some("Offer expired (no response)".into());
+                        events::emit_p2p_transfer_update(entry.snapshot.clone());
+                        Some(entry.snapshot.peer_uid)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(p_uid) = expired_peer {
+                let _ = send_central_signal(
+                    &state_exp,
+                    empty_signal(p2p_transfer_signal::Kind::Cancel, tid_exp, p_uid),
+                )
+                .await;
+            }
+        });
     });
 
     Ok(transfer_id)
@@ -688,6 +734,17 @@ pub async fn accept_offer(
             }
         };
 
+        // Re-check state after STUN gather: user may have cancelled or paused meanwhile.
+        {
+            let s = state_arc.lock().await;
+            let still_connecting = s.p2p_transfers.entries.get(&transfer_id).is_some_and(|e| {
+                e.snapshot.state == TransferState::Connecting && e.resume_epoch == 0
+            });
+            if !still_connecting {
+                return;
+            }
+        }
+
         let sig = P2pTransferSignal {
             kind: p2p_transfer_signal::Kind::Accept as i32,
             transfer_id: transfer_id.clone(),
@@ -724,7 +781,7 @@ pub async fn accept_offer(
             resume_byte_offset: 0,
             resume_part_path: None,
         };
-        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, sock, keys, remote_cands, spec).await;
+        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, 0, sock, keys, remote_cands, spec).await;
     });
 
     Ok(())
@@ -746,8 +803,7 @@ pub async fn decline_offer(
         }
         entry.snapshot.state = TransferState::Declined;
         entry.snapshot.finished_at = Some(now_ms());
-        entry.pending_offer_pub = None;
-        entry.pending_offer_candidates.clear();
+        clear_entry_payloads(entry);
         events::emit_p2p_transfer_update(entry.snapshot.clone());
         entry.snapshot.peer_uid
     };
@@ -930,15 +986,14 @@ pub async fn cancel_transfer(
             }
             active.stop.store(true, Ordering::Relaxed);
         }
-        entry.pending_handshake = None;
-        entry.pending_offer_pub = None;
-        entry.pending_offer_candidates.clear();
+        let part = current_part_path(entry);
+        clear_entry_payloads(entry);
         entry.snapshot.state = TransferState::Cancelled;
+        entry.snapshot.resumable = false;
         entry.snapshot.speed_bps = 0.0;
         entry.snapshot.eta_s = -1;
         entry.snapshot.finished_at = Some(now_ms());
         events::emit_p2p_transfer_update(entry.snapshot.clone());
-        let part = current_part_path(entry);
         (entry.snapshot.peer_uid, part)
     };
     if let Some(p) = part_to_delete {
@@ -1085,6 +1140,17 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
         }
 
         Kind::Accept => {
+            {
+                let s = state_arc.lock().await;
+                let matches_peer = s.p2p_transfers.entries.get(&transfer_id).is_some_and(|e| {
+                    e.snapshot.peer_uid == sig.from_uid
+                        && e.snapshot.direction == TransferDirection::Send
+                        && e.snapshot.state == TransferState::Offered
+                });
+                if !matches_peer {
+                    return;
+                }
+            }
             let auth = e2ee::verify_peer_p2p_transfer_key(
                 &state_arc,
                 sig.from_uid,
@@ -1113,7 +1179,8 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
-                if entry.snapshot.direction != TransferDirection::Send
+                if entry.snapshot.peer_uid != sig.from_uid
+                    || entry.snapshot.direction != TransferDirection::Send
                     || entry.snapshot.state != TransferState::Offered
                 {
                     return;
@@ -1139,14 +1206,18 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     return;
                 }
             };
-            spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, hs.sock, keys, remote_cands, batch).await;
+            spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, 0, hs.sock, keys, remote_cands, batch).await;
         }
 
         Kind::Decline => {
             let mut s = state_arc.lock().await;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-                entry.pending_handshake = None;
+                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
+                    return;
+                }
+                clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Declined;
+                entry.snapshot.resumable = false;
                 entry.snapshot.finished_at = Some(now_ms());
                 if !sig.reason.is_empty() {
                     entry.snapshot.error = Some(sig.reason);
@@ -1194,14 +1265,16 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
-                if entry.snapshot.state.is_terminal() {
+                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
                     return;
                 }
                 if let Some(active) = entry.active.take() {
                     active.stop.store(true, Ordering::Relaxed);
                 }
-                entry.pending_handshake = None;
+                let part = current_part_path(entry);
+                clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Cancelled;
+                entry.snapshot.resumable = false;
                 entry.snapshot.speed_bps = 0.0;
                 entry.snapshot.eta_s = -1;
                 entry.snapshot.finished_at = Some(now_ms());
@@ -1211,16 +1284,22 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     sig.reason
                 });
                 events::emit_p2p_transfer_update(entry.snapshot.clone());
-                current_part_path(entry)
+                part
             };
             if let Some(p) = part_to_delete {
-                let _ = std::fs::remove_file(p);
+                let _ = crate::rt::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(p);
+                })
+                .await;
             }
         }
 
         Kind::Pause => {
             let mut s = state_arc.lock().await;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
+                if entry.snapshot.peer_uid != sig.from_uid {
+                    return;
+                }
                 if matches!(
                     entry.snapshot.state,
                     TransferState::Active | TransferState::Connecting | TransferState::Reconnecting
@@ -1241,6 +1320,18 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
 
         Kind::Resume => {
             let epoch = sig.resume_epoch;
+            let precheck = {
+                let s = state_arc.lock().await;
+                s.p2p_transfers.entries.get(&transfer_id).and_then(|e| {
+                    if e.snapshot.peer_uid != sig.from_uid {
+                        return None;
+                    }
+                    Some(e.snapshot.verified)
+                })
+            };
+            let Some(was_verified) = precheck else {
+                return;
+            };
             let auth = e2ee::verify_peer_p2p_transfer_key(
                 &state_arc,
                 sig.from_uid,
@@ -1252,9 +1343,21 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 sig.key_id,
             )
             .await;
-            if let CallKeyAuth::Rejected(why) = auth {
-                fail_transfer(&state_arc, &transfer_id, format!("Resume verification failed: {why}")).await;
-                return;
+            match auth {
+                CallKeyAuth::Rejected(why) => {
+                    fail_transfer(&state_arc, &transfer_id, format!("Resume verification failed: {why}")).await;
+                    return;
+                }
+                CallKeyAuth::Unverified if was_verified => {
+                    fail_transfer(
+                        &state_arc,
+                        &transfer_id,
+                        "Resume rejected: peer attempted to downgrade verified transfer".into(),
+                    )
+                    .await;
+                    return;
+                }
+                _ => {}
             }
             let remote_cands = parse_proto_candidates(&sig.candidates);
             let info = {
@@ -1264,6 +1367,9 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
+                if entry.snapshot.peer_uid != sig.from_uid {
+                    return;
+                }
                 if !matches!(
                     entry.snapshot.state,
                     TransferState::Paused
@@ -1273,6 +1379,20 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 ) {
                     return;
                 }
+                // Guard against epoch rollback and simultaneous Resume glare:
+                // - Strictly older epoch: ignore.
+                // - Equal epoch with our own pending outbound Resume: lower UID wins as initiator
+                //   (keeps waiting for ResumeAccept); higher UID yields and accepts the peer's Resume.
+                // - Equal epoch without pending_handshake: ignore duplicate.
+                if epoch < entry.resume_epoch {
+                    return;
+                }
+                if epoch == entry.resume_epoch {
+                    if entry.pending_handshake.is_none() || self_uid < entry.snapshot.peer_uid {
+                        return;
+                    }
+                }
+                entry.pending_handshake = None;
                 if let Some(active) = entry.active.take() {
                     active.stop.store(true, Ordering::Relaxed);
                 }
@@ -1337,6 +1457,16 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     return;
                 }
             };
+            // Re-check state after STUN gather: user may have cancelled/paused or a newer epoch arrived.
+            {
+                let s = state_arc.lock().await;
+                let still_valid = s.p2p_transfers.entries.get(&transfer_id).is_some_and(|e| {
+                    e.snapshot.state == TransferState::Connecting && e.resume_epoch == epoch
+                });
+                if !still_valid {
+                    return;
+                }
+            }
             let mut reply = empty_signal(Kind::ResumeAccept, transfer_id.clone(), peer_uid);
             reply.pub_key = pub_key;
             reply.pub_key_sig = pub_key_sig;
@@ -1350,7 +1480,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             match dir {
                 TransferDirection::Send => {
                     if let Some(batch) = batch {
-                        spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, sock, keys, remote_cands, batch).await;
+                        spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, sock, keys, remote_cands, batch).await;
                     }
                 }
                 TransferDirection::Receive => {
@@ -1364,7 +1494,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
                         };
-                        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, sock, keys, remote_cands, spec).await;
+                        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, sock, keys, remote_cands, spec).await;
                     }
                 }
             }
@@ -1372,6 +1502,18 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
 
         Kind::ResumeAccept => {
             let epoch = sig.resume_epoch;
+            let precheck = {
+                let s = state_arc.lock().await;
+                s.p2p_transfers.entries.get(&transfer_id).and_then(|e| {
+                    if e.snapshot.peer_uid != sig.from_uid {
+                        return None;
+                    }
+                    Some(e.snapshot.verified)
+                })
+            };
+            let Some(was_verified) = precheck else {
+                return;
+            };
             let auth = e2ee::verify_peer_p2p_transfer_key(
                 &state_arc,
                 sig.from_uid,
@@ -1383,9 +1525,21 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 sig.key_id,
             )
             .await;
-            if let CallKeyAuth::Rejected(why) = auth {
-                fail_transfer(&state_arc, &transfer_id, format!("Resume verification failed: {why}")).await;
-                return;
+            match auth {
+                CallKeyAuth::Rejected(why) => {
+                    fail_transfer(&state_arc, &transfer_id, format!("Resume verification failed: {why}")).await;
+                    return;
+                }
+                CallKeyAuth::Unverified if was_verified => {
+                    fail_transfer(
+                        &state_arc,
+                        &transfer_id,
+                        "Resume rejected: peer attempted to downgrade verified transfer".into(),
+                    )
+                    .await;
+                    return;
+                }
+                _ => {}
             }
             let remote_cands = parse_proto_candidates(&sig.candidates);
             let setup = {
@@ -1394,10 +1548,13 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
+                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
+                    return;
+                }
                 let Some(hs) = entry.pending_handshake.take() else {
                     return;
                 };
-                if hs.epoch != epoch {
+                if hs.epoch != epoch || entry.resume_epoch != epoch {
                     return;
                 }
                 let part = current_part_path(entry);
@@ -1427,7 +1584,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             match dir {
                 TransferDirection::Send => {
                     if let Some(batch) = batch {
-                        spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, hs.sock, keys, remote_cands, batch).await;
+                        spawn_sender_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, hs.sock, keys, remote_cands, batch).await;
                     }
                 }
                 TransferDirection::Receive => {
@@ -1441,7 +1598,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
                         };
-                        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, hs.sock, keys, remote_cands, spec).await;
+                        spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, hs.sock, keys, remote_cands, spec).await;
                     }
                 }
             }
@@ -1502,6 +1659,9 @@ async fn fail_transfer(
         }
         entry.active = None;
         entry.pending_handshake = None;
+        if !entry.snapshot.resumable {
+            clear_entry_payloads(entry);
+        }
         entry.snapshot.state = TransferState::Failed;
         entry.snapshot.speed_bps = 0.0;
         entry.snapshot.eta_s = -1;
@@ -1512,11 +1672,13 @@ async fn fail_transfer(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn spawn_sender_worker(
     state_arc: Arc<tokio::sync::Mutex<AppState>>,
     transfer_id: String,
     self_uid: i64,
     peer_uid: i64,
+    epoch: u32,
     sock: UdpSocket,
     keys: crate::media::media_socket::SocketKeys,
     remote_cands: Vec<RemoteCandidate>,
@@ -1528,7 +1690,15 @@ async fn spawn_sender_worker(
     let upload_limit = {
         let mut s = state_arc.lock().await;
         if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-            entry.active = Some(ActiveHandle { stop: stop.clone(), sock: Some(sealed.clone()) });
+            if entry.resume_epoch != epoch || entry.snapshot.state.is_terminal() {
+                return;
+            }
+            if let Some(prev) = entry.active.replace(ActiveHandle {
+                stop: stop.clone(),
+                sock: Some(sealed.clone()),
+            }) {
+                prev.stop.store(true, Ordering::Relaxed);
+            }
         } else {
             return;
         }
@@ -1537,6 +1707,7 @@ async fn spawn_sender_worker(
 
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
+    let stop_finish = stop.clone();
     crate::rt::spawn(async move {
         let stop_w = stop.clone();
         let sealed_w = sealed.clone();
@@ -1544,15 +1715,22 @@ async fn spawn_sender_worker(
         let tid_prog = tid.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
-        let outcome = crate::rt::spawn_blocking(move || -> Result<(), TransportError> {
-            let punched = punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w)
-                .map_err(|e| match e {
-                    PunchError::Aborted => TransportError::Stopped,
-                    PunchError::NoPath => TransportError::Io(
-                        "Couldn't connect directly (strict/symmetric NAT)".into(),
-                    ),
-                    PunchError::Io(m) => TransportError::Io(m),
-                })?;
+        let outcome = crate::rt::spawn_blocking(move || -> (Result<(), TransportError>, Option<(u32, u64, u64)>) {
+            let punched = match punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        Err(match e {
+                            PunchError::Aborted => TransportError::Stopped,
+                            PunchError::NoPath => TransportError::Io(
+                                "Couldn't connect directly (strict/symmetric NAT)".into(),
+                            ),
+                            PunchError::Io(m) => TransportError::Io(m),
+                        }),
+                        None,
+                    );
+                }
+            };
 
             let path_label = if punched.kind == CandidateKind::Host {
                 "LAN".to_string()
@@ -1562,10 +1740,21 @@ async fn spawn_sender_worker(
             {
                 let st = state_prog.clone();
                 let id = tid_prog.clone();
+                let stop_chk = stop_w.clone();
                 rt_handle.spawn(async move {
                     let mut s = st.lock().await;
                     if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
-                        if matches!(entry.snapshot.state, TransferState::Connecting | TransferState::Reconnecting) {
+                        let is_current = entry.resume_epoch == epoch
+                            && entry
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| Arc::ptr_eq(&a.stop, &stop_chk));
+                        if is_current
+                            && matches!(
+                                entry.snapshot.state,
+                                TransferState::Connecting | TransferState::Reconnecting
+                            )
+                        {
                             entry.auto_retries_used = 0;
                             entry.snapshot.retry_attempt = 0;
                             entry.snapshot.state = TransferState::Active;
@@ -1576,51 +1765,80 @@ async fn spawn_sender_worker(
                 });
             }
 
-            let mut sender = ReliableSender::new(sealed_w, self_id, stop_w, upload_limit);
+            let mut sender = ReliableSender::new(sealed_w, self_id, stop_w.clone(), upload_limit);
             if let Some(rtt_ms) = punched.rtt_ms {
                 sender.seed_rtt(Duration::from_secs_f64((rtt_ms / 1000.0).clamp(0.001, 2.0)));
             }
             let mut last_emit = Instant::now();
             let mut last_speed_t = Instant::now();
-            let mut last_speed_bytes: u64 = 0;
+            let mut last_speed_bytes: Option<u64> = None;
             let mut ewma_bps: f64 = 0.0;
+            let mut latest_pos: Option<(u32, u64, u64)> = None;
 
-            run_sender_stream(&mut sender, &batch, |p| {
+            let res = run_sender_stream(&mut sender, &batch, |p| {
+                latest_pos = Some((p.current_item_index, p.current_item_offset, p.transferred_bytes));
                 let now = Instant::now();
-                let dt_s = now.duration_since(last_speed_t);
-                if dt_s >= SPEED_SAMPLE_INTERVAL {
-                    let delta = p.transferred_bytes.saturating_sub(last_speed_bytes) as f64;
-                    let inst = delta / dt_s.as_secs_f64().max(0.001);
-                    ewma_bps = if ewma_bps <= 0.0 { inst } else { 0.35 * inst + 0.65 * ewma_bps };
-                    last_speed_t = now;
-                    last_speed_bytes = p.transferred_bytes;
+                match last_speed_bytes {
+                    None => {
+                        last_speed_bytes = Some(p.transferred_bytes);
+                        last_speed_t = now;
+                    }
+                    Some(prev_bytes) => {
+                        let dt_s = now.duration_since(last_speed_t);
+                        if dt_s >= SPEED_SAMPLE_INTERVAL {
+                            let delta = p.transferred_bytes.saturating_sub(prev_bytes) as f64;
+                            let inst = delta / dt_s.as_secs_f64().max(0.001);
+                            ewma_bps = if ewma_bps <= 0.0 { inst } else { 0.35 * inst + 0.65 * ewma_bps };
+                            last_speed_t = now;
+                            last_speed_bytes = Some(p.transferred_bytes);
+                        }
+                    }
                 }
-                if now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = now;
+                let emit_ui = now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL;
+                if emit_ui || p.item_changed {
+                    if emit_ui {
+                        last_emit = now;
+                    }
                     let rem = p.total_bytes.saturating_sub(p.transferred_bytes) as f64;
                     let eta_s = if ewma_bps > 1.0 { (rem / ewma_bps).ceil() as i64 } else { -1 };
                     let st = state_prog.clone();
                     let id = tid_prog.clone();
+                    let stop_chk = stop_w.clone();
                     let speed = ewma_bps;
                     rt_handle.spawn(async move {
                         let mut s = st.lock().await;
                         if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
-                            if entry.snapshot.state == TransferState::Active {
-                                entry.snapshot.transferred_bytes = p.transferred_bytes;
-                                entry.snapshot.speed_bps = speed;
-                                entry.snapshot.eta_s = eta_s;
+                            let is_current = entry.resume_epoch == epoch
+                                && entry
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| Arc::ptr_eq(&a.stop, &stop_chk));
+                            if is_current && entry.snapshot.state == TransferState::Active {
                                 entry.current_item_index = p.current_item_index;
                                 entry.current_item_offset = p.current_item_offset;
-                                events::emit_p2p_transfer_update(entry.snapshot.clone());
+                                entry.snapshot.transferred_bytes = p.transferred_bytes;
+                                if emit_ui {
+                                    entry.snapshot.speed_bps = speed;
+                                    entry.snapshot.eta_s = eta_s;
+                                    events::emit_p2p_transfer_update(entry.snapshot.clone());
+                                }
                             }
                         }
                     });
                 }
-            })
+            });
+            (res, latest_pos)
         })
         .await;
 
-        finish_worker(state_bg, tid, peer_uid, outcome, None).await;
+        match outcome {
+            Ok((res, latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(res), None, latest_pos).await
+            }
+            Err(j) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None).await
+            }
+        }
     });
 }
 
@@ -1630,6 +1848,7 @@ async fn spawn_receiver_worker(
     transfer_id: String,
     self_uid: i64,
     peer_uid: i64,
+    epoch: u32,
     sock: UdpSocket,
     keys: crate::media::media_socket::SocketKeys,
     remote_cands: Vec<RemoteCandidate>,
@@ -1641,7 +1860,15 @@ async fn spawn_receiver_worker(
     let download_limit = {
         let mut s = state_arc.lock().await;
         if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-            entry.active = Some(ActiveHandle { stop: stop.clone(), sock: Some(sealed.clone()) });
+            if entry.resume_epoch != epoch || entry.snapshot.state.is_terminal() {
+                return;
+            }
+            if let Some(prev) = entry.active.replace(ActiveHandle {
+                stop: stop.clone(),
+                sock: Some(sealed.clone()),
+            }) {
+                prev.stop.store(true, Ordering::Relaxed);
+            }
         } else {
             return;
         }
@@ -1650,6 +1877,7 @@ async fn spawn_receiver_worker(
 
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
+    let stop_finish = stop.clone();
     crate::rt::spawn(async move {
         let stop_w = stop.clone();
         let sealed_w = sealed.clone();
@@ -1657,15 +1885,22 @@ async fn spawn_receiver_worker(
         let tid_prog = tid.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
-        let outcome = crate::rt::spawn_blocking(move || -> Result<BatchManifest, TransportError> {
-            let punched = punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w)
-                .map_err(|e| match e {
-                    PunchError::Aborted => TransportError::Stopped,
-                    PunchError::NoPath => TransportError::Io(
-                        "Couldn't connect directly (strict/symmetric NAT)".into(),
-                    ),
-                    PunchError::Io(m) => TransportError::Io(m),
-                })?;
+        let outcome = crate::rt::spawn_blocking(move || -> (Result<BatchManifest, TransportError>, Option<(u32, u64, u64)>) {
+            let punched = match punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        Err(match e {
+                            PunchError::Aborted => TransportError::Stopped,
+                            PunchError::NoPath => TransportError::Io(
+                                "Couldn't connect directly (strict/symmetric NAT)".into(),
+                            ),
+                            PunchError::Io(m) => TransportError::Io(m),
+                        }),
+                        None,
+                    );
+                }
+            };
 
             let path_label = if punched.kind == CandidateKind::Host {
                 "LAN".to_string()
@@ -1675,10 +1910,21 @@ async fn spawn_receiver_worker(
             {
                 let st = state_prog.clone();
                 let id = tid_prog.clone();
+                let stop_chk = stop_w.clone();
                 rt_handle.spawn(async move {
                     let mut s = st.lock().await;
                     if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
-                        if matches!(entry.snapshot.state, TransferState::Connecting | TransferState::Reconnecting) {
+                        let is_current = entry.resume_epoch == epoch
+                            && entry
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| Arc::ptr_eq(&a.stop, &stop_chk));
+                        if is_current
+                            && matches!(
+                                entry.snapshot.state,
+                                TransferState::Connecting | TransferState::Reconnecting
+                            )
+                        {
                             entry.auto_retries_used = 0;
                             entry.snapshot.retry_attempt = 0;
                             entry.snapshot.state = TransferState::Active;
@@ -1689,92 +1935,164 @@ async fn spawn_receiver_worker(
                 });
             }
 
-            let mut receiver = ReliableReceiver::new(sealed_w, self_id, stop_w, download_limit);
+            let mut receiver = ReliableReceiver::new(sealed_w, self_id, stop_w.clone(), download_limit);
             let mut last_emit = Instant::now();
             let mut last_speed_t = Instant::now();
-            let mut last_speed_bytes: u64 = spec.resume_byte_offset;
+            let mut last_speed_bytes: Option<u64> = None;
             let mut ewma_bps: f64 = 0.0;
+            let mut latest_pos: Option<(u32, u64, u64)> = None;
 
             let state_m = state_prog.clone();
             let tid_m = tid_prog.clone();
+            let stop_m = stop_w.clone();
             let rt_m = rt_handle.clone();
-            run_receiver_stream(
+            let res = run_receiver_stream(
                 &mut receiver,
                 &spec,
                 |manifest| {
                     let st = state_m.clone();
                     let id = tid_m.clone();
+                    let stop_chk = stop_m.clone();
                     let m = manifest.clone();
                     rt_m.spawn(async move {
                         let mut s = st.lock().await;
                         if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
-                            entry.remote_manifest = Some(m);
+                            let is_current = entry.resume_epoch == epoch
+                                && entry
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| Arc::ptr_eq(&a.stop, &stop_chk));
+                            if is_current {
+                                entry.remote_manifest = Some(m);
+                            }
                         }
                     });
                 },
                 |p| {
-                let now = Instant::now();
-                let dt_s = now.duration_since(last_speed_t);
-                if dt_s >= SPEED_SAMPLE_INTERVAL {
-                    let delta = p.transferred_bytes.saturating_sub(last_speed_bytes) as f64;
-                    let inst = delta / dt_s.as_secs_f64().max(0.001);
-                    ewma_bps = if ewma_bps <= 0.0 { inst } else { 0.35 * inst + 0.65 * ewma_bps };
-                    last_speed_t = now;
-                    last_speed_bytes = p.transferred_bytes;
-                }
-                if now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = now;
-                    let rem = p.total_bytes.saturating_sub(p.transferred_bytes) as f64;
-                    let eta_s = if ewma_bps > 1.0 { (rem / ewma_bps).ceil() as i64 } else { -1 };
-                    let st = state_prog.clone();
-                    let id = tid_prog.clone();
-                    let speed = ewma_bps;
-                    rt_handle.spawn(async move {
-                        let mut s = st.lock().await;
-                        if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
-                            if entry.snapshot.state == TransferState::Active {
-                                entry.snapshot.transferred_bytes = p.transferred_bytes;
-                                entry.snapshot.speed_bps = speed;
-                                entry.snapshot.eta_s = eta_s;
-                                entry.current_item_index = p.current_item_index;
-                                entry.current_item_offset = p.current_item_offset;
-                                events::emit_p2p_transfer_update(entry.snapshot.clone());
+                    latest_pos = Some((p.current_item_index, p.current_item_offset, p.transferred_bytes));
+                    let now = Instant::now();
+                    match last_speed_bytes {
+                        None => {
+                            last_speed_bytes = Some(p.transferred_bytes);
+                            last_speed_t = now;
+                        }
+                        Some(prev_bytes) => {
+                            let dt_s = now.duration_since(last_speed_t);
+                            if dt_s >= SPEED_SAMPLE_INTERVAL {
+                                let delta = p.transferred_bytes.saturating_sub(prev_bytes) as f64;
+                                let inst = delta / dt_s.as_secs_f64().max(0.001);
+                                ewma_bps = if ewma_bps <= 0.0 { inst } else { 0.35 * inst + 0.65 * ewma_bps };
+                                last_speed_t = now;
+                                last_speed_bytes = Some(p.transferred_bytes);
                             }
                         }
-                    });
-                }
-            })
+                    }
+                    let emit_ui = now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL;
+                    if emit_ui || p.item_changed {
+                        if emit_ui {
+                            last_emit = now;
+                        }
+                        let rem = p.total_bytes.saturating_sub(p.transferred_bytes) as f64;
+                        let eta_s = if ewma_bps > 1.0 { (rem / ewma_bps).ceil() as i64 } else { -1 };
+                        let st = state_prog.clone();
+                        let id = tid_prog.clone();
+                        let stop_chk = stop_w.clone();
+                        let speed = ewma_bps;
+                        rt_handle.spawn(async move {
+                            let mut s = st.lock().await;
+                            if let Some(entry) = s.p2p_transfers.entries.get_mut(&id) {
+                                let is_current = entry.resume_epoch == epoch
+                                    && entry
+                                        .active
+                                        .as_ref()
+                                        .is_some_and(|a| Arc::ptr_eq(&a.stop, &stop_chk));
+                                if is_current && entry.snapshot.state == TransferState::Active {
+                                    entry.current_item_index = p.current_item_index;
+                                    entry.current_item_offset = p.current_item_offset;
+                                    entry.snapshot.transferred_bytes = p.transferred_bytes;
+                                    if emit_ui {
+                                        entry.snapshot.speed_bps = speed;
+                                        entry.snapshot.eta_s = eta_s;
+                                        events::emit_p2p_transfer_update(entry.snapshot.clone());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                },
+            );
+            (res, latest_pos)
         })
         .await;
 
         match outcome {
-            Ok(Ok(manifest)) => finish_worker(state_bg, tid, peer_uid, Ok(Ok(())), Some(manifest)).await,
-            Ok(Err(e)) => finish_worker(state_bg, tid, peer_uid, Ok(Err(e)), None).await,
-            Err(j) => finish_worker(state_bg, tid, peer_uid, Err(j), None).await,
+            Ok((Ok(manifest), latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), Some(manifest), latest_pos).await
+            }
+            Ok((Err(e), latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), None, latest_pos).await
+            }
+            Err(j) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None).await
+            }
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_worker(
     state_arc: Arc<tokio::sync::Mutex<AppState>>,
     transfer_id: String,
     peer_uid: i64,
+    epoch: u32,
+    worker_stop: Arc<AtomicBool>,
     outcome: Result<Result<(), TransportError>, tokio::task::JoinError>,
     received_manifest: Option<BatchManifest>,
+    final_pos: Option<(u32, u64, u64)>,
 ) {
     let mut send_complete = false;
+    let mut part_to_delete: Option<PathBuf> = None;
     {
         let mut s = state_arc.lock().await;
         let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
             return;
         };
+        // Even if `pause_transfer` already took `entry.active` and set state to `Paused`,
+        // persist the final flushed `(item_index, item_offset, transferred_bytes)` for this
+        // epoch so resuming never loses bytes flushed during teardown.
+        if matches!(outcome, Ok(Err(TransportError::Stopped))) {
+            if entry.resume_epoch == epoch && entry.snapshot.state == TransferState::Paused {
+                if let Some((idx, off, xfer)) = final_pos {
+                    entry.current_item_index = idx;
+                    entry.current_item_offset = off;
+                    entry.snapshot.transferred_bytes = xfer.max(entry.snapshot.transferred_bytes);
+                }
+            }
+            return;
+        }
+        // Ignore exits from superseded workers (e.g. a slow-exiting prior epoch).
+        let is_current = entry.resume_epoch == epoch
+            && entry
+                .active
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.stop, &worker_stop));
+        if !is_current {
+            return;
+        }
         entry.active = None;
+        if let Some((idx, off, xfer)) = final_pos {
+            entry.current_item_index = idx;
+            entry.current_item_offset = off;
+            entry.snapshot.transferred_bytes = xfer.max(entry.snapshot.transferred_bytes);
+        }
         if let Some(m) = received_manifest {
             entry.remote_manifest = Some(m);
         }
         match outcome {
             Ok(Ok(())) => {
+                clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Done;
+                entry.snapshot.resumable = false;
                 entry.snapshot.transferred_bytes = entry.snapshot.total_bytes;
                 entry.snapshot.speed_bps = 0.0;
                 entry.snapshot.eta_s = 0;
@@ -1784,7 +2102,7 @@ async fn finish_worker(
                 send_complete = true;
             }
             Ok(Err(TransportError::Stopped)) => {
-                // Local pause or cancel already updated the state and emitted.
+                // Handled above.
             }
             Ok(Err(TransportError::PausedByPeer)) => {
                 if !entry.snapshot.state.is_terminal() {
@@ -1797,7 +2115,10 @@ async fn finish_worker(
             }
             Ok(Err(TransportError::PeerAborted(reason))) => {
                 if !entry.snapshot.state.is_terminal() {
+                    part_to_delete = current_part_path(entry);
+                    clear_entry_payloads(entry);
                     entry.snapshot.state = TransferState::Cancelled;
+                    entry.snapshot.resumable = false;
                     entry.snapshot.speed_bps = 0.0;
                     entry.snapshot.eta_s = -1;
                     entry.snapshot.finished_at = Some(now_ms());
@@ -1882,6 +2203,9 @@ async fn finish_worker(
                     entry.snapshot.eta_s = -1;
                     entry.snapshot.finished_at = Some(now_ms());
                     entry.snapshot.resumable = entry.accepted && !is_integrity;
+                    if !entry.snapshot.resumable {
+                        clear_entry_payloads(entry);
+                    }
                     entry.snapshot.error = Some(if entry.snapshot.resumable && entry.snapshot.transferred_bytes > 0 {
                         "Connection interrupted".into()
                     } else {
@@ -1893,6 +2217,8 @@ async fn finish_worker(
             Err(join_err) => {
                 if !entry.snapshot.state.is_terminal() {
                     entry.snapshot.state = TransferState::Failed;
+                    entry.snapshot.resumable = false;
+                    clear_entry_payloads(entry);
                     entry.snapshot.speed_bps = 0.0;
                     entry.snapshot.eta_s = -1;
                     entry.snapshot.finished_at = Some(now_ms());
@@ -1901,6 +2227,12 @@ async fn finish_worker(
                 }
             }
         }
+    }
+    if let Some(p) = part_to_delete {
+        let _ = crate::rt::spawn_blocking(move || {
+            let _ = std::fs::remove_file(p);
+        })
+        .await;
     }
     if send_complete {
         let _ = send_central_signal(

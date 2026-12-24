@@ -1451,7 +1451,7 @@ pub fn run_audio_pipeline(
                             match encode_result {
                                 Ok(len) => {
                                     if carries_audio {
-                                        super::clip::recorder().record_own_voice(&opus_out[..len], true);
+                                        super::clip::recorder().record_own_voice(sequence, &opus_out[..len], true);
                                     }
                                     let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                     flagged[0] = flags;
@@ -1529,7 +1529,7 @@ pub fn run_audio_pipeline(
                             };
                             if let Ok(len) = encode_result {
                                 if carries_audio {
-                                    super::clip::recorder().record_own_voice(&opus_out[..len], true);
+                                    super::clip::recorder().record_own_voice(sequence, &opus_out[..len], true);
                                 }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
@@ -1720,7 +1720,7 @@ pub fn run_audio_pipeline(
                         match encode_result {
                             Ok(len) => {
                                 if carries_audio {
-                                    super::clip::recorder().record_own_voice(&opus_out[..len], false);
+                                    super::clip::recorder().record_own_voice(sequence, &opus_out[..len], false);
                                 }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
@@ -1795,7 +1795,7 @@ pub fn run_audio_pipeline(
                         };
                         if let Ok(len) = encode_result {
                             if carries_audio {
-                                super::clip::recorder().record_own_voice(&opus_out[..len], false);
+                                super::clip::recorder().record_own_voice(sequence, &opus_out[..len], false);
                             }
                             let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                             flagged[0] = flags;
@@ -2328,6 +2328,7 @@ pub(crate) fn on_voice_datagram(
         if let Ok(peer_uid) = peer.name.parse::<i64>() {
             super::clip::recorder().record_peer_voice(
                 peer_uid,
+                sequence,
                 opus_data,
                 peer_stereo,
                 is_silence,
@@ -2363,7 +2364,7 @@ pub(crate) fn on_voice_datagram(
         // Tauri-era MSE video buffer; with WebCodecs video painting
         // immediately it had become a pure audio-behind-video lag (see
         // peer.rs).
-        super::clip::recorder().record_watched_stream_audio(&peer.name, opened);
+        super::clip::recorder().record_watched_stream_audio(&peer.name, sequence, opened);
         peer.stream_jitter.push_slice_at(sequence, opened, clock(), false);
     }
     if inserted { Datagram::NewPeer } else { Datagram::Other }

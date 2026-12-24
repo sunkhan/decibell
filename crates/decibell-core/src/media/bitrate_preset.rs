@@ -43,13 +43,16 @@ pub fn detail_opts(encoder_name: &str) -> &'static [(&'static str, &'static str)
 /// Range Extensions), laid over `preset_for` / `nvenc_linux_opts` / `vaapi_opts`:
 ///  - `hevc_nvenc`: `profile=rext` + `rgb_mode=yuv444` (FFmpeg 8
 ///    `libavcodec/nvenc_hevc.c` / `nvenc.c`: converts packed `BGRA` input
-///    directly to YUV 4:4:4 on the GPU instead of downsampling to 4:2:0).
+///    directly to YUV 4:4:4 on the GPU instead of downsampling to 4:2:0) +
+///    `slices=4` so viewers' `FF_THREAD_SLICE` software HEVC decoder decodes
+///    4 slices in parallel across CPU cores with zero added latency (overrides
+///    Linux's 4:2:0 Chromium-compat `slices=1`).
 ///  - `hevc_qsv` / `hevc_vaapi`: `profile=rext` (paired with `AV_PIX_FMT_VUYX`
 ///    / `DXGI_FORMAT_AYUV` 4:4:4 input surfaces on Intel Gen12/Xe/Arc+).
 /// Every other encoder (AMF, H.264, AV1, software) returns empty.
 pub fn chroma_444_opts(encoder_name: &str) -> &'static [(&'static str, &'static str)] {
     match encoder_name {
-        "hevc_nvenc" => &[("profile", "rext"), ("rgb_mode", "yuv444")],
+        "hevc_nvenc" => &[("profile", "rext"), ("rgb_mode", "yuv444"), ("slices", "4")],
         "hevc_qsv" | "hevc_vaapi" => &[("profile", "rext")],
         _ => &[],
     }
@@ -744,18 +747,24 @@ mod tests {
 
     #[test]
     fn chroma_444_opts_use_verified_ffmpeg_8_rext_and_rgb_mode_spellings() {
-        assert_eq!(chroma_444_opts("hevc_nvenc"), &[("profile", "rext"), ("rgb_mode", "yuv444")]);
+        assert_eq!(
+            chroma_444_opts("hevc_nvenc"),
+            &[("profile", "rext"), ("rgb_mode", "yuv444"), ("slices", "4")]
+        );
         assert_eq!(chroma_444_opts("hevc_qsv"), &[("profile", "rext")]);
         assert_eq!(chroma_444_opts("hevc_vaapi"), &[("profile", "rext")]);
         for name in ["h264_nvenc", "av1_nvenc", "hevc_amf", "h264_qsv", "av1_qsv", "h264_vaapi", "libsvtav1"] {
             assert!(chroma_444_opts(name).is_empty(), "{name} should not claim 4:4:4 opts");
         }
-        // No collision with base HEVC preset keys on Windows or Linux.
+        // No unintended collision with base HEVC preset keys on Windows or Linux
+        // (`slices=4` intentionally overrides Linux's 4:2:0 `slices=1` for parallel SW decode).
         let win_keys: Vec<&str> = preset_for("hevc_nvenc").opts.iter().map(|(k, _)| *k).collect();
         let lin_keys: Vec<&str> = nvenc_linux_opts("hevc_nvenc", 2560, 1440, 30).iter().map(|(k, _)| *k).collect();
         for (k, _) in chroma_444_opts("hevc_nvenc") {
             assert!(!win_keys.contains(k), "Windows hevc_nvenc duplicate key {k}");
-            assert!(!lin_keys.contains(k), "Linux hevc_nvenc duplicate key {k}");
+            if *k != "slices" {
+                assert!(!lin_keys.contains(k), "Linux hevc_nvenc duplicate key {k}");
+            }
         }
     }
 }

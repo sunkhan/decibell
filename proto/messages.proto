@@ -2966,8 +2966,8 @@ message StreamPluginData {
 }
 
 // Bidirectional E2EE live stream annotation relay (never persisted).
-// Relayed between an active streamer and their current watchers (voice channel)
-// or between peers in a DM call.
+// Relayed between an active streamer and their current watchers (community voice).
+// In P2P DM calls, annotations travel directly over the call's MediaSocket::Sealed UDP.
 message StreamAnnotation {
   int64  from_uid         = 1;  // server-stamped; clients never trust sender value
   int64  stream_owner_uid = 2;  // stream owner in community voice (0 in DM calls)
@@ -2977,6 +2977,9 @@ message StreamAnnotation {
   bool   policy_update    = 6;  // streamer toggled annotations_enabled / annotations_friends_only mid-stream
   bool   enabled          = 7;  // policy_update: new annotations_enabled flag
   bool   friends_only     = 8;  // policy_update: new annotations_friends_only flag
+  bool   sync_request     = 9;  // watcher->streamer: route to streamer only even when viewers cannot annotate
+  int64  block_uid        = 10; // streamer-only: update server-side blocked annotator set for this stream
+  bool   block_state      = 11; // true = block block_uid from relaying, false = unblock
 }
 
 message CallSignal {
@@ -2999,7 +3002,7 @@ message CallSignal {
     DECLINED_ELSEWHERE = 12;
     TAKEOVER = 13;     // either side in an answered call: remote game takeover control
     PLUGIN_DATA = 14;  // streamer→peer in an answered call: opaque stream plugin sideband
-    ANNOTATION = 15;   // either side in an answered call: E2EE live stream annotation
+    ANNOTATION = 15;   // deprecated: DM annotations travel directly over P2P UDP (reserved for wire compatibility)
   }
   Kind kind = 1;
   string call_id = 2;                     // caller-minted UUID

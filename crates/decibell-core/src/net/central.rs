@@ -1125,15 +1125,9 @@ impl CentralClient {
                         continue;
                     }
                     if sig.kind == call_signal::Kind::Annotation as i32 {
-                        if let Some(ann) = sig.annotation {
-                            crate::api::annotations::handle_inbound_call(
-                                &state,
-                                &sig.call_id,
-                                sig.from_uid,
-                                ann,
-                            )
-                            .await;
-                        }
+                        // DM call annotations now travel directly over the P2P call UDP
+                        // `MediaSocket::Sealed` (PACKET_TYPE_ANNOTATION = 14); ignore any
+                        // legacy Central TCP annotation signals.
                         continue;
                     }
                     let stream = sig.stream.as_ref().map(|m| events::CallStreamMetaPayload {

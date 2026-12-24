@@ -105,3 +105,9 @@ pub async fn render_preview_audio_wav(
     })
     .await
 }
+
+/// Sweep stale temporary clip preview WAVs and share MP4s (> 24 h old).
+/// Synchronous filesystem sweep — call from a background worker.
+pub fn cleanup_stale_temp_files() {
+    clip::cleanup_stale_temp_files();
+}

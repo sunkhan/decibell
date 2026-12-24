@@ -42,7 +42,9 @@
 //! slot is issued after every draw that sampled its previous picture.
 
 mod d3d11va;
+mod nvdec;
 mod slots;
+mod unpack;
 mod upload;
 
 use std::ffi::c_void;
@@ -52,10 +54,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use ffmpeg_sys_next as ff;
 use gpui_windows::windows::Win32::Graphics::Direct3D11::{
     D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11VideoDevice,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11VideoDevice,
 };
-use gpui_windows::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use gpui_windows::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12};
 use gpui_windows::windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use gpui_windows::windows::core::{GUID, Interface};
 use gpui_windows::{D3d11ContextGuard, D3d11Devices};
@@ -139,6 +141,8 @@ pub(crate) struct GpuDevice {
     /// FFmpeg's device context. First field: dropped before `multithread`, which its lock
     /// callbacks borrow.
     hw: OnceLock<Result<HwDevice, String>>,
+    /// Compiled `DXGI_FORMAT_AYUV -> R8 + R8G8` compute shader for 4:4:4 hardware decode.
+    ayuv_shader: OnceLock<Result<ID3D11ComputeShader, String>>,
     multithread: Option<ID3D11Multithread>,
     pub devices: D3d11Devices,
 }
@@ -160,9 +164,20 @@ impl GpuDevice {
     fn new(devices: D3d11Devices) -> Arc<Self> {
         Arc::new(Self {
             hw: OnceLock::new(),
+            ayuv_shader: OnceLock::new(),
             multithread: devices.context.cast().ok(),
             devices,
         })
+    }
+
+    pub fn ayuv_unpack_shader(&self) -> DecodeResult<ID3D11ComputeShader> {
+        let compiled = self
+            .ayuv_shader
+            .get_or_init(|| unpack::compile_ayuv_shader(self.device()));
+        match compiled {
+            Ok(shader) => Ok(shader.clone()),
+            Err(message) => Err(DecodeError::decoder(message.clone())),
+        }
     }
 
     pub fn device(&self) -> &ID3D11Device {
@@ -268,6 +283,48 @@ fn decoder_profile(codec: Codec) -> Option<GUID> {
     }
 }
 
+/// DXVA2 / D3D11VA HEVC Range Extensions Main 4:4:4 (8-bit) profile GUIDs:
+/// - Standard / NVIDIA `DXVA_ModeHEVC_VLD_Main444` (`4008018f-f537-4b36-98cf-61af8a2c1a33`)
+/// - Intel `DXVA_ModeHEVC_VLD_Main444_Intel` (`41a5af96-e415-4b0c-9d03-907858e23e78`)
+const HEVC_444_PROFILES: [GUID; 2] = [
+    GUID::from_values(
+        0x4008018f,
+        0xf537,
+        0x4b36,
+        [0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33],
+    ),
+    GUID::from_values(
+        0x41a5af96,
+        0xe415,
+        0x4b0c,
+        [0x9d, 0x03, 0x90, 0x78, 0x58, 0xe2, 0x3e, 0x78],
+    ),
+];
+
+/// Whether the driver lists an 8-bit HEVC 4:4:4 decoder profile that outputs `DXGI_FORMAT_AYUV`.
+fn driver_decodes_hevc_444(device: &ID3D11Device) -> Result<(), String> {
+    let video: ID3D11VideoDevice = device
+        .cast()
+        .map_err(|error| format!("the device has no Direct3D 11 video interface: {error}"))?;
+    // Safety: queries on the free-threaded video device; index is bounded by profile count.
+    unsafe {
+        let count = video.GetVideoDecoderProfileCount();
+        for index in 0..count {
+            let Ok(profile) = video.GetVideoDecoderProfile(index) else {
+                continue;
+            };
+            if HEVC_444_PROFILES.contains(&profile)
+                && video
+                    .CheckVideoDecoderFormat(&profile, DXGI_FORMAT_AYUV)
+                    .is_ok_and(|supported| supported.as_bool())
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err("the GPU driver has no HEVC 4:4:4 AYUV hardware decoder".into())
+}
+
 /// Whether the driver lists a decoder for `codec` that outputs NV12. Listing is not decoding:
 /// the probe opens the decoder and decodes a frame.
 fn driver_decodes(device: &ID3D11Device, codec: Codec) -> Result<(), String> {
@@ -297,17 +354,38 @@ fn driver_decodes(device: &ID3D11Device, codec: Codec) -> Result<(), String> {
     }
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+fn is_nvidia_adapter(devices: &D3d11Devices) -> bool {
+    unsafe { devices.adapter.GetDesc1() }
+        .is_ok_and(|desc| desc.VendorId == NVIDIA_VENDOR_ID)
+}
+
 pub(crate) struct WindowsBackend {
     /// The device the current decoders are on. Weak: with the last decoder it goes, and with
     /// it FFmpeg's device context.
     device: Mutex<Weak<GpuDevice>>,
+    /// Windows NVDEC CUDA context on the renderer's NVIDIA adapter. Weak: created only while a
+    /// Windows NVDEC (e.g. 4:4:4) decoder is open, freed as soon as the last one closes.
+    cuda: Mutex<Weak<nvdec::WinCudaDevice>>,
 }
 
 impl WindowsBackend {
     pub fn new() -> Self {
         Self {
             device: Mutex::new(Weak::new()),
+            cuda: Mutex::new(Weak::new()),
         }
+    }
+
+    fn cuda(&self, device: &GpuDevice) -> DecodeResult<Arc<nvdec::WinCudaDevice>> {
+        let mut cached = self.cuda.lock();
+        if let Some(cuda) = cached.upgrade() {
+            return Ok(cuda);
+        }
+        let cuda = nvdec::WinCudaDevice::open(device)?;
+        *cached = Arc::downgrade(&cuda);
+        Ok(cuda)
     }
 
     /// The renderer's current device, wrapped.
@@ -328,13 +406,22 @@ impl WindowsBackend {
 }
 
 impl Backend for WindowsBackend {
-    /// D3D11VA (every vendor's hardware decoder on Windows), then software. Without a device
-    /// there is nothing to upload to either: software, which then waits for one.
+    /// D3D11VA (every vendor's primary 4:2:0 hardware decoder on Windows), then NVDEC on
+    /// NVIDIA GPUs (for zero-copy HEVC 4:4:4 hardware decode via CUDA -> D3D11 interop),
+    /// then software. Without a device there is nothing to upload to either: software, which
+    /// then waits for one.
     fn order(&self) -> Order {
-        if self.ready() {
-            Order::new(&[DecodeBackend::D3d11va, DecodeBackend::Software])
+        let Some(devices) = gpui_windows::shared_devices().filter(|d| !d.removed()) else {
+            return Order::SOFTWARE;
+        };
+        if is_nvidia_adapter(&devices) && nvdec::is_cuda_available() {
+            Order::new(&[
+                DecodeBackend::D3d11va,
+                DecodeBackend::Nvdec,
+                DecodeBackend::Software,
+            ])
         } else {
-            Order::SOFTWARE
+            Order::new(&[DecodeBackend::D3d11va, DecodeBackend::Software])
         }
     }
 
@@ -349,11 +436,49 @@ impl Backend for WindowsBackend {
         let opened = (|| -> DecodeResult<Box<dyn PictureDecoder>> {
             match backend {
                 DecodeBackend::D3d11va => {
-                    driver_decodes(device.device(), codec).map_err(DecodeError::decoder)?;
+                    if target.wide_chroma() {
+                        if codec != Codec::Hevc {
+                            return Err(DecodeError::decoder(format!(
+                                "{} 4:4:4 has no D3D11VA unpack path (software decodes it)",
+                                codec.label()
+                            )));
+                        }
+                        driver_decodes_hevc_444(device.device()).map_err(DecodeError::decoder)?;
+                    } else {
+                        driver_decodes(device.device(), codec).map_err(DecodeError::decoder)?;
+                    }
                     let hw_device = device.hw_device()?;
                     Ok(Box::new(d3d11va::D3d11vaDecoder::open(
                         device.clone(),
                         hw_device,
+                        codec,
+                        description,
+                        target,
+                    )?))
+                }
+                DecodeBackend::Nvdec => {
+                    if !is_nvidia_adapter(&device.devices) {
+                        return Err(DecodeError::decoder(
+                            "NVDEC requires an NVIDIA GPU adapter",
+                        ));
+                    }
+                    // Pre-check hardware decode support BEFORE allocating a CUDA context so
+                    // unsupported codecs (e.g. AV1 on Turing) fail in microseconds with 0 VRAM.
+                    if target.wide_chroma() {
+                        if codec != Codec::Hevc {
+                            return Err(DecodeError::decoder(format!(
+                                "{} 4:4:4 has no NVDEC unpack path (software decodes it)",
+                                codec.label()
+                            )));
+                        }
+                        driver_decodes_hevc_444(device.device()).map_err(DecodeError::decoder)?;
+                    } else {
+                        driver_decodes(device.device(), codec).map_err(DecodeError::decoder)?;
+                    }
+                    let cuda = self.cuda(&device)?;
+                    Ok(Box::new(nvdec::WinNvdecDecoder::open(
+                        device.clone(),
+                        cuda,
                         codec,
                         description,
                         target,
@@ -369,7 +494,7 @@ impl Backend for WindowsBackend {
                         target.reorder(),
                     )?))
                 }
-                DecodeBackend::VulkanVideo | DecodeBackend::Nvdec | DecodeBackend::Vaapi => {
+                DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => {
                     Err(DecodeError::decoder(format!(
                         "{} decode is not built for this platform",
                         backend.label()
@@ -405,10 +530,41 @@ impl Backend for WindowsBackend {
                 }
                 .filter(listed)
             }
-            DecodeBackend::VulkanVideo | DecodeBackend::Nvdec | DecodeBackend::Vaapi => {
+            DecodeBackend::Nvdec => {
+                let listed = gpui_windows::shared_devices()
+                    .filter(|devices| !devices.removed())
+                    .is_some_and(|devices| {
+                        is_nvidia_adapter(&devices)
+                            && nvdec::is_cuda_available()
+                            && driver_decodes(&devices.device, codec).is_ok()
+                    });
+                CodecSupport {
+                    codec,
+                    path: Some(DecodePath::Hardware),
+                    backend: Some(backend),
+                    probed: false,
+                    max_size: None,
+                }
+                .filter(listed)
+            }
+            DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => {
                 CodecSupport::none(codec)
             }
         }
+    }
+
+    fn supports_wide_chroma(&self, backend: DecodeBackend, codec: Codec) -> bool {
+        // Upstream FFmpeg 8.0 offers hardware HEVC 4:4:4 through `"cuda"` (NVDEC), not `"d3d11"`.
+        // Route HEVC 4:4:4 on NVIDIA GPUs straight to zero-copy Windows NVDEC (CUDA -> D3D11)
+        // and silently skip D3D11VA until FFmpeg exposes D3D11VA RExt 4:4:4.
+        backend == DecodeBackend::Nvdec
+            && codec == Codec::Hevc
+            && nvdec::is_cuda_available()
+            && gpui_windows::shared_devices()
+                .filter(|devices| !devices.removed())
+                .is_some_and(|devices| {
+                    is_nvidia_adapter(&devices) && driver_decodes_hevc_444(&devices.device).is_ok()
+                })
     }
 
     fn device_key(&self) -> Option<String> {

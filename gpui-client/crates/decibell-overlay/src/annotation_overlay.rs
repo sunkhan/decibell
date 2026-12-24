@@ -272,6 +272,24 @@ mod windows_platform {
         }
 
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let key = (
+            raw_hwnd,
+            monitor.0 as usize,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+        );
+        thread_local! {
+            static LAST_WINDOW_TARGET: std::cell::Cell<Option<((usize, usize, i32, i32, i32, i32), CaptureTarget)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        if let Some((cached_key, cached_target)) = LAST_WINDOW_TARGET.with(|c| c.get())
+            && cached_key == key
+        {
+            return Some(cached_target);
+        }
+
         let display_id = if !monitor.is_invalid() {
             let candidate = DisplayId::new(monitor.0 as u64);
             if cx.displays().iter().any(|d| d.id() == candidate) {
@@ -299,11 +317,13 @@ mod windows_platform {
             ),
         );
 
-        Some(CaptureTarget {
+        let target = CaptureTarget {
             display_id,
             bounds,
             is_window: true,
-        })
+        };
+        LAST_WINDOW_TARGET.with(|c| c.set(Some((key, target))));
+        Some(target)
     }
 }
 
