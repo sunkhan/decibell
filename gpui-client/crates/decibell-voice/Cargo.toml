@@ -26,6 +26,8 @@ decibell-common.workspace = true
 decibell-shell.workspace = true
 decibell-plugins.workspace = true
 decibell-video.workspace = true
+decibell-media.workspace = true
+decibell-attachments.workspace = true
 # The core's API (stream volume, keyframe requests) and its event payloads (the fixtures).
 # zbus on async-io, as every crate of this client takes the core (HANDOFF.md §5).
 decibell-core = { path = "../../../crates/decibell-core", default-features = false, features = ["zbus-async-io"] }

@@ -64,7 +64,7 @@ pub fn ptt_release_delay_ms(s: &AppSettings) -> u32 {
 }
 
 /// The actions, in the Keybinds tab's order, with their labels and whether they are held.
-pub const HOTKEY_ACTIONS: [(Action, &str, bool); 11] = [
+pub const HOTKEY_ACTIONS: [(Action, &str, bool); 12] = [
     (Action::PushToTalk, "Push to talk", true),
     (Action::ToggleMute, "Toggle mute", false),
     (Action::ToggleDeafen, "Toggle deafen", false),
@@ -76,6 +76,7 @@ pub const HOTKEY_ACTIONS: [(Action, &str, bool); 11] = [
     (Action::ToggleOverlayLock, "Toggle overlay interaction", false),
     (Action::HoldOverlayInteract, "Hold to interact with overlay", true),
     (Action::ToggleOverlayVisible, "Toggle overlay visibility", false),
+    (Action::SaveClip, "Save clip", false),
 ];
 
 /// The saved bindings this build understands: an unknown action or an empty combo is

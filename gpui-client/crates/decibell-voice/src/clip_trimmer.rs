@@ -1,0 +1,1598 @@
+//! Modern Clip Trimmer & Per-Speaker Audio Mixer modal.
+//!
+//! Opened from the "Edit / Share" toast action after saving a clip or from Settings → Clips.
+//! Features:
+//! - Live hardware-decoded video preview via `decibell-media::Player` + `decibell-video::VideoView`.
+//! - Interactive dual-handle timeline with keyframe ticks, dimmed trim curtains, playhead scrubbing,
+//!   and per-speaker speech-activity lanes.
+//! - Per-speaker audio toggles (click any speaker chip to remove their voice from the clip) with
+//!   fast background audio remixing for live preview, plus transparent `FLAG_NO_CLIP` opt-out badges.
+//! - Local Save Over / Save Copy with Single / Dual / 3-Track selector, and one-click Share to Chat
+//!   (always single mixed track) with target channel selector and server attachment-cap feedback.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use decibell_attachments::upload::UploadSource;
+use decibell_common::{BoundsCell, Watch};
+use decibell_core::config::ClipExportTracks;
+use decibell_core::media::clip::{ExportEditedClipRequest, SavedClipInfo};
+use decibell_media::{Open, Phase, Player};
+use decibell_model::actions::clips as clip_actions;
+use decibell_model::stores::community::ChannelKind;
+use decibell_model::stores::overlays::modal;
+use decibell_model::stores::permissions::perm;
+use decibell_model::{ChannelId, Model, ServerId, actions};
+use decibell_ui::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CloseRequest, FontRole, Icon, IconName,
+    Label, Modal, Segment, SegmentedControl, Select, SelectOption, SelectSize, title_tooltip,
+};
+use decibell_video::{Fit, VideoHub, VideoView};
+use futures::StreamExt as _;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, SharedString, Task, Window, div, prelude::*, px,
+};
+
+/// Minimum trim selection length (500 ms).
+const MIN_SELECTION_MS: u64 = 500;
+/// Width of each draggable trim handle pill.
+const HANDLE_W: f32 = 12.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    Start,
+    End,
+    Playhead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShareChannelOption {
+    server: ServerId,
+    channel: ChannelId,
+    label: String,
+    max_attachment_bytes: i64,
+}
+
+/// Overlay host mounted once by `decibell_voice::init`: draws the Clip Trimmer whenever
+/// `model.overlays.clip_trimmer_id` is set.
+pub struct ClipTrimmerOverlay {
+    active_clip_id: Option<u64>,
+    clip: Option<SavedClipInfo>,
+    /// Main video (+ default audio) player reading the saved MP4 from disk.
+    player: Option<Player>,
+    /// Optional custom-mixed audio player (temporary WAV) active whenever the user toggles
+    /// Stream Audio, Voice Chat, or an individual speaker chip.
+    preview_audio: Option<Player>,
+    preview_wav_path: Option<PathBuf>,
+    preview_mix_dirty: bool,
+    preview_mix_rendering: bool,
+    preview_mix_gen: u64,
+    _preview_mix_task: Option<Task<()>>,
+
+    // Trim & transport state (ms)
+    start_ms: u64,
+    end_ms: u64,
+    playhead_ms: u64,
+    loop_range: bool,
+    volume: f32,
+    preview_muted: bool,
+    dragging: Option<DragTarget>,
+    timeline_bounds: BoundsCell,
+
+    // Audio mixer state
+    include_stream_audio: bool,
+    include_voice: bool,
+    muted_speakers: HashSet<i64>,
+
+    // Export / Share state
+    export_tracks: ClipExportTracks,
+    share_channels: Vec<ShareChannelOption>,
+    selected_share_idx: usize,
+    busy: bool,
+    status_note: Option<SharedString>,
+    error_note: Option<SharedString>,
+
+    _player_wake: Option<Task<()>>,
+    _playhead_poll: Option<Task<()>>,
+    _watch: Watch,
+}
+
+impl ClipTrimmerOverlay {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let model = Model::global(cx).clone();
+        let mut watch = Watch::new();
+        watch.store(&model.overlays, cx);
+        Self {
+            active_clip_id: None,
+            clip: None,
+            player: None,
+            preview_audio: None,
+            preview_wav_path: None,
+            preview_mix_dirty: false,
+            preview_mix_rendering: false,
+            preview_mix_gen: 0,
+            _preview_mix_task: None,
+            start_ms: 0,
+            end_ms: 0,
+            playhead_ms: 0,
+            loop_range: true,
+            volume: 1.0,
+            preview_muted: false,
+            dragging: None,
+            timeline_bounds: BoundsCell::default(),
+            include_stream_audio: true,
+            include_voice: true,
+            muted_speakers: HashSet::new(),
+            export_tracks: ClipExportTracks::Single,
+            share_channels: Vec::new(),
+            selected_share_idx: 0,
+            busy: false,
+            status_note: None,
+            error_note: None,
+            _player_wake: None,
+            _playhead_poll: None,
+            _watch: watch,
+        }
+    }
+
+    fn sync_open_state(&mut self, cx: &mut Context<Self>) {
+        let model = Model::global(cx).clone();
+        let requested = {
+            let ov = model.overlays.read(cx);
+            if ov.is_open(modal::CLIP_TRIMMER) {
+                ov.clip_trimmer_id
+            } else {
+                None
+            }
+        };
+
+        if requested == self.active_clip_id {
+            return;
+        }
+
+        self.teardown_players();
+        self.active_clip_id = requested;
+        self.clip = None;
+        self.busy = false;
+        self.status_note = None;
+        self.error_note = None;
+        self.dragging = None;
+
+        let Some(clip_id) = requested else {
+            return;
+        };
+
+        let Some(info) = clip_actions::recent_clip(clip_id) else {
+            self.error_note = Some("This clip is no longer in the recent session cache.".into());
+            return;
+        };
+
+        self.start_ms = 0;
+        self.end_ms = info.duration_ms.max(MIN_SELECTION_MS);
+        self.playhead_ms = 0;
+        self.include_stream_audio = info.has_stream_audio;
+        self.include_voice = info.include_voice_default;
+        self.muted_speakers.clear();
+        self.preview_mix_dirty = false;
+        self.preview_mix_rendering = false;
+        self.export_tracks = model.settings.read(cx).get().clips.export_tracks;
+        self.refresh_share_channels(cx);
+        self.open_video_player(&info, cx);
+        self.clip = Some(info);
+    }
+
+    fn teardown_players(&mut self) {
+        self._player_wake = None;
+        self._playhead_poll = None;
+        self._preview_mix_task = None;
+        self.player = None;
+        self.preview_audio = None;
+        if let Some(wav) = self.preview_wav_path.take() {
+            let _ = std::fs::remove_file(wav);
+        }
+    }
+
+    fn output_device_name(cx: &App) -> Option<String> {
+        let s = Model::global(cx).settings.read(cx).get();
+        if s.separate_stream_output {
+            s.stream_output_device.clone()
+        } else {
+            s.output_device.clone()
+        }
+    }
+
+    fn open_video_player(&mut self, info: &SavedClipInfo, cx: &mut Context<Self>) {
+        let Ok(file) = std::fs::File::open(&info.path) else {
+            self.error_note = Some("Saved clip file could not be opened for preview.".into());
+            return;
+        };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let output = decibell_media::device_output(Self::output_device_name(cx));
+        let player = Player::open(Open {
+            source: Box::new(file),
+            video: Some(VideoHub::global(cx)),
+            key: format!("clip-trimmer:{}", info.clip_id),
+            output,
+            start_at: 0,
+            play: true,
+            volume: self.volume,
+            muted: self.preview_muted,
+            on_change: Box::new(move || {
+                let _ = tx.unbounded_send(());
+            }),
+        });
+        self.player = Some(player);
+
+        self._player_wake = Some(cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_playhead_poll(cx);
+                    cx.notify();
+                });
+            }
+        }));
+        self.sync_playhead_poll(cx);
+    }
+
+    fn sync_playhead_poll(&mut self, cx: &mut Context<Self>) {
+        let playing = self.player.as_ref().is_some_and(Player::is_playing);
+        if playing && self._playhead_poll.is_none() {
+            self._playhead_poll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(33)).await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            let Some((pos_ms, playing)) = this
+                                .player
+                                .as_ref()
+                                .map(|p| ((p.position().max(0) as u64) / 1000, p.is_playing()))
+                            else {
+                                return false;
+                            };
+                            if this.dragging.is_none() {
+                                this.playhead_ms = pos_ms;
+                            }
+                            if playing && pos_ms >= this.end_ms && this.end_ms > this.start_ms {
+                                if this.loop_range {
+                                    this.seek_all(this.start_ms);
+                                } else {
+                                    if let Some(p) = this.player.as_ref() {
+                                        p.pause();
+                                    }
+                                    if let Some(a) = this.preview_audio.as_ref() {
+                                        a.pause();
+                                    }
+                                }
+                            }
+                            cx.notify();
+                            this.player.as_ref().is_some_and(Player::is_playing)
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        let _ = this.update(cx, |this, _| {
+                            this._playhead_poll = None;
+                        });
+                        break;
+                    }
+                }
+            }));
+        } else if !playing {
+            self._playhead_poll = None;
+        }
+    }
+
+    fn seek_all(&mut self, ms: u64) {
+        let dur = self.clip.as_ref().map_or(0, |c| c.duration_ms);
+        let clamped = ms.min(dur);
+        self.playhead_ms = clamped;
+        let us = (clamped as i64).saturating_mul(1000);
+        if let Some(p) = self.player.as_ref() {
+            p.seek(us);
+        }
+        if let Some(a) = self.preview_audio.as_ref() {
+            a.seek(us);
+        }
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = self.player.as_ref() else { return };
+        if player.is_playing() {
+            player.pause();
+            if let Some(a) = self.preview_audio.as_ref() {
+                a.pause();
+            }
+        } else {
+            if self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms {
+                self.seek_all(self.start_ms);
+            }
+            if let Some(p) = self.player.as_ref() {
+                p.play();
+            }
+            if let Some(a) = self.preview_audio.as_ref() {
+                a.play();
+            }
+        }
+        self.sync_playhead_poll(cx);
+        cx.notify();
+    }
+
+    fn toggle_preview_mute(&mut self, cx: &mut Context<Self>) {
+        self.preview_muted = !self.preview_muted;
+        self.apply_audio_routing();
+        cx.notify();
+    }
+
+    fn apply_audio_routing(&self) {
+        let using_custom = self.preview_audio.is_some();
+        if let Some(p) = self.player.as_ref() {
+            // Mute the video file's original audio whenever the custom preview WAV is active.
+            p.set_volume(self.volume, self.preview_muted || using_custom);
+        }
+        if let Some(a) = self.preview_audio.as_ref() {
+            a.set_volume(self.volume, self.preview_muted);
+        }
+    }
+
+    /// Rebuild the lightweight temporary preview WAV whenever the user toggles Stream Audio,
+    /// Voice Chat, or an individual speaker chip so they hear the exact mix immediately.
+    fn rebuild_custom_audio_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clip.as_ref() else { return };
+        let clip_id = clip.clip_id;
+        let include_stream = self.include_stream_audio;
+        let include_voice = self.include_voice;
+        let muted: Vec<i64> = self.muted_speakers.iter().copied().collect();
+        self.preview_mix_dirty = true;
+        self.preview_mix_rendering = true;
+        self.preview_mix_gen = self.preview_mix_gen.wrapping_add(1);
+        let mix_gen = self.preview_mix_gen;
+
+        self._preview_mix_task = Some(cx.spawn(async move |this, cx| {
+            let res = clip_actions::render_preview_audio_wav(
+                clip_id,
+                include_stream,
+                include_voice,
+                muted,
+            )
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_mix_gen != mix_gen {
+                    if let Ok(stale) = res {
+                        let _ = std::fs::remove_file(stale);
+                    }
+                    return;
+                }
+                this.preview_mix_rendering = false;
+                if let Ok(wav_path) = res {
+                    if let Some(old) = this.preview_wav_path.replace(wav_path.clone()) {
+                        let _ = std::fs::remove_file(old);
+                    }
+                    if let Ok(file) = std::fs::File::open(&wav_path) {
+                        let pos_us = this
+                            .player
+                            .as_ref()
+                            .map(|p| p.position().max(0))
+                            .unwrap_or((this.playhead_ms as i64) * 1000);
+                        let is_playing = this.player.as_ref().is_some_and(Player::is_playing);
+                        let output = decibell_media::device_output(Self::output_device_name(cx));
+                        let audio_player = Player::open(Open {
+                            source: Box::new(file),
+                            video: None,
+                            key: format!("clip-trimmer-audio:{clip_id}:{mix_gen}"),
+                            output,
+                            start_at: pos_us,
+                            play: is_playing,
+                            volume: this.volume,
+                            muted: this.preview_muted,
+                            on_change: Box::new(|| {}),
+                        });
+                        this.preview_audio = Some(audio_player);
+                        this.apply_audio_routing();
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_share_channels(&mut self, cx: &App) {
+        let model = Model::global(cx);
+        let active_target = {
+            let nav = model.nav.read(cx);
+            nav.active_server.zip(nav.active_channel.clone())
+        };
+
+        let mut list = Vec::new();
+        let servers = model.servers.read(cx).servers().to_vec();
+        for srv in servers {
+            let Some(comm) = model.community(srv.id, cx) else { continue };
+            let max_bytes = comm.meta.read(cx).max_attachment_bytes;
+            let channels = comm.channels.read(cx).list().to_vec();
+            for ch in channels {
+                if ch.kind != ChannelKind::Text {
+                    continue;
+                }
+                let can_send = model.channel_permission(srv.id, &ch.id, perm::SEND_MESSAGES, cx);
+                let can_attach = model.channel_permission(srv.id, &ch.id, perm::ATTACH_FILES, cx);
+                if can_send && can_attach {
+                    list.push(ShareChannelOption {
+                        server: srv.id,
+                        channel: ch.id.clone(),
+                        label: format!("{} / #{}", srv.name, ch.name),
+                        max_attachment_bytes: max_bytes,
+                    });
+                }
+            }
+        }
+
+        let selected = active_target
+            .and_then(|(s, c)| list.iter().position(|opt| opt.server == s && opt.channel == c))
+            .unwrap_or(0);
+        self.share_channels = list;
+        self.selected_share_idx = selected;
+    }
+
+    fn estimated_output_bytes(&self) -> u64 {
+        let Some(clip) = self.clip.as_ref() else { return 0 };
+        if clip.duration_ms == 0 {
+            return clip.file_size_bytes;
+        }
+        let span = self.end_ms.saturating_sub(self.start_ms).max(MIN_SELECTION_MS);
+        let ratio = (span as f64 / clip.duration_ms as f64).clamp(0.02, 1.0);
+        (clip.file_size_bytes as f64 * ratio).round() as u64
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.teardown_players();
+        self.active_clip_id = None;
+        self.clip = None;
+        clip_actions::close_clip_trimmer(cx);
+    }
+
+    fn pointer_to_ms(&self, x: f32) -> u64 {
+        let Some(clip) = self.clip.as_ref() else { return 0 };
+        let bounds = self.timeline_bounds.get();
+        let left = f32::from(bounds.origin.x);
+        let width = f32::from(bounds.size.width).max(1.0);
+        let frac = ((x - left) / width).clamp(0.0, 1.0);
+        (frac as f64 * clip.duration_ms as f64).round() as u64
+    }
+
+    fn handle_timeline_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(clip) = self.clip.as_ref() else { return };
+        let dur = clip.duration_ms.max(1);
+        let bounds = self.timeline_bounds.get();
+        let width = f32::from(bounds.size.width).max(1.0);
+        let rel_x = f32::from(event.position.x - bounds.origin.x);
+
+        let start_x = (self.start_ms as f32 / dur as f32) * width;
+        let end_x = (self.end_ms as f32 / dur as f32) * width;
+
+        let target = if (rel_x - start_x).abs() <= HANDLE_W + 6. {
+            DragTarget::Start
+        } else if (rel_x - end_x).abs() <= HANDLE_W + 6. {
+            DragTarget::End
+        } else {
+            DragTarget::Playhead
+        };
+
+        self.dragging = Some(target);
+        self.apply_drag_x(f32::from(event.position.x));
+        cx.notify();
+    }
+
+    fn apply_drag_x(&mut self, x: f32) {
+        let Some(target) = self.dragging else { return };
+        let Some(clip) = self.clip.as_ref() else { return };
+        let dur = clip.duration_ms;
+        let ms = self.pointer_to_ms(x);
+        match target {
+            DragTarget::Start => {
+                let max_start = self.end_ms.saturating_sub(MIN_SELECTION_MS);
+                self.start_ms = ms.min(max_start);
+                self.seek_all(self.start_ms);
+            }
+            DragTarget::End => {
+                let min_end = (self.start_ms + MIN_SELECTION_MS).min(dur);
+                self.end_ms = ms.clamp(min_end, dur);
+                if self.playhead_ms > self.end_ms {
+                    self.seek_all(self.end_ms.saturating_sub(100));
+                }
+            }
+            DragTarget::Playhead => {
+                let clamped = ms.clamp(self.start_ms, self.end_ms);
+                self.seek_all(clamped);
+            }
+        }
+    }
+
+    fn run_export(&mut self, overwrite: bool, for_share: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(clip) = self.clip.clone() else { return };
+        let share_target = if for_share {
+            let Some(opt) = self.share_channels.get(self.selected_share_idx).cloned() else {
+                self.error_note = Some("Join a server with an attachable text channel to share clips.".into());
+                cx.notify();
+                return;
+            };
+            Some(opt)
+        } else {
+            None
+        };
+
+        // Release our open read handle on the MP4 before overwriting in place (Windows file lock).
+        if overwrite {
+            self.player = None;
+            self._player_wake = None;
+            self._playhead_poll = None;
+        }
+
+        let req = ExportEditedClipRequest {
+            clip_id: clip.clip_id,
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            include_stream_audio: self.include_stream_audio,
+            include_voice: self.include_voice,
+            muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            export_tracks: if for_share {
+                ClipExportTracks::Single
+            } else {
+                self.export_tracks
+            },
+            dest_path: None,
+            overwrite,
+            for_share,
+        };
+
+        self.busy = true;
+        self.error_note = None;
+        self.status_note = Some(if for_share {
+            "Preparing single-track clip for chat…".into()
+        } else {
+            "Exporting clip…".into()
+        });
+        cx.notify();
+
+        let toasts = Model::global(cx).toasts.clone();
+        cx.spawn(async move |this, cx| {
+            let result = clip_actions::export_edited_clip(req).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(exported) => {
+                        if let Some(target) = share_target {
+                            if target.max_attachment_bytes > 0
+                                && exported.file_size_bytes > target.max_attachment_bytes as u64
+                            {
+                                this.error_note = Some(SharedString::from(format!(
+                                    "Exported clip ({}) exceeds this server's {} limit — trim it slightly shorter.",
+                                    clip_actions::format_clip_size(exported.file_size_bytes),
+                                    clip_actions::format_clip_size(target.max_attachment_bytes as u64),
+                                )));
+                                this.status_note = None;
+                                cx.notify();
+                                return;
+                            }
+                            let path = PathBuf::from(&exported.path);
+                            actions::chat::open_channel(target.server, target.channel.clone(), cx);
+                            actions::chat::attach_file(
+                                target.server,
+                                target.channel.clone(),
+                                UploadSource::Path(path),
+                                cx,
+                            );
+                            toasts.update(cx, |t, cx| {
+                                t.success(
+                                    "Clip attached to chat",
+                                    Some(SharedString::from(format!(
+                                        "{} ready to send in {}",
+                                        exported.filename, target.label
+                                    ))),
+                                    cx,
+                                );
+                            });
+                            this.close(cx);
+                        } else {
+                            this.status_note = Some(SharedString::from(format!(
+                                "Saved {} ({}, {})",
+                                exported.filename,
+                                clip_actions::format_clip_duration(exported.duration_ms),
+                                clip_actions::format_clip_size(exported.file_size_bytes),
+                            )));
+                            if overwrite {
+                                if let Some(ref info) = this.clip.clone() {
+                                    this.open_video_player(info, cx);
+                                }
+                            }
+                            toasts.update(cx, |t, cx| {
+                                t.success(
+                                    "Clip exported",
+                                    Some(SharedString::from(exported.filename)),
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => {
+                        this.status_note = None;
+                        this.error_note = Some(SharedString::from(e.to_string()));
+                        if overwrite {
+                            if let Some(ref info) = this.clip.clone() {
+                                this.open_video_player(info, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_clip_folder(&self) {
+        let Some(clip) = self.clip.as_ref() else { return };
+        let p = PathBuf::from(&clip.path);
+        let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.display()))
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg("-R").arg(&p).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
+        let _ = dir;
+    }
+}
+
+/// Deterministic pleasant speaker color from account UID for timeline lanes & chips.
+fn speaker_color(uid: i64) -> Hsla {
+    let hue = (((uid.unsigned_abs().wrapping_mul(2_654_435_761)) % 360) as f32) / 360.0;
+    gpui::hsla(hue, 0.68, 0.58, 1.0)
+}
+
+impl Render for ClipTrimmerOverlay {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_open_state(cx);
+        let open = self.active_clip_id.is_some();
+        if !open {
+            return Modal::new("clip-trimmer-modal", false).into_any_element();
+        }
+
+        let theme = cx.theme();
+        let model = Model::global(cx).clone();
+
+        let card: AnyElement = if let Some(clip) = self.clip.clone() {
+            let dur_ms = clip.duration_ms.max(1);
+            let sel_ms = self.end_ms.saturating_sub(self.start_ms);
+            let est_bytes = self.estimated_output_bytes();
+            let playing = self.player.as_ref().is_some_and(Player::is_playing);
+            let loading = self
+                .player
+                .as_ref()
+                .is_some_and(|p| matches!(p.status().phase, Phase::Loading));
+
+            let active_server_cap = self
+                .share_channels
+                .get(self.selected_share_idx)
+                .map(|c| c.max_attachment_bytes)
+                .unwrap_or(0);
+            let over_cap = active_server_cap > 0 && est_bytes > active_server_cap as u64;
+
+            // ── Header ───────────────────────────────────────────────────────────────────────
+            let header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_5()
+                .py_3p5()
+                .border_b_1()
+                .border_color(theme.color_border_divider)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .size_8()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.radius_md)
+                                .bg(theme.color_accent.opacity(0.16))
+                                .child(
+                                    Icon::new(IconName::TransfersKindVideo)
+                                        .size(px(16.))
+                                        .color(theme.color_accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Label::new("Clip Trimmer")
+                                                .font(FontRole::Display)
+                                                .size(15.)
+                                                .weight(600.)
+                                                .color(theme.color_text_bright),
+                                        )
+                                        .child(
+                                            div()
+                                                .rounded(theme.radius_sm)
+                                                .bg(theme.color_bg_lighter)
+                                                .px_2()
+                                                .py_0p5()
+                                                .child(
+                                                    Label::new(SharedString::from(clip.source_label.clone()))
+                                                        .size(11.)
+                                                        .weight(600.)
+                                                        .color(theme.color_text_secondary),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(format!(
+                                        "{} · {}×{} · {}",
+                                        clip.filename,
+                                        clip.width,
+                                        clip.height,
+                                        clip_actions::format_clip_size(clip.file_size_bytes),
+                                    )))
+                                    .font(FontRole::Meta)
+                                    .size(11.)
+                                    .color(theme.color_text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("trimmer-open-folder", "Show in folder")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(|this, _, _, _| this.open_clip_folder())),
+                        )
+                        .child(
+                            div()
+                                .id("trimmer-close")
+                                .flex()
+                                .size_8()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.radius_md)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.color_surface_hover))
+                                .tooltip(title_tooltip("Close"))
+                                .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(px(16.))
+                                        .color(theme.color_text_secondary),
+                                ),
+                        ),
+                );
+
+            // ── Video Preview Stage ──────────────────────────────────────────────────────────
+            let video_stage = div()
+                .id("trimmer-video-stage")
+                .relative()
+                .w_full()
+                .h(px(360.))
+                .rounded(theme.radius_lg)
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.color_border_divider)
+                .bg(gpui::rgb(0x050507))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
+                .children(self.player.as_ref().and_then(Player::viewer).map(|viewer| {
+                    VideoView::new(viewer)
+                        .fit(Fit::Contain)
+                        .backdrop(gpui::rgb(0x050507))
+                }))
+                .when(loading, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Label::new("Loading preview…")
+                                    .size(13.)
+                                    .color(theme.color_text_muted),
+                            ),
+                    )
+                })
+                .when(self.preview_mix_dirty, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_2p5()
+                            .right_2p5()
+                            .rounded(theme.radius_sm)
+                            .bg(gpui::black().opacity(0.72))
+                            .border_1()
+                            .border_color(theme.color_accent.opacity(0.45))
+                            .px_2()
+                            .py_1()
+                            .child(
+                                Label::new(if self.preview_mix_rendering {
+                                    "Updating audio preview…"
+                                } else {
+                                    "Custom audio mix preview"
+                                })
+                                .size(11.)
+                                .weight(500.)
+                                .color(theme.color_text_bright),
+                            ),
+                    )
+                });
+
+            // ── Transport Bar ────────────────────────────────────────────────────────────────
+            let transport_bar = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("trimmer-play-toggle")
+                                .flex()
+                                .size_8()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.radius_md)
+                                .bg(theme.color_accent)
+                                .hover(|s| s.bg(theme.color_accent_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
+                                .child(
+                                    Icon::new(if playing {
+                                        IconName::ContentPause
+                                    } else {
+                                        IconName::ContentPlay
+                                    })
+                                    .size(px(15.))
+                                    .color(theme.color_on_accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("trimmer-mute-toggle")
+                                .flex()
+                                .size_8()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.radius_md)
+                                .bg(theme.color_bg_lighter)
+                                .hover(|s| s.bg(theme.color_surface_hover))
+                                .cursor_pointer()
+                                .tooltip(title_tooltip(if self.preview_muted {
+                                    "Unmute preview"
+                                } else {
+                                    "Mute preview"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview_mute(cx)))
+                                .child(
+                                    Icon::new(if self.preview_muted {
+                                        IconName::ContentVolumeMuted
+                                    } else {
+                                        IconName::ContentVolume
+                                    })
+                                    .size(px(15.))
+                                    .color(theme.color_text_secondary),
+                                ),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!(
+                                "{} / {}",
+                                clip_actions::format_clip_duration(self.playhead_ms),
+                                clip_actions::format_clip_duration(dur_ms),
+                            )))
+                            .font(FontRole::Mono)
+                            .size(12.)
+                            .color(theme.color_text_primary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .rounded(theme.radius_sm)
+                                .bg(theme.color_bg_lighter)
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    Label::new(SharedString::from(format!(
+                                        "Selection: {} ({} – {})",
+                                        clip_actions::format_clip_duration(sel_ms),
+                                        clip_actions::format_clip_duration(self.start_ms),
+                                        clip_actions::format_clip_duration(self.end_ms),
+                                    )))
+                                    .font(FontRole::Meta)
+                                    .size(11.)
+                                    .color(theme.color_text_secondary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .rounded(theme.radius_sm)
+                                .bg(if over_cap {
+                                    theme.color_error.opacity(0.16)
+                                } else {
+                                    theme.color_bg_lighter
+                                })
+                                .border_1()
+                                .border_color(if over_cap {
+                                    theme.color_error.opacity(0.45)
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    Label::new(SharedString::from(if over_cap {
+                                        format!(
+                                            "~{} (over {} cap)",
+                                            clip_actions::format_clip_size(est_bytes),
+                                            clip_actions::format_clip_size(active_server_cap as u64),
+                                        )
+                                    } else {
+                                        format!("~{}", clip_actions::format_clip_size(est_bytes))
+                                    }))
+                                    .font(FontRole::Meta)
+                                    .size(11.)
+                                    .weight(if over_cap { 600. } else { 500. })
+                                    .color(if over_cap {
+                                        theme.color_error
+                                    } else {
+                                        theme.color_text_secondary
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new("trimmer-loop", if self.loop_range { "Loop: On" } else { "Loop: Off" })
+                                .variant(if self.loop_range {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.loop_range = !this.loop_range;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("trimmer-reset", "Reset")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_ms = 0;
+                                    this.end_ms = dur_ms;
+                                    this.seek_all(0);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            // ── Interactive Dual-Handle Timeline ─────────────────────────────────────────────
+            let start_pct = (self.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+            let end_pct = (self.end_ms as f32 / dur_ms as f32).clamp(start_pct, 1.0);
+            let play_pct = (self.playhead_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+
+            // Keyframe tick markers
+            let keyframe_ticks = clip.keyframe_ms.iter().enumerate().map(|(i, &kf_ms)| {
+                let left_pct = (kf_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                div()
+                    .id(("trimmer-kf", i))
+                    .absolute()
+                    .top_0()
+                    .left(gpui::relative(left_pct))
+                    .w(px(2.))
+                    .h(px(6.))
+                    .bg(theme.color_text_faint.opacity(0.6))
+            });
+
+            // Per-speaker speech activity lanes inside the timeline track
+            let active_speakers: Vec<_> = clip
+                .speakers
+                .iter()
+                .filter(|s| !s.opted_out && self.include_voice && !self.muted_speakers.contains(&s.uid))
+                .collect();
+            let lane_count = active_speakers.len().clamp(1, 5);
+            let lane_h = (34.0 / lane_count as f32).clamp(5.0, 10.0);
+            let mut speech_bars: Vec<AnyElement> = Vec::new();
+            for (lane_idx, sp) in active_speakers.iter().take(5).enumerate() {
+                let col = speaker_color(sp.uid);
+                let top_px = 11.0 + lane_idx as f32 * (lane_h + 2.0);
+                for (span_idx, span) in sp.spans.iter().enumerate() {
+                    let s = (span.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                    let e = (span.end_ms as f32 / dur_ms as f32).clamp(s, 1.0);
+                    let w = (e - s).max(0.004);
+                    speech_bars.push(
+                        div()
+                            .id(("trimmer-speech", (lane_idx * 1000) + span_idx))
+                            .absolute()
+                            .top(px(top_px))
+                            .left(gpui::relative(s))
+                            .w(gpui::relative(w))
+                            .h(px(lane_h))
+                            .rounded(px(3.))
+                            .bg(col.opacity(0.62))
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            let timeline = div()
+                .id("trimmer-timeline")
+                .relative()
+                .w_full()
+                .h(px(58.))
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_border)
+                .bg(theme.color_bg_tertiary)
+                .overflow_hidden()
+                .cursor_pointer()
+                .child(self.timeline_bounds.probe())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| this.handle_timeline_down(ev, cx)),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    if this.dragging.is_some() {
+                        this.apply_drag_x(f32::from(ev.position.x));
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        if this.dragging.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .children(keyframe_ticks)
+                .children(speech_bars)
+                // Left dimmed curtain (outside trim range)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(gpui::relative(start_pct))
+                        .bg(gpui::black().opacity(0.6)),
+                )
+                // Right dimmed curtain (outside trim range)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(end_pct))
+                        .right_0()
+                        .bg(gpui::black().opacity(0.6)),
+                )
+                // Active trim highlight frame
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(start_pct))
+                        .w(gpui::relative((end_pct - start_pct).max(0.005)))
+                        .border_t_2()
+                        .border_b_2()
+                        .border_color(theme.color_accent)
+                        .bg(theme.color_accent.opacity(0.08)),
+                )
+                // Left drag handle pill
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(start_pct))
+                        .w(px(HANDLE_W))
+                        .rounded_l(theme.radius_sm)
+                        .bg(theme.color_accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(2.)).h(px(18.)).rounded_full().bg(theme.color_on_accent)),
+                )
+                // Right drag handle pill
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(end_pct))
+                        .ml(px(-HANDLE_W))
+                        .w(px(HANDLE_W))
+                        .rounded_r(theme.radius_sm)
+                        .bg(theme.color_accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(2.)).h(px(18.)).rounded_full().bg(theme.color_on_accent)),
+                )
+                // Playhead needle
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(play_pct))
+                        .w(px(2.))
+                        .bg(gpui::white())
+                        .shadow_sm(),
+                );
+
+            // ── Per-Speaker Audio Mixer Panel ────────────────────────────────────────────────
+            let mut speaker_chips: Vec<AnyElement> = Vec::new();
+            for sp in &clip.speakers {
+                let uid = sp.uid;
+                let fallback = SharedString::from(if sp.is_self {
+                    "You".to_string()
+                } else {
+                    format!("User {uid}")
+                });
+                let base_name = model.users.read(cx).name_of(uid, &fallback).to_string();
+                let label_text = if sp.is_self {
+                    format!("{base_name} (You)")
+                } else {
+                    base_name
+                };
+
+                if sp.opted_out {
+                    speaker_chips.push(
+                        div()
+                            .id(("trimmer-sp-optout", uid as usize))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.color_border_divider)
+                            .bg(theme.color_bg_tertiary)
+                            .px_2p5()
+                            .py_1()
+                            .opacity(0.6)
+                            .tooltip(title_tooltip("Opted out of clips (privacy setting)"))
+                            .child(
+                                Icon::new(IconName::StageLock)
+                                    .size(px(12.))
+                                    .color(theme.color_text_muted),
+                            )
+                            .child(
+                                Label::new(SharedString::from(format!("{label_text} · Opted out")))
+                                    .size(12.)
+                                    .color(theme.color_text_muted),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    let muted = !self.include_voice || self.muted_speakers.contains(&uid);
+                    let col = speaker_color(uid);
+                    speaker_chips.push(
+                        div()
+                            .id(("trimmer-sp", uid as usize))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if muted {
+                                theme.color_border_divider
+                            } else {
+                                col.opacity(0.55)
+                            })
+                            .bg(if muted {
+                                theme.color_bg_tertiary
+                            } else {
+                                col.opacity(0.14)
+                            })
+                            .hover(|s| s.bg(theme.color_surface_hover))
+                            .px_2p5()
+                            .py_1()
+                            .cursor_pointer()
+                            .tooltip(title_tooltip(if muted {
+                                "Click to include this speaker in the clip"
+                            } else {
+                                "Click to remove this speaker from the clip"
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.include_voice {
+                                    this.include_voice = true;
+                                    this.muted_speakers.remove(&uid);
+                                } else if !this.muted_speakers.remove(&uid) {
+                                    this.muted_speakers.insert(uid);
+                                }
+                                this.rebuild_custom_audio_preview(cx);
+                            }))
+                            .child(
+                                div()
+                                    .size_2()
+                                    .rounded_full()
+                                    .bg(if muted { theme.color_text_faint } else { col }),
+                            )
+                            .child(
+                                Icon::new(if muted {
+                                    IconName::StageMicOff
+                                } else {
+                                    IconName::StageMic
+                                })
+                                .size(px(12.))
+                                .color(if muted {
+                                    theme.color_error
+                                } else {
+                                    theme.color_text_primary
+                                }),
+                            )
+                            .child(
+                                Label::new(SharedString::from(label_text))
+                                    .size(12.)
+                                    .weight(500.)
+                                    .color(if muted {
+                                        theme.color_text_muted
+                                    } else {
+                                        theme.color_text_primary
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            let audio_panel = div()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_border_divider)
+                .bg(theme.color_bg_light)
+                .px_3p5()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            Label::new("AUDIO TRACKS & SPEAKERS")
+                                .size(11.)
+                                .weight(600.)
+                                .tracking(0.07)
+                                .color(theme.color_text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(clip.has_stream_audio, |d| {
+                                    let on = self.include_stream_audio;
+                                    d.child(
+                                        div()
+                                            .id("trimmer-toggle-stream-audio")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .rounded(theme.radius_sm)
+                                            .border_1()
+                                            .border_color(if on {
+                                                theme.color_accent.opacity(0.5)
+                                            } else {
+                                                theme.color_border_divider
+                                            })
+                                            .bg(if on {
+                                                theme.color_accent.opacity(0.14)
+                                            } else {
+                                                theme.color_bg_tertiary
+                                            })
+                                            .px_2p5()
+                                            .py_1()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.include_stream_audio = !this.include_stream_audio;
+                                                this.rebuild_custom_audio_preview(cx);
+                                            }))
+                                            .child(
+                                                Icon::new(if on {
+                                                    IconName::ContentVolume
+                                                } else {
+                                                    IconName::ContentVolumeMuted
+                                                })
+                                                .size(px(13.))
+                                                .color(if on {
+                                                    theme.color_accent
+                                                } else {
+                                                    theme.color_text_muted
+                                                }),
+                                            )
+                                            .child(
+                                                Label::new("Stream audio")
+                                                    .size(12.)
+                                                    .weight(500.)
+                                                    .color(if on {
+                                                        theme.color_text_primary
+                                                    } else {
+                                                        theme.color_text_muted
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .child({
+                                    let on = self.include_voice;
+                                    div()
+                                        .id("trimmer-toggle-voice-audio")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .rounded(theme.radius_sm)
+                                        .border_1()
+                                        .border_color(if on {
+                                            theme.color_accent.opacity(0.5)
+                                        } else {
+                                            theme.color_border_divider
+                                        })
+                                        .bg(if on {
+                                            theme.color_accent.opacity(0.14)
+                                        } else {
+                                            theme.color_bg_tertiary
+                                        })
+                                        .px_2p5()
+                                        .py_1()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.include_voice = !this.include_voice;
+                                            this.rebuild_custom_audio_preview(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if on {
+                                                IconName::StageMic
+                                            } else {
+                                                IconName::StageMicOff
+                                            })
+                                            .size(px(13.))
+                                            .color(if on {
+                                                theme.color_accent
+                                            } else {
+                                                theme.color_text_muted
+                                            }),
+                                        )
+                                        .child(
+                                            Label::new("Voice chat")
+                                                .size(12.)
+                                                .weight(500.)
+                                                .color(if on {
+                                                    theme.color_text_primary
+                                                } else {
+                                                    theme.color_text_muted
+                                                }),
+                                        )
+                                }),
+                        ),
+                )
+                .child(if speaker_chips.is_empty() {
+                    Label::new("No voice chat speakers detected during this clip.")
+                        .size(12.)
+                        .color(theme.color_text_faint)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .children(speaker_chips)
+                        .into_any_element()
+                });
+
+            // ── Footer: Save Tracks + Share to Chat ──────────────────────────────────────────
+            let tracks_seg = SegmentedControl::new(
+                "trimmer-tracks",
+                vec![
+                    Segment::new(ClipExportTracks::Single, "Single"),
+                    Segment::new(ClipExportTracks::Dual, "Dual"),
+                    Segment::new(ClipExportTracks::Triple, "3-Track"),
+                ],
+                self.export_tracks,
+            )
+            .on_change(cx.listener(|this, &val: &ClipExportTracks, _, cx| {
+                this.export_tracks = val;
+                cx.notify();
+            }));
+
+            let share_select = (!self.share_channels.is_empty()).then(|| {
+                let options: Vec<SelectOption<usize>> = self
+                    .share_channels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| SelectOption::new(i, c.label.clone()))
+                    .collect();
+                div().w(px(210.)).child(
+                    Select::options("trimmer-share-channel", Some(self.selected_share_idx), options)
+                        .size(SelectSize::Sm)
+                        .on_change(cx.listener(|this, &idx: &usize, _, cx| {
+                            this.selected_share_idx = idx;
+                            cx.notify();
+                        })),
+                )
+            });
+
+            let footer = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_5()
+                .py_3p5()
+                .border_t_1()
+                .border_color(theme.color_border_divider)
+                .bg(theme.color_bg_light)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tracks_seg)
+                        .child(
+                            Button::new("trimmer-save-copy", "Save Copy")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.run_export(false, false, cx))),
+                        )
+                        .child(
+                            Button::new("trimmer-save-over", "Overwrite")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.run_export(true, false, cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(share_select)
+                        .child(
+                            Button::new("trimmer-share-chat", "Share to Chat")
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Sm)
+                                .disabled(self.busy || self.share_channels.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.run_export(false, true, cx))),
+                        ),
+                );
+
+            div()
+                .occlude()
+                .w(px(880.))
+                .max_w_full()
+                .rounded(theme.radius_xl)
+                .border_1()
+                .border_color(theme.color_border)
+                .bg(theme.color_bg_secondary)
+                .shadow(theme.shadow_modal.clone())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(
+                    div()
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_3p5()
+                        .child(video_stage)
+                        .child(transport_bar)
+                        .child(timeline)
+                        .child(audio_panel)
+                        .when_some(self.status_note.clone(), |d, msg| {
+                            d.child(
+                                Label::new(msg)
+                                    .size(12.)
+                                    .color(theme.color_success),
+                            )
+                        })
+                        .when_some(self.error_note.clone(), |d, err| {
+                            d.child(
+                                Label::new(err)
+                                    .size(12.)
+                                    .color(theme.color_error),
+                            )
+                        }),
+                )
+                .child(footer)
+                .into_any_element()
+        } else {
+            div()
+                .occlude()
+                .w(px(420.))
+                .rounded(theme.radius_xl)
+                .border_1()
+                .border_color(theme.color_border)
+                .bg(theme.color_bg_secondary)
+                .p_6()
+                .shadow(theme.shadow_modal.clone())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    Label::new("Clip unavailable")
+                        .font(FontRole::Display)
+                        .size(16.)
+                        .weight(600.)
+                        .color(theme.color_text_bright),
+                )
+                .child(
+                    Label::new(
+                        self.error_note
+                            .clone()
+                            .unwrap_or_else(|| "This clip is no longer cached in this session.".into()),
+                    )
+                    .size(13.)
+                    .color(theme.color_text_secondary),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new("trimmer-missing-close", "Close")
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        Modal::new("clip-trimmer-modal", true)
+            .padding(24., 24.)
+            .on_close(cx.listener(|this, _: &CloseRequest, _, cx| this.close(cx)))
+            .child(card)
+            .into_any_element()
+    }
+}

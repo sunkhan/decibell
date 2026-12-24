@@ -112,6 +112,7 @@ pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
         Action::ToggleOverlayVisible => model.live.overlay_commands.update(cx, |o, cx| {
             o.send(crate::live::OverlayCommand::ToggleVisible, cx);
         }),
+        Action::SaveClip => super::clips::trigger_hotkey_clip(cx),
         _ => {}
     }
 }

@@ -116,6 +116,8 @@ pub struct Dock {
     share_audio: bool,
     /// Spatial audio enabled at the last settings change.
     spatial_audio: bool,
+    /// Instant-replay stream clipping enabled at the last settings change.
+    clips_enabled: bool,
     audio_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
     on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, &mut App)>>,
@@ -141,14 +143,16 @@ impl Dock {
                 let cfg = s.get();
                 let share = StreamSettings::of(cfg).share_audio;
                 let spatial = cfg.spatial_audio_enabled;
-                let changed = (this.share_audio, this.spatial_audio) != (share, spatial);
+                let clips = cfg.clips.enabled;
+                let changed = (this.share_audio, this.spatial_audio, this.clips_enabled) != (share, spatial, clips);
                 this.share_audio = share;
                 this.spatial_audio = spatial;
+                this.clips_enabled = clips;
                 changed
             });
-        let (share_audio, spatial_audio) = {
+        let (share_audio, spatial_audio, clips_enabled) = {
             let cfg = model.settings.read(cx).get();
-            (StreamSettings::of(cfg).share_audio, cfg.spatial_audio_enabled)
+            (StreamSettings::of(cfg).share_audio, cfg.spatial_audio_enabled, cfg.clips.enabled)
         };
         Self {
             can_stream,
@@ -156,6 +160,7 @@ impl Dock {
             fullscreen: false,
             share_audio,
             spatial_audio,
+            clips_enabled,
             audio_bounds: BoundsCell::new(),
             spatial_bounds: BoundsCell::new(),
             on_hover_cb: None,
@@ -247,6 +252,7 @@ struct DockSlots {
     show_share: bool,
     show_audio: bool,
     show_stop: bool,
+    show_clip: bool,
     show_annotate: bool,
     show_mid_divider: bool,
     takeover_mode: ViewerTakeoverMode,
@@ -267,8 +273,9 @@ impl Dock {
         let show_share = self.can_stream || streaming;
         let show_audio = show_share && streaming_audio_button_shown(cx);
         let show_stop = self.focused.is_some_and(|u| u != me);
+        let show_clip = self.clips_enabled && (streaming || self.focused.is_some());
         let show_annotate = crate::annotations::can_annotate_focused(self.focused, cx);
-        let show_mid_divider = show_share || show_stop || show_annotate;
+        let show_mid_divider = show_share || show_stop || show_clip || show_annotate;
 
         let takeover_state = viewer_dock_state(self.focused, cx);
         let takeover_mode = takeover_state
@@ -301,6 +308,7 @@ impl Dock {
                 show_share,
                 show_audio,
                 show_stop,
+                show_clip,
                 show_annotate,
                 show_mid_divider,
                 takeover_mode,
@@ -328,6 +336,7 @@ impl Dock {
             (slots.show_share, BUTTON),
             (slots.show_audio, BUTTON),
             (slots.show_stop, BUTTON),
+            (slots.show_clip, BUTTON),
             (slots.show_annotate, BUTTON),
             (slots.show_takeover_divider, DIVIDER),
             (slots.show_req_kbm, BUTTON),
@@ -372,6 +381,7 @@ impl Render for Dock {
             show_share,
             show_audio,
             show_stop,
+            show_clip,
             show_annotate,
             show_mid_divider,
             takeover_mode,
@@ -729,6 +739,28 @@ impl Render for Dock {
             .children(share_slot)
             .children(audio_slot)
             .children(stop_slot)
+            .children(show_clip.then(|| {
+                let own_uid = model.auth.read(cx).uid;
+                let focused_other = self.focused.filter(|&u| u != own_uid);
+                let target_kind = if focused_other.is_some() {
+                    decibell_core::media::clip::ClipSourceKind::WatchedStream
+                } else {
+                    decibell_core::media::clip::ClipSourceKind::OwnStream
+                };
+                div().flex().flex_none().items_center().pl(px(GAP)).child(dock_button(
+                    "dock-save-clip",
+                    if focused_other.is_some() {
+                        "Save clip of this stream"
+                    } else {
+                        "Save clip of your stream"
+                    },
+                    IconName::TransfersKindVideo,
+                    Tone::Soft,
+                    false,
+                    cx,
+                    move |_, _, cx| actions::clips::save_clip_for(target_kind, cx),
+                ))
+            }))
             .children(annotate_slot)
             .children(takeover_div_slot)
             .children(req_kbm_slot)

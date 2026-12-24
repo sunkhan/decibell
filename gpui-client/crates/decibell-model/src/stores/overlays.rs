@@ -26,6 +26,7 @@ pub mod modal {
     pub const E2EE_UNLOCK: &str = "unlock";
     pub const E2EE_CHANGE: &str = "change";
     pub const E2EE_RESET: &str = "reset";
+    pub const CLIP_TRIMMER: &str = "clip-trimmer";
 }
 
 /// A point in window coordinates a popup opens at.
@@ -103,6 +104,8 @@ pub struct Overlays {
     pub auth_error: Option<AuthErrorNotice>,
     pub cert_mismatch: Option<CertMismatchNotice>,
     pub membership_revocation: Option<MembershipRevocationNotice>,
+    /// The recent clip id open in the Clip Trimmer modal.
+    pub clip_trimmer_id: Option<u64>,
 }
 
 impl Overlays {
@@ -134,6 +137,23 @@ impl Overlays {
         // The anchored popup is what opened us; it has no place under a modal.
         self.profile_popup = None;
         cx.notify();
+    }
+
+    pub fn open_clip_trimmer(&mut self, clip_id: u64, cx: &mut Context<Self>) {
+        self.active_modal = Some(SharedString::new_static(modal::CLIP_TRIMMER));
+        self.clip_trimmer_id = Some(clip_id);
+        cx.notify();
+    }
+
+    pub fn close_clip_trimmer(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.clip_trimmer_id.take().is_some();
+        if self.active_modal.as_deref() == Some(modal::CLIP_TRIMMER) {
+            self.active_modal = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn open_profile_popup(&mut self, uid: Uid, anchor: Anchor, server: Option<ServerId>, cx: &mut Context<Self>) {

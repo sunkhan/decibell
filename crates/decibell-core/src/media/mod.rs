@@ -33,10 +33,12 @@ pub mod capture_audio_pipewire;
 #[cfg(target_os = "windows")]
 pub mod capture_audio_wasapi;
 pub mod caps;
+pub mod clip;
 pub mod codec;
 pub mod cue;
 pub mod codec_selection;
 pub mod debug_dump;
+pub mod mp4_mux;
 // DECIBELL_MEDIA_IMPAIR: a test seam that loses / reorders / duplicates received video datagrams (the
 // `media-impair` feature, never in a shipping build; `COMPILED` and `stats()` exist in every build).
 pub mod impair;

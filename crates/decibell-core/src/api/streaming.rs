@@ -359,6 +359,8 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             if native_linux {
                 (announce, Some(engine), session_id, size)
             } else {
+                let own_uid = s.uid;
+                crate::media::clip::recorder().start_own_stream(own_uid, size.0, size.1);
                 s.video_engine = Some(engine);
                 (announce, None, session_id, size)
             }
@@ -465,6 +467,8 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 }
             }
             let mut s = state_arc.lock().await;
+            let own_uid = s.uid;
+            crate::media::clip::recorder().start_own_stream(own_uid, width, height);
             s.video_engine = Some(engine);
             if let Some(a) = audio_engine {
                 s.audio_stream_engine = Some(a);
@@ -666,6 +670,7 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
             if was_streaming {
                 crate::remote_input::set_host_streaming(false, None, false, false);
                 crate::plugin_sideband::clear_snapshots();
+                crate::media::clip::recorder().stop_own_stream();
             }
             let video = s.video_engine.take();
             let audio = s.audio_stream_engine.take();

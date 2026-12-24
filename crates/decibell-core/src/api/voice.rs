@@ -308,6 +308,7 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
             let is_deafened = s.voice_mic.deafened();
 
             crate::media::watched_streams_clear();
+            crate::media::clip::recorder().clear_session();
             crate::remote_input::set_udp_transport(None);
             let old_voice = s.voice_engine.take();
             s.connected_voice_server = None;

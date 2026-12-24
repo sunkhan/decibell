@@ -216,6 +216,18 @@ pub(crate) const FLAG_DEAFENED: u8 = 0x02;
 pub const FLAG_SILENCE: u8 = 0x04;
 /// Voice frame is encoded as stereo Opus (Music / Studio Mode).
 pub const FLAG_STEREO: u8 = 0x08;
+/// Sender opted out of having their voice included in other people's clips.
+/// Receivers skip buffering and retroactively purge this speaker from their clip buffer.
+pub const FLAG_NO_CLIP: u8 = 0x10;
+
+#[inline]
+fn no_clip_flag() -> u8 {
+    if super::clip::suppress_my_voice_in_others_clips() {
+        FLAG_NO_CLIP
+    } else {
+        0
+    }
+}
 
 /// The largest Opus frame a sealed voice packet holds: the payload less the
 /// seal (epoch, counter, tag) and the flags byte. The encoders' buffer allows
@@ -296,7 +308,11 @@ pub(crate) fn talkspurt_end_frame(
         Some(se) => (se.encode_silence(&mut opus_out).ok()?, FLAG_STEREO),
         None => (mono.encode_silence(&mut opus_out).ok()?, 0),
     };
-    out[0] = format | FLAG_SILENCE | if muted { FLAG_MUTED } else { 0 } | if deafened { FLAG_DEAFENED } else { 0 };
+    out[0] = format
+        | FLAG_SILENCE
+        | if muted { FLAG_MUTED } else { 0 }
+        | if deafened { FLAG_DEAFENED } else { 0 }
+        | no_clip_flag();
     out[1..1 + len].copy_from_slice(&opus_out[..len]);
     Some(1 + len)
 }
@@ -1419,7 +1435,8 @@ pub fn run_audio_pipeline(
                         let flags = FLAG_STEREO
                             | if muted || testing { FLAG_MUTED } else { 0 }
                             | if deafened || testing { FLAG_DEAFENED } else { 0 }
-                            | if net_transmit { 0 } else { FLAG_SILENCE };
+                            | if net_transmit { 0 } else { FLAG_SILENCE }
+                            | no_clip_flag();
                         let frames_to_send: [Option<(&[i16; STEREO_FRAME_SAMPLES], bool)>; 2] = [
                             net_pre_roll.as_ref().map(|f| (f, true)),
                             Some((&frame, net_transmit || net_tail.is_some())),
@@ -1433,6 +1450,9 @@ pub fn run_audio_pipeline(
                             };
                             match encode_result {
                                 Ok(len) => {
+                                    if carries_audio {
+                                        super::clip::recorder().record_own_voice(&opus_out[..len], true);
+                                    }
                                     let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                     flagged[0] = flags;
                                     flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -1498,14 +1518,19 @@ pub fn run_audio_pipeline(
                             let flags = FLAG_STEREO
                                 | if muted || testing { FLAG_MUTED } else { 0 }
                                 | if deafened || testing { FLAG_DEAFENED } else { 0 }
-                                | if net_transmit { 0 } else { FLAG_SILENCE };
+                                | if net_transmit { 0 } else { FLAG_SILENCE }
+                                | no_clip_flag();
                             let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
-                            let encode_result = if net_transmit || net_tail.is_some() {
+                            let carries_audio = net_transmit || net_tail.is_some();
+                            let encode_result = if carries_audio {
                                 se.encode(&frame, &mut opus_out)
                             } else {
                                 se.encode_silence(&mut opus_out)
                             };
                             if let Ok(len) = encode_result {
+                                if carries_audio {
+                                    super::clip::recorder().record_own_voice(&opus_out[..len], true);
+                                }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
                                 flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -1527,7 +1552,7 @@ pub fn run_audio_pipeline(
                         if let Some(ref se) = stereo_encoder {
                             let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
                             if let Ok(len) = se.encode_silence(&mut opus_out) {
-                                let flags = FLAG_STEREO | FLAG_MUTED | FLAG_SILENCE;
+                                let flags = FLAG_STEREO | FLAG_MUTED | FLAG_SILENCE | no_clip_flag();
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
                                 flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -1667,10 +1692,11 @@ pub fn run_audio_pipeline(
                         if gate_opened && !testing { d.event(&format!("TX gate open rms={:.0}dB pre_roll={}", rms_db, net_pre_roll.is_some())); }
                         if net_tail == Some(0) { d.event(&format!("TX gate close (60ms fade) rms={:.0}dB", rms_db)); }
                     }
-                    // Flags byte: muted | deafened | silence (tail / keepalive)
+                    // Flags byte: muted | deafened | silence (tail / keepalive) | no_clip
                     let flags = if muted || testing { FLAG_MUTED } else { 0 }
                         | if deafened || testing { FLAG_DEAFENED } else { 0 }
-                        | if net_transmit { 0 } else { FLAG_SILENCE };
+                        | if net_transmit { 0 } else { FLAG_SILENCE }
+                        | no_clip_flag();
                     // Pre-roll goes out first, then this frame; both as voice.
                     let frames_to_send: [Option<(&[i16; FRAME_SIZE], bool)>; 2] = [
                         net_pre_roll.as_ref().map(|f| (f, true)),
@@ -1693,6 +1719,9 @@ pub fn run_audio_pipeline(
                         };
                         match encode_result {
                             Ok(len) => {
+                                if carries_audio {
+                                    super::clip::recorder().record_own_voice(&opus_out[..len], false);
+                                }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
                                 flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -1755,14 +1784,19 @@ pub fn run_audio_pipeline(
                     if should_send {
                         let flags = if muted || testing { FLAG_MUTED } else { 0 }
                             | if deafened || testing { FLAG_DEAFENED } else { 0 }
-                            | if net_transmit { 0 } else { FLAG_SILENCE };
+                            | if net_transmit { 0 } else { FLAG_SILENCE }
+                            | no_clip_flag();
                         let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
-                        let encode_result = if net_transmit || net_tail.is_some() {
+                        let carries_audio = net_transmit || net_tail.is_some();
+                        let encode_result = if carries_audio {
                             encoder.encode(&frame, &mut opus_out)
                         } else {
                             encoder.encode_silence(&mut opus_out)
                         };
                         if let Ok(len) = encode_result {
+                            if carries_audio {
+                                super::clip::recorder().record_own_voice(&opus_out[..len], false);
+                            }
                             let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                             flagged[0] = flags;
                             flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -1785,7 +1819,7 @@ pub fn run_audio_pipeline(
                         last_voice_send = loop_start;
                         let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
                         if let Ok(len) = encoder.encode_silence(&mut opus_out) {
-                            let flags = FLAG_MUTED | FLAG_SILENCE; // no mic = effectively muted
+                            let flags = FLAG_MUTED | FLAG_SILENCE | no_clip_flag(); // no mic = effectively muted
                             let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                             flagged[0] = flags;
                             flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
@@ -2290,6 +2324,16 @@ pub(crate) fn on_voice_datagram(
         }
         let is_silence = flags & FLAG_SILENCE != 0;
         let peer_stereo = flags & FLAG_STEREO != 0;
+        let peer_no_clip = flags & FLAG_NO_CLIP != 0;
+        if let Ok(peer_uid) = peer.name.parse::<i64>() {
+            super::clip::recorder().record_peer_voice(
+                peer_uid,
+                opus_data,
+                peer_stereo,
+                is_silence,
+                peer_no_clip,
+            );
+        }
         if peer.set_wire_stereo(peer_stereo) {
             let _ = rx.event_tx.send(VoiceEvent::PeerStudioMode(peer.name.clone(), peer_stereo));
         }
@@ -2319,6 +2363,7 @@ pub(crate) fn on_voice_datagram(
         // Tauri-era MSE video buffer; with WebCodecs video painting
         // immediately it had become a pure audio-behind-video lag (see
         // peer.rs).
+        super::clip::recorder().record_watched_stream_audio(&peer.name, opened);
         peer.stream_jitter.push_slice_at(sequence, opened, clock(), false);
     }
     if inserted { Datagram::NewPeer } else { Datagram::Other }

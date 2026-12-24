@@ -337,6 +337,57 @@ pub struct AppSettings {
     /// Native compositor overlay settings (Windows DirectComposition / Wayland wlr-layer-shell).
     #[serde(default)]
     pub overlay: OverlaySettings,
+    /// Instant-replay stream clipping settings.
+    #[serde(default)]
+    pub clips: ClipSettings,
+}
+
+/// Audio track layout when saving a clip locally to disk.
+/// Sharing a clip to chat always exports a single mixed track so inline chat
+/// playback and standard players play stream audio and voice chat together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipExportTracks {
+    /// 1 audio track: stream audio + selected voice chat mixed together.
+    #[default]
+    Single,
+    /// 2 audio tracks: Track 1 = Stream audio, Track 2 = Voice chat.
+    Dual,
+    /// 3 audio tracks: Track 1 = Mixed audio, Track 2 = Stream audio, Track 3 = Voice chat.
+    Triple,
+}
+
+/// Instant-replay stream clipping settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipSettings {
+    /// Enable rolling replay buffers for your own stream and the focused watched stream.
+    /// Default false (0 bytes RAM at rest until turned on).
+    pub enabled: bool,
+    /// Target clip duration in seconds (15, 30, 45, or 60; default 30).
+    pub duration_secs: u32,
+    /// Include voice chat audio in clips by default. Default true.
+    pub include_voice: bool,
+    /// Privacy setting: allow other users to include your voice in their clips.
+    /// When false, outgoing voice packets set `FLAG_NO_CLIP` (0x10). Default true.
+    pub allow_my_voice: bool,
+    /// Audio track layout when saving clips to disk (`single` / `dual` / `triple`). Default `single`.
+    pub export_tracks: ClipExportTracks,
+    /// Custom folder where clips are saved. Empty = OS default (`Videos/Decibell Clips`).
+    pub clips_folder: String,
+}
+
+impl Default for ClipSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            duration_secs: 30,
+            include_voice: true,
+            allow_my_voice: true,
+            export_tracks: ClipExportTracks::Single,
+            clips_folder: String::new(),
+        }
+    }
 }
 
 /// Screen anchor point for an overlay zone.

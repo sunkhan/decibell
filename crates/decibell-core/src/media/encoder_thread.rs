@@ -325,6 +325,7 @@ fn run_encode_loop(
             data
         };
         cfg.video_sender.send_frame_paced(codec_byte, is_key, payload);
+        super::clip::recorder().record_own_video(codec_byte, is_key, cfg.width, cfg.height, payload, None);
         // Self-preview: ship same encoded bytes to renderer via per-
         // stream Buffer TSFN keyed by local username. Convert
         // packet pts (in time_base = 1/fps units) back to microseconds.

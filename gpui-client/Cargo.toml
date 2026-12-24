@@ -55,6 +55,7 @@ decibell-theme = { path = "crates/decibell-theme" }
 decibell-harness = { path = "crates/decibell-harness" }
 decibell-ui = { path = "crates/decibell-ui" }
 decibell-text = { path = "crates/decibell-text" }
+decibell-attachments = { path = "crates/decibell-attachments" }
 decibell-video = { path = "crates/decibell-video" }
 decibell-model = { path = "crates/decibell-model" }
 decibell-common = { path = "crates/decibell-common" }

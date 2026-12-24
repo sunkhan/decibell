@@ -166,6 +166,7 @@ pub fn run_audio_stream_pipeline(
             let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
             match encoder.encode(&pcm_buf[..STEREO_FRAME_SAMPLES], &mut opus_out) {
                 Ok(len) => {
+                    super::clip::recorder().record_own_stream_audio(&opus_out[..len]);
                     // Community channel: seal under the MLS epoch key (skipped
                     // while no epoch is ready); P2P: plain inside the sealed socket.
                     let packet = match &ring {

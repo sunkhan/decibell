@@ -104,8 +104,10 @@ impl VideoRecvPath {
         };
         if packet_type == self.accepted_video_type {
             if let Some(frag) = VideoFragment::parse(dgram) {
-                let want = sender_id_slice(frag.sender_id)
-                    .is_some_and(|id| super::is_watched(id) && events::is_stream_frame_sink(id));
+                let want = sender_id_slice(frag.sender_id).is_some_and(|id| {
+                    super::is_watched(id)
+                        && (events::is_stream_frame_sink(id) || super::clip::wants_watched_stream(id))
+                });
                 if !want {
                     // Paused or unwatched stream: drop before touching the
                     // reassembly buffer or frame pool, and clear any partial
@@ -252,11 +254,10 @@ impl VideoRecvPath {
         if !super::is_watched(&frame.streamer_id) {
             return None;
         }
-        // Watched but not on screen (no UI subscriber — e.g. the focused
-        // view hides the grid's other watched streams): skip the decrypt.
-        // send_stream_frame re-checks; the player asks for a keyframe when
-        // it subscribes again.
-        if !events::is_stream_frame_sink(&frame.streamer_id) {
+        // Watched but neither on screen nor buffered for clipping: skip the decrypt.
+        let want_ui = events::is_stream_frame_sink(&frame.streamer_id);
+        let want_clip = super::clip::wants_watched_stream(&frame.streamer_id);
+        if !want_ui && !want_clip {
             return None;
         }
         // Encrypted channel: the reassembled bytes are one sealed frame —
@@ -279,6 +280,18 @@ impl VideoRecvPath {
             }
         }
         strip_keyframe_description(&mut frame);
+        if want_clip {
+            super::clip::recorder().record_watched_video(
+                &frame.streamer_id,
+                frame.codec,
+                frame.is_keyframe,
+                &frame.data,
+                frame.description.as_deref(),
+            );
+        }
+        if !want_ui {
+            return None;
+        }
         #[cfg(feature = "media-impair")]
         super::impair::note_delivered(&frame.streamer_id, frame.frame_id, frame.is_keyframe);
         deliver(StreamFrame {

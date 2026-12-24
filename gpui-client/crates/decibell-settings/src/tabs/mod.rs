@@ -8,6 +8,7 @@ pub mod account;
 pub mod activity;
 pub mod appearance;
 pub mod audio;
+pub mod clips;
 pub mod codecs;
 pub mod devices;
 pub mod keybinds;
@@ -44,6 +45,7 @@ pub enum TabId {
     Plugins,
     Audio,
     Sounds,
+    Clips,
     Keybinds,
     Network,
     Codecs,
@@ -52,7 +54,7 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 14] = [
+    pub const ALL: [TabId; 15] = [
         TabId::Account,
         TabId::Devices,
         TabId::Appearance,
@@ -62,6 +64,7 @@ impl TabId {
         TabId::Plugins,
         TabId::Audio,
         TabId::Sounds,
+        TabId::Clips,
         TabId::Keybinds,
         TabId::Network,
         TabId::Codecs,
@@ -80,6 +83,7 @@ impl TabId {
             TabId::Plugins => "plugins",
             TabId::Audio => "audio",
             TabId::Sounds => "sounds",
+            TabId::Clips => "clips",
             TabId::Keybinds => "keybinds",
             TabId::Network => "network",
             TabId::Codecs => "codecs",
@@ -103,6 +107,7 @@ impl TabId {
             TabId::Plugins => "Plugins",
             TabId::Audio => "Audio",
             TabId::Sounds => "Sounds",
+            TabId::Clips => "Clips",
             TabId::Keybinds => "Keybinds",
             TabId::Network => "Network",
             TabId::Codecs => "Codecs",
@@ -122,6 +127,7 @@ impl TabId {
             TabId::Plugins => IconName::SettingsTabCodecs,
             TabId::Audio => IconName::SettingsTabAudio,
             TabId::Sounds => IconName::SettingsTabSounds,
+            TabId::Clips => IconName::TransfersKindVideo,
             TabId::Keybinds => IconName::SettingsTabKeybinds,
             TabId::Network => IconName::SettingsTabNetwork,
             TabId::Codecs => IconName::SettingsTabCodecs,
@@ -142,6 +148,7 @@ pub enum TabView {
     Plugins(Entity<plugins::PluginsTab>),
     Audio(Entity<audio::AudioTab>),
     Sounds(Entity<sounds::SoundsTab>),
+    Clips(Entity<clips::ClipsTab>),
     Keybinds(Entity<keybinds::KeybindsTab>),
     Network(Entity<network::NetworkTab>),
     Codecs(Entity<codecs::CodecsTab>),
@@ -161,6 +168,7 @@ impl TabView {
             TabId::Plugins => TabView::Plugins(cx.new(|cx| plugins::PluginsTab::new(close, window, cx))),
             TabId::Audio => TabView::Audio(cx.new(|cx| audio::AudioTab::new(close, window, cx))),
             TabId::Sounds => TabView::Sounds(cx.new(|cx| sounds::SoundsTab::new(close, window, cx))),
+            TabId::Clips => TabView::Clips(cx.new(|cx| clips::ClipsTab::new(close, window, cx))),
             TabId::Keybinds => TabView::Keybinds(cx.new(|cx| keybinds::KeybindsTab::new(close, window, cx))),
             TabId::Network => TabView::Network(cx.new(|cx| network::NetworkTab::new(close, window, cx))),
             TabId::Codecs => TabView::Codecs(cx.new(|cx| codecs::CodecsTab::new(close, window, cx))),
@@ -180,6 +188,7 @@ impl TabView {
             TabView::Plugins(_) => TabId::Plugins,
             TabView::Audio(_) => TabId::Audio,
             TabView::Sounds(_) => TabId::Sounds,
+            TabView::Clips(_) => TabId::Clips,
             TabView::Keybinds(_) => TabId::Keybinds,
             TabView::Network(_) => TabId::Network,
             TabView::Codecs(_) => TabId::Codecs,
@@ -199,6 +208,7 @@ impl TabView {
             TabView::Plugins(v) => v.clone().into(),
             TabView::Audio(v) => v.clone().into(),
             TabView::Sounds(v) => v.clone().into(),
+            TabView::Clips(v) => v.clone().into(),
             TabView::Keybinds(v) => v.clone().into(),
             TabView::Network(v) => v.clone().into(),
             TabView::Codecs(v) => v.clone().into(),

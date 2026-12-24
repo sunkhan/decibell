@@ -9863,7 +9863,7 @@ int main() {
         std::string owner_username = owner_env ? owner_env : "";
         std::string db_path = db_path_env ? db_path_env : "decibell_community.db";
         std::string attachments_root = attachments_root_env ? attachments_root_env : "attachments";
-        int64_t max_attachment_bytes = 100LL * 1024 * 1024; // 100 MB default
+        int64_t max_attachment_bytes = 256LL * 1024 * 1024; // 256 MiB default
         if (max_attachment_env) {
             try { max_attachment_bytes = std::stoll(max_attachment_env); }
             catch (...) { /* keep default on parse failure */ }

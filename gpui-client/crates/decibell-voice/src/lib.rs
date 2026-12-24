@@ -19,6 +19,7 @@
 
 pub mod annotations;
 pub mod calls;
+pub mod clip_trimmer;
 pub mod codecs;
 pub mod dock;
 #[cfg(feature = "fixtures")]
@@ -85,6 +86,7 @@ pub fn init(cx: &mut App) {
     decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(go_live::GoLiveDialog::new).into(), cx));
     decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(menus::PanelPopovers::new).into(), cx));
     decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(calls::IncomingCall::new).into(), cx));
+    decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(clip_trimmer::ClipTrimmerOverlay::new).into(), cx));
     decibell_shell::register_user_panel_action(cx, |action, anchor, _, cx| state::panel_action(action, anchor, cx));
     // The first voice session needs the codec caps (decode, and the encoder probe for Go Live).
     // When a session ends (left, hung up, disconnected by a moderator), what the renderer draws

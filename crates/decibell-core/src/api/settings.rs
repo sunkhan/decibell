@@ -15,6 +15,7 @@ use crate::api::CoreError;
 pub async fn load_config() -> Result<serde_json::Value, CoreError> {
     crate::rt::run(async move {
         let loaded = crate::config::load().map_err(CoreError::other)?;
+        crate::media::clip::recorder().apply_settings(loaded.settings.clips.clone());
         serde_json::to_value(loaded.public())
             .map_err(|e| CoreError::other(format!("Serialize config: {}", e)))
     })
@@ -40,6 +41,7 @@ pub async fn save_settings(settings: serde_json::Value) -> Result<(), CoreError>
             app_settings.use_av1 = existing.settings.use_av1;
             app_settings.use_h265 = existing.settings.use_h265;
         }
+        crate::media::clip::recorder().apply_settings(app_settings.clips.clone());
         crate::config::save(None, &app_settings).map_err(CoreError::other)
     })
     .await

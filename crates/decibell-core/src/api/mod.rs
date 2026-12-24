@@ -25,6 +25,7 @@ pub mod audio;
 pub mod auth;
 pub mod call;
 pub mod channels;
+pub mod clips;
 pub mod community;
 pub mod devices;
 pub mod dm;

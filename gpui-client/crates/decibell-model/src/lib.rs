@@ -113,6 +113,8 @@ impl Model {
         bridge::install(&model, cx);
         // Modals about a community or a channel close when it goes.
         stores::overlays::follow_targets(&model, cx);
+        // Instant-replay clipping buffers follow settings, auth UID, and focused stream.
+        actions::clips::install(&model, cx);
         // Activate/deactivate stream plugins lazily when watching or streaming changes.
         let plugins_for_watch = model.plugins.clone();
         let auth_for_watch = model.auth.clone();

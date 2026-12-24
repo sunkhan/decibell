@@ -47,6 +47,7 @@ pub enum Action {
     ToggleOverlayLock,
     HoldOverlayInteract,
     ToggleOverlayVisible,
+    SaveClip,
 }
 
 impl Action {
@@ -76,6 +77,7 @@ impl Action {
             Action::ToggleOverlayLock => "Toggle overlay interaction",
             Action::HoldOverlayInteract => "Hold to interact with overlay",
             Action::ToggleOverlayVisible => "Toggle overlay visibility",
+            Action::SaveClip => "Save clip",
         }
     }
 }

@@ -28,6 +28,7 @@ pub const AWAY_AFTER_OPTIONS: [u32; 7] = [0, 1, 5, 10, 15, 30, 60];
 struct Shown {
     friends_only: bool,
     annotations_friends_only: bool,
+    allow_voice_in_clips: bool,
     away_after: u32,
     link_previews: bool,
     gif_unfiltered: bool,
@@ -37,6 +38,7 @@ fn shown(s: &decibell_core::config::AppSettings) -> Shown {
     Shown {
         friends_only: s.friends_only_dms,
         annotations_friends_only: s.stream_annotations_friends_only,
+        allow_voice_in_clips: s.clips.allow_my_voice,
         away_after: s.away_after_minutes,
         link_previews: s.link_previews_enabled,
         gif_unfiltered: s.gif_unfiltered,
@@ -96,6 +98,15 @@ impl Render for PrivacyTab {
                 .on_toggle(move |_, _, cx| actions::dm::set_friends_only_dms(!s.friends_only, cx)),
             )
             .child(annotations_from)
+            .child(
+                ToggleRow::new(
+                    "privacy-allow-voice-in-clips",
+                    "Allow my voice in other people's clips",
+                    "When off, other Decibell clients never buffer your voice for stream clips and immediately clear any buffered audio of you.",
+                    s.allow_voice_in_clips,
+                )
+                .on_toggle(move |&on, _, cx| actions::clips::set_clip_allow_my_voice(on, cx)),
+            )
             .child(away)
             .child(
                 ToggleRow::new(

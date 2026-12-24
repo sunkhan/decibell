@@ -6,6 +6,7 @@ pub mod annotations;
 pub mod auth;
 pub mod calls;
 pub mod chat;
+pub mod clips;
 pub mod devices;
 pub mod dm;
 pub mod e2ee;

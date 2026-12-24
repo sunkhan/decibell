@@ -439,6 +439,14 @@ fn emit_encoded(
         &ef.data
     };
     cfg.video_sender.send_frame_paced(codec, ef.is_keyframe, wire);
+    super::clip::recorder().record_own_video(
+        codec,
+        ef.is_keyframe,
+        cfg.width,
+        cfg.height,
+        &ef.data,
+        ef.avcc_description.as_deref(),
+    );
 
     // Self-preview: same encoded bytes to the renderer keyed by local
     // username (StreamVideoPlayer renders the user's own tile via the

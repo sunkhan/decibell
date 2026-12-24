@@ -2379,9 +2379,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "decibell-attachments",
  "decibell-common",
  "decibell-core",
  "decibell-harness",
+ "decibell-media",
  "decibell-model",
  "decibell-plugins",
  "decibell-shell",
