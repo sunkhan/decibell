@@ -42,116 +42,119 @@ pub async fn send_stream_annotation(
     };
     let state_arc = state::shared();
 
-    let send = crate::rt::run(async move {
-        let s = state_arc.lock().await;
-        if s.uid <= 0 {
-            return Err(CoreError::other("Not signed in"));
-        }
+    crate::rt::run(async move {
+        let (tx, pkt) = {
+            let s = state_arc.lock().await;
+            if s.uid <= 0 {
+                return Err(CoreError::other("Not signed in"));
+            }
 
-        if let Some(ac) = &s.active_call {
-            let tx = s
-                .central
-                .as_ref()
-                .and_then(|c| c.connection_write_tx())
-                .ok_or_else(|| CoreError::other("Not connected to central server"))?;
-            let sealed_payload = if body.is_empty() {
-                Vec::new()
-            } else {
-                let crypto = ac
-                    .plugin_data_crypto
+            if let Some(ac) = &s.active_call {
+                let tx = s
+                    .central
                     .as_ref()
-                    .ok_or_else(|| CoreError::other("DM call encryption is not ready"))?;
-                let sealed = crypto
-                    .seal_annotation(s.uid, stream_owner_uid, ac.peer_uid, seq, &body)
-                    .ok_or_else(|| CoreError::other("Failed to seal DM annotation payload"))?;
-                if sealed.len() > MAX_SEALED_PAYLOAD {
-                    return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
-                }
-                sealed
-            };
-            let pkt = build_packet(
-                packet::Type::CallSignal,
-                packet::Payload::CallSignal(CallSignal {
-                    kind: call_signal::Kind::Annotation as i32,
-                    call_id: ac.call_id.clone(),
-                    from: String::new(),
-                    to: ac.peer.clone(),
-                    pub_key: Vec::new(),
-                    candidates: Vec::new(),
-                    stream: None,
-                    timestamp: 0,
-                    pub_key_sig: Vec::new(),
-                    key_id: 0,
-                    from_uid: 0,
-                    to_uid: ac.peer_uid,
-                    takeover: None,
-                    plugin_data: None,
-                    annotation: Some(StreamAnnotation {
+                    .and_then(|c| c.connection_write_tx())
+                    .ok_or_else(|| CoreError::other("Not connected to central server"))?;
+                let sealed_payload = if body.is_empty() {
+                    Vec::new()
+                } else {
+                    let crypto = ac
+                        .plugin_data_crypto
+                        .as_ref()
+                        .ok_or_else(|| CoreError::other("DM call encryption is not ready"))?;
+                    let sealed = crypto
+                        .seal_annotation(s.uid, stream_owner_uid, ac.peer_uid, seq, &body)
+                        .ok_or_else(|| CoreError::other("Failed to seal DM annotation payload"))?;
+                    if sealed.len() > MAX_SEALED_PAYLOAD {
+                        return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
+                    }
+                    sealed
+                };
+                let pkt = build_packet(
+                    packet::Type::CallSignal,
+                    packet::Payload::CallSignal(CallSignal {
+                        kind: call_signal::Kind::Annotation as i32,
+                        call_id: ac.call_id.clone(),
+                        from: String::new(),
+                        to: ac.peer.clone(),
+                        pub_key: Vec::new(),
+                        candidates: Vec::new(),
+                        stream: None,
+                        timestamp: 0,
+                        pub_key_sig: Vec::new(),
+                        key_id: 0,
+                        from_uid: 0,
+                        to_uid: ac.peer_uid,
+                        takeover: None,
+                        plugin_data: None,
+                        annotation: Some(StreamAnnotation {
+                            from_uid: 0,
+                            stream_owner_uid,
+                            target_uid: ac.peer_uid,
+                            seq,
+                            sealed_payload,
+                            policy_update,
+                            enabled,
+                            friends_only,
+                        }),
+                    }),
+                    s.token.as_deref(),
+                );
+                (tx, pkt)
+            } else if let Some(server_id) = &s.connected_voice_server {
+                let tx = s
+                    .communities
+                    .get(server_id)
+                    .and_then(|c| c.connection_write_tx())
+                    .ok_or_else(|| CoreError::other("Not connected to voice community server"))?;
+                let sealed_payload = if body.is_empty() {
+                    Vec::new()
+                } else {
+                    let mls = s
+                        .voice_mls
+                        .as_ref()
+                        .ok_or_else(|| {
+                            CoreError::other("Voice channel MLS encryption is not ready")
+                        })?;
+                    let sealed = mls
+                        .ring
+                        .load()
+                        .seal_annotation(s.uid, stream_owner_uid, target_uid, seq, &body)
+                        .ok_or_else(|| CoreError::other("Failed to seal MLS annotation payload"))?;
+                    if sealed.len() > MAX_SEALED_PAYLOAD {
+                        return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
+                    }
+                    sealed
+                };
+                let pkt = build_packet(
+                    packet::Type::StreamAnnotation,
+                    packet::Payload::StreamAnnotation(StreamAnnotation {
                         from_uid: 0,
                         stream_owner_uid,
-                        target_uid: ac.peer_uid,
+                        target_uid,
                         seq,
                         sealed_payload,
                         policy_update,
                         enabled,
                         friends_only,
                     }),
-                }),
-                s.token.as_deref(),
-            );
-            Ok((tx, pkt))
-        } else if let Some(server_id) = &s.connected_voice_server {
-            let tx = s
-                .communities
-                .get(server_id)
-                .and_then(|c| c.connection_write_tx())
-                .ok_or_else(|| CoreError::other("Not connected to voice community server"))?;
-            let sealed_payload = if body.is_empty() {
-                Vec::new()
+                    None,
+                );
+                (tx, pkt)
             } else {
-                let mls = s
-                    .voice_mls
-                    .as_ref()
-                    .ok_or_else(|| CoreError::other("Voice channel MLS encryption is not ready"))?;
-                let sealed = mls
-                    .ring
-                    .load()
-                    .seal_annotation(s.uid, stream_owner_uid, target_uid, seq, &body)
-                    .ok_or_else(|| CoreError::other("Failed to seal MLS annotation payload"))?;
-                if sealed.len() > MAX_SEALED_PAYLOAD {
-                    return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
-                }
-                sealed
-            };
-            let pkt = build_packet(
-                packet::Type::StreamAnnotation,
-                packet::Payload::StreamAnnotation(StreamAnnotation {
-                    from_uid: 0,
-                    stream_owner_uid,
-                    target_uid,
-                    seq,
-                    sealed_payload,
-                    policy_update,
-                    enabled,
-                    friends_only,
-                }),
-                None,
-            );
-            Ok((tx, pkt))
-        } else {
-            Err(CoreError::other(
-                "Not in a voice channel or active DM call",
-            ))
-        }
-    })
-    .await?;
+                return Err(CoreError::other(
+                    "Not in a voice channel or active DM call",
+                ));
+            }
+        };
 
-    let (tx, pkt) = send;
-    tokio::time::timeout(std::time::Duration::from_secs(3), tx.send(pkt))
-        .await
-        .map_err(|_| CoreError::other("Timed out sending stream annotation"))?
-        .map_err(|_| CoreError::other("Connection closed while sending stream annotation"))?;
-    Ok(())
+        tokio::time::timeout(std::time::Duration::from_secs(3), tx.send(pkt))
+            .await
+            .map_err(|_| CoreError::other("Timed out sending stream annotation"))?
+            .map_err(|_| CoreError::other("Connection closed while sending stream annotation"))?;
+        Ok(())
+    })
+    .await
 }
 
 /// Open and emit an inbound community `STREAM_ANNOTATION` packet.

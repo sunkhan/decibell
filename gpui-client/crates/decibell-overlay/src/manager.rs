@@ -543,7 +543,7 @@ impl OverlayManager {
     /// Reconciles the streamer's transparent, click-through, capture-excluded
     /// desktop annotation overlay independently from the gaming HUD widgets.
     fn reconcile_annotations(&mut self, cx: &mut Context<Self>) {
-        if self.main_window.update(cx, |_, _, _| ()).is_err() {
+        if !cx.windows().contains(&self.main_window) {
             self.close_annotation_overlay(cx);
             return;
         }
@@ -595,7 +595,7 @@ impl OverlayManager {
         if let Some(managed) = self.annotation_window.as_ref()
             && managed.source_id == source_id
             && managed.fallback_monitor == fallback_monitor
-            && managed.handle.update(cx, |_, _, _| ()).is_ok()
+            && cx.windows().contains(&managed.handle)
         {
             if !managed.is_window {
                 return;

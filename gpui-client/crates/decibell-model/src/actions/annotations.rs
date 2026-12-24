@@ -33,22 +33,15 @@ fn dispatch(
     policy: Option<(bool, bool)>,
     cx: &mut App,
 ) {
-    if !crate::core::is_running() {
-        return;
-    }
-    cx.spawn(async move |_| {
-        if let Err(e) = api::annotations::send_stream_annotation(
-            stream_owner_uid,
-            target_uid,
-            body,
-            policy,
-        )
-        .await
-        {
-            log::debug!("send_stream_annotation: {e}");
-        }
-    })
-    .detach();
+    crate::call::call(
+        cx,
+        api::annotations::send_stream_annotation(stream_owner_uid, target_uid, body, policy),
+        |result, _| {
+            if let Err(e) = result {
+                log::debug!("send_stream_annotation: {e}");
+            }
+        },
+    );
 }
 
 /// Broadcast an annotation message to `stream_owner`'s stream participants.

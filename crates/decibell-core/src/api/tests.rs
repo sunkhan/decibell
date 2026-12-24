@@ -102,6 +102,14 @@ fn api_calls_work_from_a_thread_outside_any_runtime() {
         assert_eq!((e.message(), e.kind()), ("Not connected to community 9", ErrorKind::NotConnected));
         let e = block_on(devices::list_devices()).err().expect("refused");
         assert_eq!((e.message(), e.kind()), ("Not signed in", ErrorKind::NotSignedIn));
+        let e = block_on(super::annotations::send_stream_annotation(
+            42,
+            0,
+            vec![1],
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(e.message(), "Not signed in");
 
         // Async api that opens a socket: connecting a community dials it
         // (TcpStream::connect) before anything else; nothing listens.

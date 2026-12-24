@@ -925,7 +925,7 @@ pub fn render_annotation_toolbar(
     };
     let allow_viewers = model.settings.read(cx).get().allow_stream_annotations;
 
-    let anim_key = format!("{id_prefix}-annotation-toolbar");
+    let anim_key = format!("{id_prefix}-annotation-toolbar-anim");
     let t = motion::transition_flag(window, cx, anim_key, active, TOOLBAR_TRANSITION);
     if t <= 0.001 {
         return None;
