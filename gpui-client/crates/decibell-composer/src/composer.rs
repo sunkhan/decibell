@@ -960,13 +960,36 @@ impl Composer {
     }
 
     /// Files dropped anywhere on the window while this composer shows (`useDragDrop`: the
-    /// active channel), unless another drop target claimed the drag (`DragState::hovered`).
+    /// active channel, or a DM conversation for Direct P2P transfer), unless another drop
+    /// target claimed the drag (`DragState::hovered`).
     fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         self.drag_ended(cx);
-        if self.variant != Variant::Channel {
+        let dropped = paths.paths().to_vec();
+        if dropped.is_empty() {
             return;
         }
-        self.attach(paths.paths().iter().cloned().map(UploadSource::Path).collect(), cx);
+        if self.variant == Variant::Dm {
+            if let Some(peer) = self.target.dm_peer() {
+                let peer_name = self.gate.name.clone();
+                let online = model(cx)
+                    .is_some_and(|m| m.live.presence.statuses.read(cx).display(peer, false).is_online());
+                if !online {
+                    if let Some(m) = model(cx) {
+                        m.toasts.update(cx, |t, cx| {
+                            t.error(
+                                format!("{peer_name} is offline"),
+                                Some("Direct P2P file transfers require both people to be online.".into()),
+                                cx,
+                            );
+                        });
+                    }
+                    return;
+                }
+                decibell_model::actions::p2p_transfer::send_files(peer, peer_name, dropped, cx);
+            }
+            return;
+        }
+        self.attach(dropped.into_iter().map(UploadSource::Path).collect(), cx);
     }
 
     // ── Timers ──────────────────────────────────────────────────────────────────────────────
@@ -1119,7 +1142,7 @@ impl Render for Composer {
         let over_card = self.file_drag == Some(true);
         let drag_claimed_elsewhere = model(cx)
             .is_some_and(|m| m.chat.drag.read(cx).hovered.as_deref().is_some_and(|k| k != "active-input"));
-        let dragging = self.file_drag.is_some() && !dm;
+        let dragging = self.file_drag.is_some();
         let entity = cx.entity();
 
         // The reply bar.
@@ -1425,7 +1448,7 @@ impl Render for Composer {
             .children(chips)
             .child(row)
             .when(dragging && !over_card, |card| card.child(chrome::drop_pulse(cx)))
-            .when(over_card, |card| card.child(chrome::drop_overlay(&self.gate.name, cx)))
+            .when(over_card, |card| card.child(chrome::drop_overlay(&self.gate.name, dm, cx)))
             .child(track_bounds(self.card_bounds.clone()))
             .when_some(self.panel.clone().filter(|_| self.snippet == Snippet::Panel), |card, panel| card.child(crate::panel::panel_layer(panel)))
             .when_some(self.thread_panel.clone().filter(|_| self.snippet == Snippet::ThreadPanel), |card, panel| card.child(crate::panel::thread_panel_layer(panel)))

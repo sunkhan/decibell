@@ -391,6 +391,20 @@ void AuthManager::initializeDatabase() {
             txn.exec("UPDATE central_schema SET version = 8 WHERE id = 1");
             std::cout << "[DB] Migration 8: dm_reactions\n";
         }
+        if (version < 9) {
+            txn.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS p2p_transfers_enabled BOOLEAN NOT NULL DEFAULT TRUE");
+            txn.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS p2p_transfer_policy SMALLINT NOT NULL DEFAULT 0");
+            txn.exec(
+                "CREATE TABLE IF NOT EXISTS p2p_transfer_whitelist ("
+                "  owner_uid BIGINT NOT NULL REFERENCES users (uid) ON DELETE CASCADE,"
+                "  allowed_uid BIGINT NOT NULL REFERENCES users (uid) ON DELETE CASCADE,"
+                "  added_at BIGINT NOT NULL,"
+                "  PRIMARY KEY (owner_uid, allowed_uid)"
+                ")"
+            );
+            txn.exec("UPDATE central_schema SET version = 9 WHERE id = 1");
+            std::cout << "[DB] Migration 9: p2p_transfer_privacy\n";
+        }
 
         txn.exec(
             "CREATE TABLE IF NOT EXISTS community_invites ("
@@ -1978,6 +1992,176 @@ bool AuthManager::getDmFriendsOnly(int64_t uid) {
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] getDmFriendsOnly: " << e.what() << "\n";
         return false;
+    }
+}
+
+AuthManager::P2pTransferSettings AuthManager::getP2pTransferSettings(int64_t uid) {
+    P2pTransferSettings out;
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        pqxx::result rs = txn.exec_params(
+            "SELECT p2p_transfers_enabled, p2p_transfer_policy FROM users WHERE uid = $1",
+            uid);
+        if (!rs.empty()) {
+            out.enabled = rs[0][0].as<bool>(true);
+            const int raw = rs[0][1].as<int>(0);
+            if (chatproj::P2pTransferPolicy_IsValid(raw)) {
+                out.policy = static_cast<chatproj::P2pTransferPolicy>(raw);
+            }
+        }
+        pqxx::result wl = txn.exec_params(
+            "SELECT w.allowed_uid, u.username "
+            "FROM p2p_transfer_whitelist w "
+            "JOIN users u ON u.uid = w.allowed_uid "
+            "WHERE w.owner_uid = $1 "
+            "ORDER BY w.added_at ASC "
+            "LIMIT $2",
+            uid, static_cast<int>(MAX_P2P_WHITELIST));
+        for (const auto& row : wl) {
+            out.whitelist.emplace_back(row[0].as<int64_t>(0), row[1].as<std::string>(""));
+        }
+        txn.commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] getP2pTransferSettings: " << e.what() << "\n";
+    }
+    return out;
+}
+
+void AuthManager::setP2pTransferPrefs(int64_t uid, std::optional<bool> enabled,
+                                      std::optional<chatproj::P2pTransferPolicy> policy) {
+    if (!enabled && !policy) return;
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        if (enabled) {
+            txn.exec_params("UPDATE users SET p2p_transfers_enabled = $1 WHERE uid = $2", *enabled, uid);
+        }
+        if (policy) {
+            txn.exec_params("UPDATE users SET p2p_transfer_policy = $1 WHERE uid = $2",
+                            static_cast<int>(*policy), uid);
+        }
+        txn.commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] setP2pTransferPrefs: " << e.what() << "\n";
+    }
+}
+
+std::string AuthManager::addP2pWhitelist(int64_t owner_uid, int64_t target_uid) {
+    if (owner_uid <= 0 || target_uid <= 0) return "User not found";
+    if (owner_uid == target_uid) return "You can't add yourself to the whitelist";
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        const int64_t count = txn.exec_params(
+            "SELECT COUNT(*) FROM p2p_transfer_whitelist WHERE owner_uid = $1", owner_uid)[0][0].as<int64_t>(0);
+        if (static_cast<size_t>(count) >= MAX_P2P_WHITELIST) {
+            txn.commit();
+            return "Whitelist is full (max 500 users)";
+        }
+        const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        txn.exec_params(
+            "INSERT INTO p2p_transfer_whitelist (owner_uid, allowed_uid, added_at) "
+            "VALUES ($1, $2, $3) ON CONFLICT (owner_uid, allowed_uid) DO NOTHING",
+            owner_uid, target_uid, now);
+        txn.commit();
+        return {};
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] addP2pWhitelist: " << e.what() << "\n";
+        return "Could not update whitelist";
+    }
+}
+
+void AuthManager::removeP2pWhitelist(int64_t owner_uid, int64_t target_uid) {
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        txn.exec_params(
+            "DELETE FROM p2p_transfer_whitelist WHERE owner_uid = $1 AND allowed_uid = $2",
+            owner_uid, target_uid);
+        txn.commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] removeP2pWhitelist: " << e.what() << "\n";
+    }
+}
+
+bool AuthManager::sharesCommunity(int64_t a, int64_t b) {
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        pqxx::result rs = txn.exec_params(
+            "SELECT 1 FROM community_memberships m1 "
+            "JOIN community_memberships m2 ON m1.server_id = m2.server_id "
+            "WHERE m1.uid = $1 AND m2.uid = $2 LIMIT 1",
+            a, b);
+        txn.commit();
+        return !rs.empty();
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] sharesCommunity: " << e.what() << "\n";
+        return false;
+    }
+}
+
+AuthManager::P2pTransferCheck AuthManager::checkP2pTransferAllowed(
+    int64_t sender_uid, int64_t recipient_uid, const std::string& recipient_name) {
+    if (isBlocked(sender_uid, recipient_uid)) {
+        return {false, "You cannot send files to " + recipient_name};
+    }
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        pqxx::result rs = txn.exec_params(
+            "SELECT p2p_transfers_enabled, p2p_transfer_policy FROM users WHERE uid = $1",
+            recipient_uid);
+        if (rs.empty()) {
+            txn.commit();
+            return {false, "Recipient not found"};
+        }
+        const bool enabled = rs[0][0].as<bool>(true);
+        const int raw_policy = rs[0][1].as<int>(0);
+        const auto policy = chatproj::P2pTransferPolicy_IsValid(raw_policy)
+            ? static_cast<chatproj::P2pTransferPolicy>(raw_policy)
+            : chatproj::P2P_POLICY_ANYONE;
+
+        if (!enabled) {
+            txn.commit();
+            return {false, recipient_name + " has P2P file transfers turned off"};
+        }
+        if (policy == chatproj::P2P_POLICY_ANYONE) {
+            txn.commit();
+            return {true, {}};
+        }
+        if (policy == chatproj::P2P_POLICY_WHITELIST) {
+            pqxx::result wl = txn.exec_params(
+                "SELECT 1 FROM p2p_transfer_whitelist WHERE owner_uid = $1 AND allowed_uid = $2 LIMIT 1",
+                recipient_uid, sender_uid);
+            txn.commit();
+            if (!wl.empty()) return {true, {}};
+            return {false, recipient_name + " only accepts P2P file transfers from approved users"};
+        }
+        txn.commit();
+
+        if (policy == chatproj::P2P_POLICY_FRIENDS) {
+            if (areFriends(sender_uid, recipient_uid)) return {true, {}};
+            return {false, recipient_name + " only accepts P2P file transfers from friends"};
+        }
+        if (policy == chatproj::P2P_POLICY_SHARED_SERVER) {
+            if (areFriends(sender_uid, recipient_uid) || sharesCommunity(sender_uid, recipient_uid)) {
+                return {true, {}};
+            }
+            return {false, recipient_name + " only accepts P2P file transfers from people who share a server with them"};
+        }
+        return {true, {}};
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] checkP2pTransferAllowed: " << e.what() << "\n";
+        return {false, "Could not verify recipient transfer settings"};
     }
 }
 

@@ -36,6 +36,7 @@ pub mod hotkeys;
 pub mod lifecycle;
 pub mod messaging;
 pub mod notifications;
+pub mod p2p_transfer;
 pub mod plugin_sideband;
 pub mod presence;
 pub mod servers;

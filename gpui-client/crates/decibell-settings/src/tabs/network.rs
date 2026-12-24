@@ -14,9 +14,10 @@
 use std::path::PathBuf;
 
 use decibell_common::Watch;
+use decibell_model::live::transfers::P2pTransferPolicy;
 use decibell_model::{Model, actions};
 use decibell_text::input::{InputEvent, InputState, numeric};
-use decibell_ui::{ActiveTheme as _, Button, FontRole, Label, ScrollHandle, TextField, TextFieldVariant};
+use decibell_ui::{ActiveTheme as _, Button, FontRole, Icon, IconName, Label, ScrollHandle, TextField, TextFieldVariant};
 use gpui::{AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Subscription, Window, div, prelude::*};
 
 use super::TabId;
@@ -198,6 +199,7 @@ pub struct NetworkTab {
     shown: Shown,
     upload: Custom,
     download: Custom,
+    whitelist_input: Entity<InputState>,
     default_dir: String,
     /// A spin button held down: its repeat (dropped, and so stopped, by the release).
     spinning: Option<gpui::Task<()>>,
@@ -212,22 +214,33 @@ impl NetworkTab {
         let custom_text = |bps: u64| if preset_for(bps).is_none() { format_mbps(bps_to_mbps(bps)) } else { String::new() };
         let upload = Custom::new(custom_text(s.upload), window, cx);
         let download = Custom::new(custom_text(s.download), window, cx);
+        let whitelist_input = cx.new(|cx| InputState::single_line(window, cx).placeholder("Enter username to approve…"));
         let watch = Watch::new();
-        let mut subscriptions = vec![cx.observe(&model.settings, |this, settings, cx| {
-            let next = shown(settings.read(cx).get());
-            if next != this.shown {
-                // A custom value shows in its box (`useEffect` on isCustom / mbps); a typed
-                // draft is left alone.
-                for (custom, bps) in [(&mut this.upload, next.upload), (&mut this.download, next.download)] {
-                    if !custom.dirty(cx) && preset_for(bps).is_none() {
-                        custom.committed = format_mbps(bps_to_mbps(bps));
-                        custom.show(&custom.committed, cx);
+        let mut subscriptions = vec![
+            cx.observe(&model.settings, |this, settings, cx| {
+                let next = shown(settings.read(cx).get());
+                if next != this.shown {
+                    // A custom value shows in its box (`useEffect` on isCustom / mbps); a typed
+                    // draft is left alone.
+                    for (custom, bps) in [(&mut this.upload, next.upload), (&mut this.download, next.download)] {
+                        if !custom.dirty(cx) && preset_for(bps).is_none() {
+                            custom.committed = format_mbps(bps_to_mbps(bps));
+                            custom.show(&custom.committed, cx);
+                        }
                     }
+                    this.shown = next;
+                    cx.notify();
                 }
-                this.shown = next;
-                cx.notify();
-            }
-        })];
+            }),
+            cx.observe(&model.live.transfers, |_, _, cx| cx.notify()),
+            cx.observe(&model.users, |_, _, cx| cx.notify()),
+            cx.subscribe(&whitelist_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.add_whitelist_from_input(cx);
+                }
+            }),
+        ];
+        actions::p2p_transfer::request_privacy_settings(cx);
         for (direction, input) in [(Direction::Upload, &upload.input), (Direction::Download, &download.input)] {
             subscriptions.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| match event {
                 // Enter and `onBlur` apply it; typing redraws the box only.
@@ -241,6 +254,7 @@ impl NetworkTab {
             shown: s,
             upload,
             download,
+            whitelist_input,
             default_dir: crate::hooks::SettingsHooks::get(cx)
                 .staged
                 .downloads_default
@@ -250,6 +264,239 @@ impl NetworkTab {
             _subscriptions: subscriptions,
             _watch: watch,
         }
+    }
+
+    fn add_whitelist_from_input(&mut self, cx: &mut Context<Self>) {
+        let name = self.whitelist_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        actions::p2p_transfer::add_whitelist_user(name, cx);
+        self.whitelist_input.update(cx, |i, cx| i.set_value("", cx));
+        cx.notify();
+    }
+
+    fn p2p_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let model = Model::global(cx).clone();
+        let privacy = model.live.transfers.read(cx).p2p_privacy().clone();
+        let enabled = privacy.enabled;
+        let policy = privacy.policy;
+        let theme = cx.theme();
+
+        let policies: [(P2pTransferPolicy, &'static str, &'static str); 4] = [
+            (P2pTransferPolicy::Anyone, "Anyone", "Anyone on Decibell who isn't blocked."),
+            (
+                P2pTransferPolicy::SharedServer,
+                "People who share a server with me",
+                "Friends and members of communities you share.",
+            ),
+            (P2pTransferPolicy::Friends, "Friends only", "Only people on your friends list."),
+            (
+                P2pTransferPolicy::Whitelist,
+                "Approved users (whitelist)",
+                "Only users you add below. Saved by account ID so renames never break it.",
+            ),
+        ];
+
+        let policy_card = enabled.then(|| {
+            let (accent, border, surface_hover, bg_mid, primary, muted, err) = (
+                theme.color_accent,
+                theme.color_border_divider,
+                theme.color_surface_hover,
+                theme.color_bg_mid,
+                theme.color_text_primary,
+                theme.color_text_muted,
+                theme.color_error,
+            );
+            let radius_sm = theme.radius_sm;
+            let radius_md = theme.radius_md;
+
+            let mut options = div().flex().flex_col().gap_1p5();
+            for (idx, (opt, title, desc)) in policies.iter().enumerate() {
+                let selected = *opt == policy;
+                let opt_val = *opt;
+                options = options.child(
+                    div()
+                        .id(("p2p-policy", idx))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(radius_md)
+                        .border_1()
+                        .border_color(if selected { accent.opacity(0.6) } else { border })
+                        .bg(if selected { accent.opacity(0.08) } else { bg_mid.opacity(0.45) })
+                        .hover(move |s| s.bg(if selected { accent.opacity(0.11) } else { surface_hover }))
+                        .px_3()
+                        .py_2p5()
+                        .on_click(move |_, _, cx| actions::p2p_transfer::set_privacy_policy(opt_val, cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(gpui::px(16.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if selected { accent } else { muted })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |d| d.child(div().size(gpui::px(8.)).rounded_full().bg(accent))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Label::new(*title).size(13.).weight(500.).color(primary))
+                                .child(Label::new(*desc).size(11.5).color(muted)),
+                        ),
+                );
+            }
+
+            let whitelist_ui = (policy == P2pTransferPolicy::Whitelist).then(|| {
+                let mut chips = div().flex().flex_col().gap_1p5();
+                if privacy.whitelist.is_empty() {
+                    chips = chips.child(
+                        div()
+                            .rounded(radius_sm)
+                            .bg(bg_mid.opacity(0.5))
+                            .px_3()
+                            .py_2()
+                            .child(Label::new("No approved users yet. Add a username above to allow transfers.").size(12.).color(muted)),
+                    );
+                } else {
+                    for entry in &privacy.whitelist {
+                        let uid = entry.uid;
+                        let fb: SharedString = entry.username.clone().into();
+                        let display = model.name_of(uid, &fb, cx);
+                        chips = chips.child(
+                            div()
+                                .id(("p2p-wl", uid as u64))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded(radius_sm)
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg_mid.opacity(0.55))
+                                .px_3()
+                                .py_1p5()
+                                .child(Label::new(display).size(13.).weight(500.).color(primary))
+                                .child(
+                                    div()
+                                        .id(("p2p-wl-rm", uid as u64))
+                                        .cursor_pointer()
+                                        .rounded(radius_sm)
+                                        .px_2()
+                                        .py_0p5()
+                                        .hover(move |s| s.bg(err.opacity(0.12)))
+                                        .child(Label::new("Remove").size(12.).weight(500.).color(err))
+                                        .on_click(move |_, _, cx| actions::p2p_transfer::remove_whitelist_user(uid, cx)),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .mt_3()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(Label::new("Approved users").size(12.5).weight(600.).color(primary))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(TextField::new("p2p-whitelist-input").variant(TextFieldVariant::Compact).editor(&self.whitelist_input)),
+                            )
+                            .child(Button::new("p2p-whitelist-add", "Add").on_click(cx.listener(|this, _, _, cx| {
+                                this.add_whitelist_from_input(cx);
+                            }))),
+                    )
+                    .when_some(privacy.last_error.clone(), |d, e| {
+                        d.child(Label::new(e).size(12.).color(err))
+                    })
+                    .child(chips)
+            });
+
+            card(cx)
+                .p_4()
+                .child(div().mb_0p5().child(Label::new("Who can send you files").size(13.).weight(500.).color(primary)))
+                .child(
+                    div().mb_3().child(
+                        Label::new("Requests from everyone else are declined on the server before your device is ever contacted.")
+                            .size(12.)
+                            .color(muted),
+                    ),
+                )
+                .child(options)
+                .children(whitelist_ui)
+        });
+
+        let disabled_note = (!enabled).then(|| {
+            let muted = theme.color_text_muted;
+            let border = theme.color_border_divider;
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(border)
+                .bg(theme.color_bg_mid.opacity(0.4))
+                .px_3()
+                .py_2p5()
+                .child(Icon::new(IconName::ChatLock).size(gpui::px(14.)).color(muted))
+                .child(
+                    Label::new("All incoming P2P file transfer requests are blocked and your IP address stays completely hidden.")
+                        .size(12.)
+                        .color(muted),
+                )
+        });
+
+        div()
+            .mt_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .child(
+                        div().mb_2().child(
+                            Label::new("Direct P2P file transfers")
+                                .font(FontRole::Display)
+                                .size(14.)
+                                .weight(600.)
+                                .color(theme.color_text_primary),
+                        ),
+                    )
+                    .child(
+                        Label::new(
+                            "Send and receive unlimited-size files and folders directly end-to-end encrypted. Your IP address is never shared unless you explicitly accept an incoming transfer.",
+                        )
+                        .size(12.)
+                        .color(theme.color_text_muted),
+                    ),
+            )
+            .child(
+                ToggleRow::new(
+                    "network-p2p-enabled",
+                    "Allow P2P file transfers",
+                    "Let others offer to send you files directly peer-to-peer. Turn this off to block all incoming requests.",
+                    enabled,
+                )
+                .on_toggle(move |_, _, cx| actions::p2p_transfer::set_privacy_enabled(!enabled, cx)),
+            )
+            .children(disabled_note)
+            .children(policy_card)
+            .into_any_element()
     }
 
     /// What a box holds now (self-tests).
@@ -616,7 +863,7 @@ impl Render for NetworkTab {
             .child(
                 div().mb_4().child(
                     Label::new(
-                        "Limit how much of your connection attachments use — the files, images, videos and audio you send or open. Takes effect immediately, even mid-transfer. Voice, streams, link previews and GIFs are never limited.",
+                        "Limit how much of your connection attachments and direct P2P file transfers use. Takes effect immediately, even mid-transfer. Voice, streams, link previews and GIFs are never limited.",
                     )
                     .size(12.)
                     .color(theme.color_text_muted),
@@ -627,6 +874,7 @@ impl Render for NetworkTab {
             .flex_col()
             .gap_4()
             .child(downloads)
+            .child(self.p2p_section(cx))
             .child(speed_intro)
             .child(self.rate_row(Direction::Upload, window, cx))
             .child(self.rate_row(Direction::Download, window, cx));

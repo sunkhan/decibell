@@ -146,6 +146,30 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
     let call = header_button("call", IconName::ShellPhone, call_title, call_disabled, cx)
         .children(decibell_shell::probes::probe("dm-call"))
         .when(!call_disabled, |this| this.on_click(move |_: &ClickEvent, _, cx| actions::calls::start_call(peer, cx)));
+    let p2p_title: SharedString = if !online {
+        format!("{} is offline", f.name).into()
+    } else {
+        "Send files via P2P (or drag & drop files/folders)".into()
+    };
+    let peer_name_for_p2p = f.name.clone();
+    let p2p_send = header_button("p2p-send", IconName::ComposerUpload, p2p_title, !online, cx)
+        .when(online, |this| {
+            this.on_click(move |_: &ClickEvent, _, cx| {
+                let peer_name = peer_name_for_p2p.clone();
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: !cfg!(target_os = "windows"),
+                    multiple: true,
+                    prompt: Some("Select files to send via P2P".into()),
+                    filters: Vec::new(),
+                });
+                cx.spawn(async move |cx| {
+                    let Ok(Ok(Some(paths))) = picked.await else { return };
+                    let _ = cx.update(|cx| actions::p2p_transfer::send_files(peer, peer_name, paths, cx));
+                })
+                .detach();
+            })
+        });
     let theater = f.theater.map(|unread| {
         let t = cx.theme();
         let (error, bright) = (t.color_error, t.color_text_bright);
@@ -247,5 +271,5 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
         })
         .children(badge)
         .child(div().flex_1())
-        .child(div().flex().flex_none().gap_1().child(call).children(theater).child(search).child(rail))
+        .child(div().flex().flex_none().gap_1().child(call).child(p2p_send).children(theater).child(search).child(rail))
 }

@@ -522,6 +522,7 @@ pub(crate) async fn sign_out_locally(reason: Option<&'static str>) {
                 h.abort();
             }
         }
+        s.p2p_transfers.shutdown_all();
         crate::activity::stop();
         crate::presence::reset();
         crate::media::watched_streams_clear();

@@ -95,6 +95,7 @@ pub fn init(cx: &mut App) {
             svc.limits().set_download(now.0);
             svc.limits().set_upload(now.1);
         });
+        actions::p2p_transfer::set_speed_limits(now.1, now.0, cx);
         actions::transfers::configure_downloads(cx);
     })
     .detach();
@@ -132,6 +133,7 @@ fn wire_downloads(cx: &mut App) {
                 svc.limits().set_download(caps.0);
                 svc.limits().set_upload(caps.1);
             });
+            actions::p2p_transfer::set_speed_limits(caps.1, caps.0, cx);
         });
     })
     .detach();
@@ -209,6 +211,54 @@ pub(crate) fn show_in_folder(id: &str, cx: &mut App) {
         Some(RevealTarget::Item(path)) => cx.reveal_path(&path),
         Some(RevealTarget::Folder(dir)) => cx.open_with_system(&dir),
         None => {}
+    }
+}
+
+pub(crate) fn open_p2p_path(path: &std::path::Path, cx: &mut App) {
+    if !path.exists() {
+        toast_error("File not found", "This file was moved or deleted.".into(), cx);
+        return;
+    }
+    cx.open_with_system(path);
+}
+
+pub(crate) fn show_p2p_in_folder(path: &std::path::Path, cx: &mut App) {
+    if path.exists() {
+        cx.reveal_path(path);
+    } else if let Some(parent) = path.parent()
+        && parent.exists()
+    {
+        cx.open_with_system(parent);
+    }
+}
+
+/// Prompt the user for a custom destination ("Save as…") and accept the P2P offer there.
+pub(crate) fn save_p2p_as(transfer_id: String, suggested_name: String, is_folder: bool, cx: &mut App) {
+    let dir = crate::downloads::download_dir(cx);
+    if is_folder {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose destination folder".into()),
+            filters: Vec::new(),
+        });
+        let folder_name = decibell_attachments::names::sanitize_filename(&suggested_name);
+        cx.spawn(async move |cx| {
+            let Ok(Ok(Some(mut paths))) = picked.await else { return };
+            let Some(base) = paths.pop() else { return };
+            let target = base.join(folder_name);
+            let _ = cx.update(|cx| actions::p2p_transfer::accept(transfer_id, Some(target), cx));
+        })
+        .detach();
+    } else {
+        let name = decibell_attachments::names::sanitize_filename(&suggested_name);
+        let picked = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |cx| {
+            let Ok(Ok(Some(path))) = picked.await else { return };
+            let _ = cx.update(|cx| actions::p2p_transfer::accept(transfer_id, Some(path), cx));
+        })
+        .detach();
     }
 }
 

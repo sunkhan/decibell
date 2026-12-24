@@ -196,6 +196,10 @@ public:
     CallRoute route_call(const std::shared_ptr<Session>& from, int64_t from_uid, int64_t to_uid,
                          const chatproj::Packet& routed);
 
+    // --- Direct P2P file transfers (multi-device offer/claim routing) ---
+    CallRoute route_p2p_transfer(const std::shared_ptr<Session>& from, int64_t from_uid, int64_t to_uid,
+                                 const chatproj::Packet& routed);
+
     // --- Housekeeping (the sweep timer) ---
     /// Close connections idle for longer than `timeout`.
     void sweep_stale(std::chrono::seconds timeout);
@@ -204,6 +208,8 @@ public:
     void expire_status_messages(AuthManager& auth_manager);
     /// Forget calls nobody can finish any more.
     void sweep_calls();
+    /// Forget expired/abandoned P2P transfer registrations.
+    void sweep_p2p_transfers();
 
 private:
     /// One connection.
@@ -244,6 +250,22 @@ private:
         /// When a side of an answered call left (unset while both are here).
         std::chrono::steady_clock::time_point detached{};
     };
+    /// One P2P file transfer between two accounts, by transfer_id.
+    struct P2pTransfer {
+        int64_t sender_uid = 0;
+        int64_t recipient_uid = 0;
+        std::string sender_name;
+        std::string recipient_name;
+        std::shared_ptr<Session> sender;
+        std::string sender_device;
+        std::vector<std::shared_ptr<Session>> offered;
+        std::shared_ptr<Session> recipient;
+        std::string recipient_device;
+        bool accepted = false;
+        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point last_activity;
+        std::chrono::steady_clock::time_point detached{};
+    };
     /// Deliveries gathered under the lock, made after it.
     struct Fanout {
         std::vector<std::pair<std::vector<std::shared_ptr<Session>>, Frame>> sends;
@@ -275,6 +297,11 @@ private:
     void erase_call_locked(const std::string& id);
     void index_call_locked(Session* session, const std::string& id);
     void unindex_call_locked(Session* session, const std::string& id);
+    void reattach_p2p_transfer_locked(P2pTransfer& t, const std::string& id, const Session* except = nullptr);
+    void p2p_transfer_leave_locked(Session* session, const std::string& device);
+    void erase_p2p_transfer_locked(const std::string& id);
+    void index_p2p_transfer_locked(Session* session, const std::string& id);
+    void unindex_p2p_transfer_locked(Session* session, const std::string& id);
     static void fill_activity(chatproj::UserActivity* out, const Activity& a);
     static void fill_presence(chatproj::UserPresence* entry, int64_t uid, const Presence& p);
     /// A PresenceDelta for `uid`: online with `p` when given, else offline.
@@ -292,6 +319,9 @@ private:
     std::unordered_map<std::string, Call> calls_;
     /// Connection → the calls it is in (sparse: only connections in a call).
     std::unordered_map<Session*, std::vector<std::string>> call_index_;
+    std::unordered_map<std::string, P2pTransfer> p2p_transfers_;
+    /// Connection → the P2P transfers it is part of (sparse).
+    std::unordered_map<Session*, std::vector<std::string>> p2p_transfer_index_;
     std::atomic<uint64_t> rename_epoch_{0};
     uint64_t next_activity_seq_ = 0;
     std::mutex mutex_;

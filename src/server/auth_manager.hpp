@@ -332,6 +332,31 @@ public:
     /// session caches the same value.
     bool getDmFriendsOnly(int64_t uid);
 
+    // --- Direct P2P file transfer privacy & UID-keyed whitelist ---
+    static constexpr size_t MAX_P2P_WHITELIST = 500;
+    struct P2pTransferSettings {
+        bool enabled = true;
+        chatproj::P2pTransferPolicy policy = chatproj::P2P_POLICY_ANYONE;
+        std::vector<std::pair<int64_t, std::string>> whitelist;  // (uid, current username)
+    };
+    struct P2pTransferCheck {
+        bool allowed = false;
+        std::string reason;  // empty when allowed
+    };
+    P2pTransferSettings getP2pTransferSettings(int64_t uid);
+    void setP2pTransferPrefs(int64_t uid, std::optional<bool> enabled,
+                             std::optional<chatproj::P2pTransferPolicy> policy);
+    /// Add `target_uid` to `owner_uid`'s P2P whitelist (keyed by uid so renames never break it).
+    /// Returns empty string on success, or an error message.
+    std::string addP2pWhitelist(int64_t owner_uid, int64_t target_uid);
+    void removeP2pWhitelist(int64_t owner_uid, int64_t target_uid);
+    /// True if `a` and `b` share at least one community server membership.
+    bool sharesCommunity(int64_t a, int64_t b);
+    /// Evaluate whether `sender_uid` may offer a P2P transfer to `recipient_uid`
+    /// (`recipient_name` used for smooth refusal copy).
+    P2pTransferCheck checkP2pTransferAllowed(int64_t sender_uid, int64_t recipient_uid,
+                                             const std::string& recipient_name);
+
     // --- Persistent DMs ---
     // (see docs/superpowers/specs/2026-05-14-persistent-dms-design.md)
     /// Each row keeps the names it was sent under (`sent_*`, what a v1

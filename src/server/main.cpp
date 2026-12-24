@@ -453,11 +453,13 @@ private:
             case P::INVITE_RESOLVE_REQ:
             case P::DEVICE_LIST_REQ:
             case P::NOTIFICATION_SETTINGS_REQ:
+            case P::P2P_TRANSFER_SETTINGS_REQ:
                 return &read_bucket_;
             case P::FRIEND_ACTION_REQ:
             case P::UPDATE_AVATAR_REQ:
             case P::DEVICE_SIGN_OUT_REQ:
             case P::NOTIFICATION_SETTINGS_SET_REQ:
+            case P::P2P_TRANSFER_SETTINGS_SET_REQ:
                 return &write_bucket_;
             case P::LOGIN_REQ:
             case P::REGISTER_REQ:
@@ -478,6 +480,7 @@ private:
             case P::E2EE_FETCH_BACKUP_REQ:
                 return &key_bucket_;
             case P::CALL_SIGNAL:
+            case P::P2P_TRANSFER_SIGNAL:
                 return &call_bucket_;
             case P::PRESENCE_SUBSCRIBE:
                 return &watch_bucket_;
@@ -1020,6 +1023,107 @@ private:
             const auto route = manager_.route_call(shared_from_this(), uid_, peer.uid, routed);
             if (route == SessionManager::CallRoute::offline && invite) {
                 send_call_reply(chatproj::CallSignal::PEER_OFFLINE, req.call_id(), peer.username, peer.uid);
+            }
+        }
+
+        // --- P2P TRANSFER SIGNAL ---
+        // Signaling relay for direct P2P file transfers (zero persistence,
+        // zero file bytes). Mirrors CALL_SIGNAL's multi-device offer/claim
+        // routing and DM privacy gating.
+        else if (packet.type() == chatproj::Packet::P2P_TRANSFER_SIGNAL) {
+            if (!authenticated_ || !packet.has_p2p_transfer_signal()) return;
+
+            const auto& req = packet.p2p_transfer_signal();
+            using K = chatproj::P2pTransferSignal;
+            if (!K::Kind_IsValid(req.kind()) ||
+                req.kind() == K::PEER_OFFLINE ||
+                req.kind() == K::NOT_ALLOWED ||
+                req.kind() == K::ACCEPTED_ELSEWHERE ||
+                req.kind() == K::DECLINED_ELSEWHERE) {
+                return;
+            }
+            const bool offer = req.kind() == K::OFFER;
+            if (req.to_uid() <= 0 && (!offer || req.to().empty())) return;
+            if (req.to().size() > 64 || req.transfer_id().empty() || req.transfer_id().size() > 64 ||
+                req.pub_key().size() > 64 || req.pub_key_sig().size() > 64 ||
+                req.candidates_size() > 16 || req.display_name().size() > 256 ||
+                req.preview_items_size() > 8 || req.reason().size() > 128) {
+                return;
+            }
+            for (const auto& c : req.candidates()) {
+                if (c.ip().size() > MAX_CALL_CANDIDATE_IP) return;
+            }
+            for (const auto& item : req.preview_items()) {
+                if (item.rel_path().size() > 256) return;
+            }
+            if (offer && (req.display_name().empty() || req.file_count() == 0)) return;
+
+            const auto peer = auth_manager_.resolveUser(req.to_uid(), offer ? req.to() : std::string());
+            if (!peer.found()) {
+                if (offer) {
+                    send_p2p_transfer_reply(K::PEER_OFFLINE, req.transfer_id(),
+                                            req.to(), req.to_uid() > 0 ? req.to_uid() : 0);
+                }
+                return;
+            }
+            if (peer.uid == uid_) return;
+
+            if (offer) {
+                const auto check = auth_manager_.checkP2pTransferAllowed(uid_, peer.uid, peer.username);
+                if (!check.allowed) {
+                    send_p2p_transfer_reply(K::NOT_ALLOWED, req.transfer_id(), peer.username, peer.uid, check.reason);
+                    return;
+                }
+                if (!manager_.is_user_visible(peer.uid)) {
+                    send_p2p_transfer_reply(K::PEER_OFFLINE, req.transfer_id(), peer.username, peer.uid);
+                    return;
+                }
+            } else if (auth_manager_.isBlocked(uid_, peer.uid)) {
+                return;
+            }
+
+            chatproj::Packet routed;
+            routed.set_type(chatproj::Packet::P2P_TRANSFER_SIGNAL);
+            auto* sig = routed.mutable_p2p_transfer_signal();
+            sig->set_kind(req.kind());
+            sig->set_transfer_id(req.transfer_id());
+            sig->set_to(peer.username);
+            sig->set_to_uid(peer.uid);
+            sig->set_from(username_);
+            sig->set_from_uid(uid_);
+            sig->set_timestamp(std::chrono::system_clock::to_time_t(
+                std::chrono::system_clock::now()));
+            sig->set_pub_key(req.pub_key());
+            sig->set_pub_key_sig(req.pub_key_sig());
+            sig->set_key_id(req.key_id());
+            for (const auto& c : req.candidates()) {
+                auto* out = sig->add_candidates();
+                out->set_socket(c.socket());
+                out->set_kind(c.kind());
+                out->set_ip(c.ip());
+                out->set_port(c.port());
+            }
+            if (offer) {
+                sig->set_display_name(req.display_name());
+                sig->set_file_count(req.file_count());
+                sig->set_total_bytes(req.total_bytes());
+                sig->set_is_folder(req.is_folder());
+                for (const auto& item : req.preview_items()) {
+                    auto* out = sig->add_preview_items();
+                    out->set_item_index(item.item_index());
+                    out->set_rel_path(item.rel_path());
+                    out->set_size_bytes(item.size_bytes());
+                    out->set_is_dir(item.is_dir());
+                }
+            }
+            sig->set_resume_epoch(req.resume_epoch());
+            sig->set_resume_item_index(req.resume_item_index());
+            sig->set_resume_byte_offset(req.resume_byte_offset());
+            if (!req.reason().empty()) sig->set_reason(req.reason());
+
+            const auto route = manager_.route_p2p_transfer(shared_from_this(), uid_, peer.uid, routed);
+            if (route == SessionManager::CallRoute::offline && offer) {
+                send_p2p_transfer_reply(K::PEER_OFFLINE, req.transfer_id(), peer.username, peer.uid);
             }
         }
 
@@ -1941,6 +2045,77 @@ private:
                 });
         }
 
+        // --- P2P TRANSFER PRIVACY SETTINGS ---
+        else if (packet.type() == chatproj::Packet::P2P_TRANSFER_SETTINGS_REQ) {
+            if (!authenticated_) return;
+            const auto settings = auth_manager_.getP2pTransferSettings(uid_);
+            chatproj::Packet resp;
+            resp.set_type(chatproj::Packet::P2P_TRANSFER_SETTINGS_RES);
+            auto* r = resp.mutable_p2p_transfer_settings_res();
+            r->set_enabled(settings.enabled);
+            r->set_policy(settings.policy);
+            for (const auto& [wuid, wname] : settings.whitelist) {
+                auto* entry = r->add_whitelist();
+                entry->set_uid(wuid);
+                entry->set_username(wname);
+            }
+            deliver(make_frame(resp));
+        }
+
+        else if (packet.type() == chatproj::Packet::P2P_TRANSFER_SETTINGS_SET_REQ) {
+            if (!authenticated_ || !packet.has_p2p_transfer_settings_set_req()) return;
+            const auto& req = packet.p2p_transfer_settings_set_req();
+            std::string error;
+
+            std::optional<bool> enabled;
+            if (req.has_enabled()) enabled = req.enabled();
+            std::optional<chatproj::P2pTransferPolicy> policy;
+            if (req.has_policy()) {
+                if (!chatproj::P2pTransferPolicy_IsValid(req.policy())) {
+                    error = "Invalid transfer policy";
+                } else {
+                    policy = req.policy();
+                }
+            }
+            if (error.empty() && (enabled || policy)) {
+                auth_manager_.setP2pTransferPrefs(uid_, enabled, policy);
+            }
+            if (error.empty() && (req.add_uid() > 0 || !req.add_username().empty())) {
+                if (req.add_username().size() > 64) {
+                    error = "Invalid username";
+                } else {
+                    const auto target = auth_manager_.resolveUser(req.add_uid(), req.add_username());
+                    if (!target.found()) {
+                        error = "User '" + req.add_username() + "' not found";
+                    } else {
+                        error = auth_manager_.addP2pWhitelist(uid_, target.uid);
+                    }
+                }
+            }
+            if (error.empty() && req.remove_uid() > 0) {
+                auth_manager_.removeP2pWhitelist(uid_, req.remove_uid());
+            }
+
+            const auto settings = auth_manager_.getP2pTransferSettings(uid_);
+            chatproj::Packet sync;
+            sync.set_type(chatproj::Packet::P2P_TRANSFER_SETTINGS_UPDATED);
+            auto* u = sync.mutable_p2p_transfer_settings_updated();
+            u->set_success(error.empty());
+            if (!error.empty()) u->set_error(error);
+            u->set_enabled(settings.enabled);
+            u->set_policy(settings.policy);
+            for (const auto& [wuid, wname] : settings.whitelist) {
+                auto* entry = u->add_whitelist();
+                entry->set_uid(wuid);
+                entry->set_username(wname);
+            }
+            if (error.empty()) {
+                manager_.deliver_to_user(uid_, sync);
+            } else {
+                deliver(make_frame(sync));
+            }
+        }
+
         // --- USER STATUS ---
         // The chosen status (online / away / dnd / invisible): saved on the
         // account and applied to this session. Others hear about it only
@@ -2414,6 +2589,28 @@ private:
         deliver(framed);
     }
 
+    void send_p2p_transfer_reply(chatproj::P2pTransferSignal::Kind kind, const std::string& transfer_id,
+                                 const std::string& peer, int64_t peer_uid,
+                                 const std::string& reason = std::string()) {
+        chatproj::Packet pkt;
+        pkt.set_type(chatproj::Packet::P2P_TRANSFER_SIGNAL);
+        auto* sig = pkt.mutable_p2p_transfer_signal();
+        sig->set_kind(kind);
+        sig->set_transfer_id(transfer_id);
+        sig->set_from(peer);
+        sig->set_from_uid(peer_uid);
+        sig->set_to(username_);
+        sig->set_to_uid(uid_);
+        if (!reason.empty()) sig->set_reason(reason);
+        sig->set_timestamp(std::chrono::system_clock::to_time_t(
+            std::chrono::system_clock::now()));
+        std::string serialized;
+        pkt.SerializeToString(&serialized);
+        auto framed = std::make_shared<std::vector<uint8_t>>(
+            chatproj::create_framed_packet(serialized));
+        deliver(framed);
+    }
+
     /// A DM central refused, back to its sender: a self-addressed
     /// DIRECT_MSG with no id, `text` as the content and the request's
     /// nonce, so the client withdraws exactly that pending bubble and
@@ -2763,6 +2960,10 @@ constexpr auto DETACHED_KEEP = std::chrono::seconds(120);
 /// Calls one connection may be placing at once (a client places one; glare
 /// adds a second for a moment).
 constexpr size_t MAX_CALLS_PER_CALLER = 4;
+constexpr auto P2P_OFFER_KEEP = std::chrono::seconds(300);
+constexpr auto P2P_ACTIVE_IDLE_KEEP = std::chrono::hours(24);
+constexpr auto P2P_DETACHED_KEEP = std::chrono::minutes(10);
+constexpr size_t MAX_P2P_TRANSFERS_PER_SENDER = 16;
 
 bool contains(const std::vector<std::shared_ptr<Session>>& list, const Session* s) {
     for (const auto& x : list) if (x.get() == s) return true;
@@ -2781,6 +2982,21 @@ Frame call_frame(chatproj::CallSignal::Kind kind, const std::string& id, const s
     auto* sig = pkt.mutable_call_signal();
     sig->set_kind(kind);
     sig->set_call_id(id);
+    sig->set_from(from);
+    sig->set_from_uid(from_uid);
+    sig->set_to(to);
+    sig->set_to_uid(to_uid);
+    sig->set_timestamp(unix_now());
+    return make_frame(pkt);
+}
+
+Frame p2p_transfer_frame(chatproj::P2pTransferSignal::Kind kind, const std::string& id, const std::string& from,
+                         int64_t from_uid, const std::string& to, int64_t to_uid) {
+    chatproj::Packet pkt;
+    pkt.set_type(chatproj::Packet::P2P_TRANSFER_SIGNAL);
+    auto* sig = pkt.mutable_p2p_transfer_signal();
+    sig->set_kind(kind);
+    sig->set_transfer_id(id);
     sig->set_from(from);
     sig->set_from_uid(from_uid);
     sig->set_to(to);
@@ -2945,6 +3161,7 @@ void SessionManager::sign_out_locked(const std::shared_ptr<Session>& session, Co
     const int64_t uid = conn.uid;
     unwatch_all_locked(session.get(), conn);
     call_leave_locked(session.get(), conn.device_id, out);
+    p2p_transfer_leave_locked(session.get(), conn.device_id);
     conn.uid = 0;
     conn.activities.clear();
     conn.activity_seq = 0;
@@ -3715,6 +3932,240 @@ void SessionManager::sweep_calls() {
     for (const auto& id : stale) erase_call_locked(id);
 }
 
+// --- Direct P2P file transfers ---
+
+void SessionManager::index_p2p_transfer_locked(Session* session, const std::string& id) {
+    if (!session) return;
+    auto& ids = p2p_transfer_index_[session];
+    if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+}
+
+void SessionManager::unindex_p2p_transfer_locked(Session* session, const std::string& id) {
+    if (!session) return;
+    auto it = p2p_transfer_index_.find(session);
+    if (it == p2p_transfer_index_.end()) return;
+    auto& ids = it->second;
+    ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+    if (ids.empty()) p2p_transfer_index_.erase(it);
+}
+
+void SessionManager::erase_p2p_transfer_locked(const std::string& id) {
+    auto it = p2p_transfers_.find(id);
+    if (it == p2p_transfers_.end()) return;
+    const std::string key = id;
+    P2pTransfer& t = it->second;
+    unindex_p2p_transfer_locked(t.sender.get(), key);
+    unindex_p2p_transfer_locked(t.recipient.get(), key);
+    for (const auto& s : t.offered) unindex_p2p_transfer_locked(s.get(), key);
+    p2p_transfers_.erase(it);
+}
+
+void SessionManager::reattach_p2p_transfer_locked(P2pTransfer& t, const std::string& id, const Session* except) {
+    if (!t.sender) {
+        t.sender = device_session_locked(t.sender_uid, t.sender_device, except);
+        index_p2p_transfer_locked(t.sender.get(), id);
+    }
+    if (t.accepted && !t.recipient) {
+        t.recipient = device_session_locked(t.recipient_uid, t.recipient_device, except);
+        index_p2p_transfer_locked(t.recipient.get(), id);
+    }
+    if (t.sender && (t.recipient || !t.accepted)) {
+        t.detached = {};
+    } else if (t.accepted && t.detached == std::chrono::steady_clock::time_point{}) {
+        t.detached = std::chrono::steady_clock::now();
+    }
+}
+
+void SessionManager::p2p_transfer_leave_locked(Session* session, const std::string& device) {
+    auto idx = p2p_transfer_index_.find(session);
+    if (idx == p2p_transfer_index_.end()) return;
+    const std::vector<std::string> ids = std::move(idx->second);
+    p2p_transfer_index_.erase(idx);
+    for (const auto& id : ids) {
+        auto it = p2p_transfers_.find(id);
+        if (it == p2p_transfers_.end()) continue;
+        P2pTransfer& t = it->second;
+        if (t.sender.get() == session) t.sender.reset();
+        if (t.recipient.get() == session) t.recipient.reset();
+        reattach_p2p_transfer_locked(t, id, session);
+        if (contains(t.offered, session)) {
+            remove_from(t.offered, session);
+            auto back = device_session_locked(t.recipient_uid, device, session);
+            if (back && !contains(t.offered, back.get())) {
+                t.offered.push_back(back);
+                index_p2p_transfer_locked(back.get(), id);
+            }
+            if (!t.accepted && t.offered.empty()) {
+                erase_p2p_transfer_locked(id);
+                continue;
+            }
+        }
+        if (t.accepted && !t.sender && !t.recipient) erase_p2p_transfer_locked(id);
+    }
+}
+
+SessionManager::CallRoute SessionManager::route_p2p_transfer(const std::shared_ptr<Session>& from, int64_t from_uid,
+                                                             int64_t to_uid, const chatproj::Packet& routed) {
+    using K = chatproj::P2pTransferSignal;
+    const auto& sig = routed.p2p_transfer_signal();
+    const std::string& id = sig.transfer_id();
+    const auto kind = sig.kind();
+    Fanout out;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto conn = sessions_.find(from);
+        if (conn == sessions_.end() || conn->second.uid != from_uid) return CallRoute::dropped;
+        const std::string& device = conn->second.device_id;
+        const auto now = std::chrono::steady_clock::now();
+
+        if (kind == K::OFFER) {
+            if (id.empty() || p2p_transfers_.count(id)) return CallRoute::dropped;
+            if (auto idx = p2p_transfer_index_.find(from.get()); idx != p2p_transfer_index_.end()) {
+                size_t sending = 0;
+                for (const auto& other : idx->second) {
+                    auto it = p2p_transfers_.find(other);
+                    if (it != p2p_transfers_.end() && it->second.sender == from) ++sending;
+                }
+                if (sending >= MAX_P2P_TRANSFERS_PER_SENDER) return CallRoute::dropped;
+            }
+            auto acc = accounts_.find(to_uid);
+            if (acc == accounts_.end() || acc->second.sessions.empty()) return CallRoute::offline;
+            P2pTransfer t;
+            t.sender_uid = from_uid;
+            t.recipient_uid = to_uid;
+            t.sender_name = sig.from();
+            t.recipient_name = sig.to();
+            t.sender = from;
+            t.sender_device = device;
+            t.offered = acc->second.sessions;
+            t.started = now;
+            t.last_activity = now;
+            index_p2p_transfer_locked(from.get(), id);
+            for (const auto& s : t.offered) index_p2p_transfer_locked(s.get(), id);
+            out.add(t.offered, make_frame(routed));
+            p2p_transfers_.emplace(id, std::move(t));
+        } else {
+            auto it = p2p_transfers_.find(id);
+            if (it == p2p_transfers_.end()) return CallRoute::dropped;
+            P2pTransfer& t = it->second;
+            const bool by_sender = from_uid == t.sender_uid && to_uid == t.recipient_uid;
+            const bool by_recipient = from_uid == t.recipient_uid && to_uid == t.sender_uid;
+            if (!by_sender && !by_recipient) return CallRoute::dropped;
+            const Frame frame = make_frame(routed);
+            t.last_activity = now;
+
+            auto target = [&](const std::shared_ptr<Session>& s) {
+                std::vector<std::shared_ptr<Session>> to;
+                if (!s) reattach_p2p_transfer_locked(t, id);
+                if (s) to.push_back(s);
+                return to;
+            };
+            auto elsewhere = [&](K::Kind k) {
+                return p2p_transfer_frame(k, id, t.sender_name, t.sender_uid, t.recipient_name, t.recipient_uid);
+            };
+
+            if (by_sender) {
+                if (t.sender != from) {
+                    if (t.sender || device.empty() || device != t.sender_device) return CallRoute::dropped;
+                    t.sender = from;
+                    index_p2p_transfer_locked(from.get(), id);
+                }
+                switch (kind) {
+                    case K::CANCEL:
+                        out.add(t.accepted ? target(t.recipient) : t.offered, frame);
+                        erase_p2p_transfer_locked(id);
+                        break;
+                    case K::COMPLETE:
+                        erase_p2p_transfer_locked(id);
+                        break;
+                    case K::PAUSE:
+                    case K::RESUME:
+                    case K::RESUME_ACCEPT:
+                        if (!t.accepted) return CallRoute::dropped;
+                        out.add(target(t.recipient), frame);
+                        break;
+                    default:
+                        return CallRoute::dropped;
+                }
+            } else if (!t.accepted) {
+                if (!contains(t.offered, from.get())) return CallRoute::dropped;
+                std::vector<std::shared_ptr<Session>> others;
+                for (const auto& s : t.offered) {
+                    if (s != from) others.push_back(s);
+                }
+                switch (kind) {
+                    case K::ACCEPT:
+                        t.accepted = true;
+                        t.recipient = from;
+                        t.recipient_device = device;
+                        reattach_p2p_transfer_locked(t, id);
+                        for (const auto& s : others) unindex_p2p_transfer_locked(s.get(), id);
+                        t.offered.clear();
+                        out.add(std::move(others), elsewhere(K::ACCEPTED_ELSEWHERE));
+                        out.add(target(t.sender), frame);
+                        break;
+                    case K::DECLINE:
+                    case K::CANCEL:
+                        out.add(target(t.sender), frame);
+                        out.add(std::move(others), elsewhere(K::DECLINED_ELSEWHERE));
+                        erase_p2p_transfer_locked(id);
+                        break;
+                    default:
+                        return CallRoute::dropped;
+                }
+            } else if (t.recipient != from && (t.recipient || device.empty() || device != t.recipient_device)) {
+                if (kind != K::ACCEPT) return CallRoute::dropped;
+                out.add({from}, elsewhere(K::ACCEPTED_ELSEWHERE));
+            } else {
+                if (t.recipient != from) {
+                    t.recipient = from;
+                    index_p2p_transfer_locked(from.get(), id);
+                }
+                switch (kind) {
+                    case K::CANCEL:
+                    case K::DECLINE:
+                        out.add(target(t.sender), frame);
+                        erase_p2p_transfer_locked(id);
+                        break;
+                    case K::COMPLETE:
+                        erase_p2p_transfer_locked(id);
+                        break;
+                    case K::PAUSE:
+                    case K::RESUME:
+                    case K::RESUME_ACCEPT:
+                        out.add(target(t.sender), frame);
+                        break;
+                    default:
+                        return CallRoute::dropped;
+                }
+            }
+            if (auto again = p2p_transfers_.find(id);
+                again != p2p_transfers_.end() && again->second.sender && again->second.recipient) {
+                again->second.detached = {};
+            }
+        }
+    }
+    out.run();
+    return CallRoute::sent;
+}
+
+void SessionManager::sweep_p2p_transfers() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> stale;
+    for (auto& [id, t] : p2p_transfers_) {
+        if (t.accepted && t.detached != std::chrono::steady_clock::time_point{}) {
+            reattach_p2p_transfer_locked(t, id);
+        }
+        const bool expired = !t.accepted
+            ? (now - t.started > P2P_OFFER_KEEP)
+            : ((t.detached != std::chrono::steady_clock::time_point{} && now - t.detached > P2P_DETACHED_KEEP) ||
+               (now - t.last_activity > P2P_ACTIVE_IDLE_KEEP));
+        if (expired) stale.push_back(id);
+    }
+    for (const auto& id : stale) erase_p2p_transfer_locked(id);
+}
+
 void SessionManager::sweep_stale(std::chrono::seconds timeout) {
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<Session>> stale;
@@ -4080,6 +4531,7 @@ int main() {
             manager.sweep_stale(std::chrono::seconds(60));
             manager.expire_status_messages(auth_manager);
             manager.sweep_calls();
+            manager.sweep_p2p_transfers();
             limits.sweep();
             if (sweeps_until_prune-- == 0) {
                 auth_manager.pruneNameChanges();

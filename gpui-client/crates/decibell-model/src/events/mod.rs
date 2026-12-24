@@ -329,5 +329,73 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                 model.live.voice.speaking.update(cx, |s, cx| s.set_soundboard(p.uid, p.playing, cx));
             }
         }
+
+        // ── Direct P2P file transfers ──
+        E::P2pTransferUpdate(snap) => {
+            let prev_state = model
+                .live
+                .transfers
+                .read(cx)
+                .p2p()
+                .iter()
+                .find(|x| x.transfer_id == snap.transfer_id)
+                .map(|x| x.state);
+            let is_new_offer = model.live.transfers.update(cx, |t, cx| t.upsert_p2p(snap.clone(), cx));
+            if is_new_offer {
+                let fallback: gpui::SharedString = snap.peer_name.clone().into();
+                let sender = model.name_of(snap.peer_uid, &fallback, cx);
+                let size = crate::live::transfers::format_size(snap.total_bytes);
+                let body = if snap.is_folder && snap.file_count > 1 {
+                    format!("{} ({} files, {})", snap.display_name, snap.file_count, size)
+                } else {
+                    format!("{} ({})", snap.display_name, size)
+                };
+                let transfers = model.live.transfers.clone();
+                model.toasts.update(cx, |t, cx| {
+                    t.push(
+                        crate::stores::toasts::Severity::Info,
+                        format!("Incoming file from {sender}"),
+                        Some(body.into()),
+                        Some(std::time::Duration::from_secs(12)),
+                        Some(crate::stores::toasts::ToastAction {
+                            label: "Review".into(),
+                            run: std::rc::Rc::new(move |cx| {
+                                transfers.update(cx, |tr, cx| {
+                                    tr.open_panel(Some(crate::live::transfers::TransfersTab::Downloads), cx);
+                                });
+                            }),
+                        }),
+                        cx,
+                    );
+                });
+            } else if snap.direction == crate::live::transfers::P2pTransferDirection::Send
+                && snap.state == crate::live::transfers::P2pTransferState::Failed
+                && prev_state != Some(crate::live::transfers::P2pTransferState::Failed)
+                && !snap.resumable
+                && let Some(reason) = snap.error.as_ref().filter(|r| !r.is_empty())
+            {
+                // Smoothly surface recipient privacy / offline refusals on outbound offers.
+                model.toasts.update(cx, |t, cx| {
+                    t.push(
+                        crate::stores::toasts::Severity::Info,
+                        "P2P transfer unavailable",
+                        Some(reason.clone().into()),
+                        Some(std::time::Duration::from_secs(7)),
+                        None,
+                        cx,
+                    );
+                });
+            }
+        }
+        E::P2pTransferRemoved(p) => {
+            model.live.transfers.update(cx, |t, cx| t.remove_p2p(&p.transfer_id, cx));
+        }
+        E::P2pTransferSettingsUpdated(p) => {
+            // Seed current names of whitelisted UIDs into usersStore so renames stay live.
+            model.users.update(cx, |u, cx| {
+                u.remember(p.whitelist.iter().map(|w| (w.uid, w.username.as_str())), true, cx);
+            });
+            model.live.transfers.update(cx, |t, cx| t.set_p2p_privacy(p, cx));
+        }
     }
 }

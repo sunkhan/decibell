@@ -355,4 +355,12 @@ core_events! {
     SoundboardPlayEvent(SoundboardPlayEventPayload) => SOUNDBOARD_PLAY_EVENT;
     SoundboardPlayRejected(SoundboardPlayRejectedPayload) => SOUNDBOARD_PLAY_REJECTED;
     SoundboardUserPlaying(SoundboardUserPlayingPayload) => SOUNDBOARD_USER_PLAYING;
+
+    // ── Direct P2P file transfers ──
+    /// A direct P2P file transfer was offered, updated, paused, completed, or failed.
+    P2pTransferUpdate(crate::p2p_transfer::TransferSnapshot) => P2P_TRANSFER_UPDATE;
+    /// A finished/dismissed/elsewhere-claimed P2P file transfer was removed.
+    P2pTransferRemoved(P2pTransferRemovedPayload) => P2P_TRANSFER_REMOVED;
+    /// Account-wide P2P file transfer privacy settings & UID-keyed whitelist synced from central.
+    P2pTransferSettingsUpdated(crate::p2p_transfer::P2pTransferSettingsPayload) => P2P_TRANSFER_SETTINGS_UPDATED;
 }

@@ -97,6 +97,7 @@ pub fn logged_out(model: &Model, p: &LoggedOutPayload, cx: &mut App) {
     model.notifications.update(cx, |n, cx| n.reset_for_logout(cx));
     model.read_state.update(cx, |r, cx| r.reset_for_logout(cx));
     model.typing.update(cx, |t, cx| t.reset_for_logout(cx));
+    model.live.transfers.update(cx, |t, cx| t.clear_p2p_for_logout(cx));
     model.nav.update(cx, |nav, cx| {
         nav.set_active_server(None, cx);
         nav.set_active_channel(None, cx);

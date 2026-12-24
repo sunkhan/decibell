@@ -57,6 +57,10 @@ pub trait ComposerTarget: 'static {
     fn draft_key(&self) -> DraftKey;
     /// The community (nicknames in the reply bar); `None` in a DM.
     fn server(&self) -> Option<ServerId>;
+    /// The DM recipient uid (`Some` in a DM, `None` in a community channel).
+    fn dm_peer(&self) -> Option<Uid> {
+        None
+    }
     /// The server & channel id when creating a new thread from this composer; `None` in a DM or inside an existing thread.
     fn thread_channel(&self) -> Option<(ServerId, ChannelId)> {
         None
@@ -261,6 +265,10 @@ impl ComposerTarget for DmTarget {
         None
     }
 
+    fn dm_peer(&self) -> Option<Uid> {
+        Some(self.peer)
+    }
+
     fn slice(&self, cx: &App) -> Option<Entity<MessageSlice>> {
         model(cx)?.dm.list.read(cx).slice(self.peer).cloned()
     }
@@ -271,9 +279,10 @@ impl ComposerTarget for DmTarget {
         format!("Message @{name}").into()
     }
 
-    fn gate(&self, _: &App) -> Gate {
+    fn gate(&self, cx: &App) -> Gate {
+        let name = model(cx).map(|m| m.name_of(self.peer, &SharedString::default(), cx)).unwrap_or_default();
         Gate {
-            name: SharedString::default(),
+            name: if name.is_empty() { SharedString::new_static("Unknown user") } else { name },
             can_send: true,
             timed_out_until: 0,
             can_attach: false,

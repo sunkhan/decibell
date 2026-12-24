@@ -13,6 +13,7 @@ pub mod e2ee;
 pub mod friends;
 pub mod hotkeys;
 pub mod notifications;
+pub mod p2p_transfer;
 pub mod presence;
 pub mod servers;
 pub mod settings;

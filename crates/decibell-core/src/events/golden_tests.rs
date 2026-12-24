@@ -1106,6 +1106,46 @@ fn emit_samples() {
         reason: "Too many soundboards playing at once".into(),
     });
     emit_soundboard_user_playing(1001, true);
+    emit_p2p_transfer_update(crate::p2p_transfer::TransferSnapshot {
+        transfer_id: "xfer-1".into(),
+        direction: crate::p2p_transfer::TransferDirection::Receive,
+        state: crate::p2p_transfer::TransferState::Offered,
+        peer_uid: 1001,
+        peer_name: "alice".into(),
+        display_name: "modpack.zip".into(),
+        is_folder: false,
+        file_count: 1,
+        total_bytes: 2_147_483_648,
+        transferred_bytes: 0,
+        speed_bps: 0.0,
+        eta_s: -1,
+        verified: true,
+        path_kind: None,
+        dest_path: None,
+        preview_items: vec![crate::p2p_transfer::TransferItemSummary {
+            item_index: 0,
+            rel_path: "modpack.zip".into(),
+            size_bytes: 2_147_483_648,
+            is_dir: false,
+        }],
+        error: None,
+        started_at: 1_764_000_000_000,
+        finished_at: None,
+        paused_by_peer: false,
+        retry_attempt: 0,
+        max_retries: 3,
+        resumable: false,
+    });
+    emit_p2p_transfer_removed("xfer-1".into());
+    emit_p2p_transfer_settings_updated(crate::p2p_transfer::P2pTransferSettingsPayload {
+        enabled: true,
+        policy: crate::p2p_transfer::P2pTransferPolicy::Whitelist,
+        whitelist: vec![crate::p2p_transfer::P2pWhitelistEntry {
+            uid: 1001,
+            username: "alice".into(),
+        }],
+        error: None,
+    });
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1250,6 +1290,10 @@ const NOT_LISTENED: &[&str] = &[
     "soundboard_play_event",
     "soundboard_play_rejected",
     "soundboard_user_playing",
+    // Native client only: Direct P2P file transfers.
+    "p2p_transfer_update",
+    "p2p_transfer_removed",
+    "p2p_transfer_settings_updated",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

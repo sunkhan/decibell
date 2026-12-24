@@ -833,6 +833,8 @@
       "message": "",
       "minFreeBytes": 1073741824,
       "serverId": "7",
+      "soundboardBytes": 0,
+      "soundboardCount": 0,
       "success": true,
       "thumbnailsBytes": 400000,
       "volumeAvailableBytes": 1000000000000,
@@ -1226,6 +1228,8 @@
       "serverId": "7",
       "streams": [
         {
+          "annotationsEnabled": false,
+          "annotationsFriendsOnly": false,
           "currentCodec": 3,
           "enforcedCodec": 0,
           "fps": 60,
@@ -1508,6 +1512,8 @@
       "pubKey": "cHVia2V5",
       "pubKeySig": "c2ln",
       "stream": {
+        "annotationsEnabled": false,
+        "annotationsFriendsOnly": false,
         "codec": 3,
         "fps": 60,
         "hasAudio": true,
@@ -1962,6 +1968,178 @@
       "pluginId": "org.decibell.dota2-tooltips",
       "seq": 42,
       "streamId": "1001_screen"
+    }
+  },
+  {
+    "name": "soundboard_list_received",
+    "payload": {
+      "config": {
+        "maxConcurrentPlays": 8,
+        "maxDurationMs": 15000,
+        "maxFileBytes": 524288,
+        "maxSounds": 32
+      },
+      "message": "",
+      "serverId": "7",
+      "sounds": [
+        {
+          "createdAt": 1764000000,
+          "durationMs": 1200,
+          "emoji": "📯",
+          "id": 1,
+          "name": "Airhorn",
+          "sha256": "0123456789abcdef",
+          "sizeBytes": 16384,
+          "uploaderName": "alice",
+          "uploaderUid": 1001,
+          "volumePercent": 100
+        }
+      ],
+      "success": true
+    }
+  },
+  {
+    "name": "soundboard_upsert",
+    "payload": {
+      "serverId": "7",
+      "sound": {
+        "createdAt": 1764000000,
+        "durationMs": 1200,
+        "emoji": "📯",
+        "id": 1,
+        "name": "Airhorn",
+        "sha256": "0123456789abcdef",
+        "sizeBytes": 16384,
+        "uploaderName": "alice",
+        "uploaderUid": 1001,
+        "volumePercent": 100
+      }
+    }
+  },
+  {
+    "name": "soundboard_deleted",
+    "payload": {
+      "serverId": "7",
+      "soundId": 1
+    }
+  },
+  {
+    "name": "soundboard_action_responded",
+    "payload": {
+      "action": "update",
+      "message": "",
+      "serverId": "7",
+      "soundId": 1,
+      "success": true
+    }
+  },
+  {
+    "name": "soundboard_config_updated",
+    "payload": {
+      "config": {
+        "maxConcurrentPlays": 8,
+        "maxDurationMs": 15000,
+        "maxFileBytes": 524288,
+        "maxSounds": 32
+      },
+      "serverId": "7"
+    }
+  },
+  {
+    "name": "soundboard_config_update_responded",
+    "payload": {
+      "config": {
+        "maxConcurrentPlays": 8,
+        "maxDurationMs": 15000,
+        "maxFileBytes": 524288,
+        "maxSounds": 32
+      },
+      "message": "",
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "soundboard_play_event",
+    "payload": {
+      "channelId": "12",
+      "durationMs": 1200,
+      "playId": 99,
+      "serverId": "7",
+      "sha256": "0123456789abcdef",
+      "soundId": 1,
+      "uid": 1001,
+      "volumePercent": 100
+    }
+  },
+  {
+    "name": "soundboard_play_rejected",
+    "payload": {
+      "reason": "Too many soundboards playing at once",
+      "serverId": "7",
+      "soundId": 1
+    }
+  },
+  {
+    "name": "soundboard_user_playing",
+    "payload": {
+      "playing": true,
+      "uid": 1001
+    }
+  },
+  {
+    "name": "p2p_transfer_update",
+    "payload": {
+      "destPath": null,
+      "direction": "receive",
+      "displayName": "modpack.zip",
+      "error": null,
+      "etaS": -1,
+      "fileCount": 1,
+      "finishedAt": null,
+      "isFolder": false,
+      "maxRetries": 3,
+      "pathKind": null,
+      "pausedByPeer": false,
+      "peerName": "alice",
+      "peerUid": 1001,
+      "previewItems": [
+        {
+          "isDir": false,
+          "itemIndex": 0,
+          "relPath": "modpack.zip",
+          "sizeBytes": 2147483648
+        }
+      ],
+      "resumable": false,
+      "retryAttempt": 0,
+      "speedBps": 0.0,
+      "startedAt": 1764000000000,
+      "state": "offered",
+      "totalBytes": 2147483648,
+      "transferId": "xfer-1",
+      "transferredBytes": 0,
+      "verified": true
+    }
+  },
+  {
+    "name": "p2p_transfer_removed",
+    "payload": {
+      "transferId": "xfer-1"
+    }
+  },
+  {
+    "name": "p2p_transfer_settings_updated",
+    "payload": {
+      "enabled": true,
+      "error": null,
+      "policy": "whitelist",
+      "whitelist": [
+        {
+          "uid": 1001,
+          "username": "alice"
+        }
+      ]
     }
   }
 ]

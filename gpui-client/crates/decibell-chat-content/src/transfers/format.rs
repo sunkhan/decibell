@@ -4,7 +4,8 @@
 //! formatting (`crate::fmt`); sizes, speeds and ETAs stay as the renderer writes them.
 
 use decibell_model::live::transfers::{
-    DownloadState, DownloadView, UploadEntry, UploadState, format_eta, format_progress, format_size, format_speed,
+    DownloadState, DownloadView, P2pTransferDirection, P2pTransferSnapshot, P2pTransferState, UploadEntry, UploadState,
+    format_eta, format_progress, format_size, format_speed,
 };
 
 /// `#channel`, else the community's name.
@@ -56,6 +57,69 @@ pub fn upload_status(u: &UploadEntry) -> String {
         .join(" · "),
         UploadState::Failed => format!("Failed — {}", u.error.as_deref().unwrap_or("upload failed")),
         UploadState::Cancelled => "Cancelled".into(),
+    }
+}
+
+/// A direct P2P transfer row's status line.
+pub fn p2p_status(p: &P2pTransferSnapshot, peer_name: &str, now_ms: i64) -> String {
+    let dir_peer = match p.direction {
+        P2pTransferDirection::Send => format!("to {peer_name}"),
+        P2pTransferDirection::Receive => format!("from {peer_name}"),
+    };
+    let path_tag = match p.path_kind.as_deref() {
+        Some(k) if !k.is_empty() => format!("P2P {k}"),
+        _ => "P2P".to_string(),
+    };
+    match p.state {
+        P2pTransferState::Preparing => join(&["Preparing".into(), format_size(p.total_bytes), dir_peer]),
+        P2pTransferState::Offered => match p.direction {
+            P2pTransferDirection::Send => join(&[format!("Waiting for {peer_name}"), format_size(p.total_bytes)]),
+            P2pTransferDirection::Receive => join(&[
+                format!("From {peer_name}"),
+                format_size(p.total_bytes),
+                if p.file_count > 1 { format!("{} files", p.file_count) } else { String::new() },
+                if p.verified { "Verified".into() } else { "Unverified".into() },
+            ]),
+        },
+        P2pTransferState::Connecting => join(&["Connecting P2P…".into(), dir_peer]),
+        P2pTransferState::Reconnecting => join(&[
+            if p.retry_attempt > 0 && p.max_retries > 0 {
+                format!("Reconnecting ({}/{})…", p.retry_attempt, p.max_retries)
+            } else {
+                "Reconnecting…".into()
+            },
+            if p.transferred_bytes > 0 { format_progress(p.transferred_bytes, p.total_bytes) } else { dir_peer },
+        ]),
+        P2pTransferState::Active => join(&[
+            format_progress(p.transferred_bytes, p.total_bytes),
+            if p.speed_bps > 0. { format_speed(p.speed_bps) } else { String::new() },
+            format_eta(p.eta_s),
+            path_tag,
+        ]),
+        P2pTransferState::Paused => join(&[
+            if p.paused_by_peer {
+                format!("Paused by {peer_name}")
+            } else {
+                "Paused".into()
+            },
+            format_progress(p.transferred_bytes, p.total_bytes),
+        ]),
+        P2pTransferState::Done => join(&[
+            format_size(p.total_bytes),
+            path_tag,
+            dir_peer,
+            p.finished_at.map(|at| crate::fmt::ago(at, now_ms)).unwrap_or_default(),
+        ]),
+        P2pTransferState::Declined => match p.direction {
+            P2pTransferDirection::Send => format!("Declined by {peer_name}"),
+            P2pTransferDirection::Receive => "Declined".into(),
+        },
+        P2pTransferState::Cancelled => p.error.clone().unwrap_or_else(|| "Cancelled".into()),
+        P2pTransferState::Failed if p.resumable && p.transferred_bytes > 0 => join(&[
+            p.error.clone().unwrap_or_else(|| "Connection interrupted".into()),
+            format_progress(p.transferred_bytes, p.total_bytes),
+        ]),
+        P2pTransferState::Failed => p.error.clone().unwrap_or_else(|| "Transfer failed".into()),
     }
 }
 
@@ -168,5 +232,66 @@ mod tests {
         assert!((end.0 - 22.).abs() < 1e-4 && (end.1 - 12.).abs() < 1e-4 && !large);
         let (_, end, large) = ring_arc(0.75).unwrap();
         assert!((end.0 - 2.).abs() < 1e-4 && (end.1 - 12.).abs() < 1e-4 && large);
+    }
+
+    #[test]
+    fn p2p_status_lines_cover_states() {
+        let mut p = P2pTransferSnapshot {
+            transfer_id: "x".into(),
+            direction: P2pTransferDirection::Receive,
+            state: P2pTransferState::Offered,
+            peer_uid: 1,
+            peer_name: "alice".into(),
+            display_name: "clips".into(),
+            is_folder: true,
+            file_count: 3,
+            total_bytes: 100 * 1024 * 1024,
+            transferred_bytes: 0,
+            speed_bps: 0.0,
+            eta_s: -1,
+            verified: true,
+            path_kind: None,
+            dest_path: None,
+            preview_items: Vec::new(),
+            error: None,
+            started_at: 0,
+            finished_at: None,
+            paused_by_peer: false,
+            retry_attempt: 0,
+            max_retries: 3,
+            resumable: true,
+        };
+        assert_eq!(p2p_status(&p, "alice", 0), "From alice · 100.0 MB · 3 files · Verified");
+
+        p.state = P2pTransferState::Active;
+        p.transferred_bytes = 50 * 1024 * 1024;
+        p.speed_bps = 10.0 * 1024.0 * 1024.0;
+        p.eta_s = 5;
+        p.path_kind = Some("LAN".into());
+        assert_eq!(p2p_status(&p, "alice", 0), "50.0 of 100.0 MB · 10.0 MB/s · 5 s left · P2P LAN");
+
+        p.state = P2pTransferState::Paused;
+        p.paused_by_peer = true;
+        assert_eq!(p2p_status(&p, "alice", 0), "Paused by alice · 50.0 of 100.0 MB");
+
+        p.state = P2pTransferState::Done;
+        p.finished_at = Some(1_000_000);
+        assert_eq!(p2p_status(&p, "alice", 1_000_000 + 2 * 60_000), "100.0 MB · P2P LAN · from alice · 2 min ago");
+
+        p.state = P2pTransferState::Reconnecting;
+        p.retry_attempt = 2;
+        p.max_retries = 3;
+        p.transferred_bytes = 50 * 1024 * 1024;
+        assert_eq!(p2p_status(&p, "alice", 0), "Reconnecting (2/3)… · 50.0 of 100.0 MB");
+
+        p.state = P2pTransferState::Failed;
+        p.resumable = true;
+        p.error = Some("Connection interrupted".into());
+        assert_eq!(p2p_status(&p, "alice", 0), "Connection interrupted · 50.0 of 100.0 MB");
+
+        p.resumable = false;
+        p.transferred_bytes = 0;
+        p.error = Some("alice has P2P file transfers turned off".into());
+        assert_eq!(p2p_status(&p, "alice", 0), "alice has P2P file transfers turned off");
     }
 }

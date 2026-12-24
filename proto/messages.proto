@@ -393,6 +393,13 @@ message Packet {
     // Live stream annotations: bidirectional E2EE overlay strokes/laser/notes
     // between an active streamer and their current watchers (never persisted).
     STREAM_ANNOTATION             = 239;  // participant↔community↔stream participants
+    // Direct P2P unlimited file transfers (docs/superpowers/specs/2026-12-24-p2p-file-transfer-design.md):
+    // signaling only; zero file bytes touch central and nothing is persisted.
+    P2P_TRANSFER_SIGNAL           = 240;  // client→central→client
+    P2P_TRANSFER_SETTINGS_REQ     = 241;  // client→central: fetch account P2P transfer privacy + whitelist
+    P2P_TRANSFER_SETTINGS_RES     = 242;  // central→requester
+    P2P_TRANSFER_SETTINGS_SET_REQ = 243;  // client→central: update P2P enabled/policy or whitelist
+    P2P_TRANSFER_SETTINGS_UPDATED = 244;  // central→all user devices: multi-device sync
   }
 
   Type type = 1;
@@ -673,6 +680,11 @@ message Packet {
     SoundboardPlayEvent           soundboard_play_event         = 237;
     SoundboardPlayRejected        soundboard_play_rejected      = 238;
     StreamAnnotation              stream_annotation             = 239;
+    P2pTransferSignal             p2p_transfer_signal           = 240;
+    P2pTransferSettingsRequest    p2p_transfer_settings_req     = 241;
+    P2pTransferSettingsResponse   p2p_transfer_settings_res     = 242;
+    P2pTransferSettingsSetRequest p2p_transfer_settings_set_req = 243;
+    P2pTransferSettingsUpdated    p2p_transfer_settings_updated = 244;
   }
 }
 
@@ -3702,4 +3714,95 @@ message SoundboardPlayEvent {
 message SoundboardPlayRejected {
   int64  sound_id = 1;
   string reason = 2;
+}
+
+// --- Direct P2P Unlimited File Transfers ---
+// Signaling relayed by central (never persisted; zero file bytes touch central).
+// Reuses CallCandidate (socket = MEDIA, kind = HOST/SRFLX) for NAT traversal and
+// Ed25519-signed ephemeral X25519 keys for fail-closed E2EE authentication.
+
+message P2pTransferItemMeta {
+  uint32 item_index = 1;        // 0-based order in the batch
+  string rel_path = 2;          // sanitized relative POSIX path (<= 256 bytes)
+  uint64 size_bytes = 3;        // exact file size in bytes
+  bool   is_dir = 4;            // true for empty directory entries
+}
+
+message P2pTransferSignal {
+  enum Kind {
+    OFFER = 0;                  // sender→recipient (all online devices): pub_key + candidates + batch summary
+    ACCEPT = 1;                 // winning recipient device→sender: pub_key + candidates
+    DECLINE = 2;                // recipient→sender: declined offer (other devices get DECLINED_ELSEWHERE)
+    CANCEL = 3;                 // either side aborts before or during transfer
+    PAUSE = 4;                  // either side pauses an active transfer (keeps .part files)
+    RESUME = 5;                 // either side requests resume with fresh pub_key + candidates + resume_epoch
+    RESUME_ACCEPT = 6;          // responder accepts resume with fresh pub_key + candidates + resume_epoch
+    PEER_OFFLINE = 7;           // central→sender: recipient offline or invisible
+    NOT_ALLOWED = 8;            // central→sender: check_dm_allowed refused OFFER
+    ACCEPTED_ELSEWHERE = 9;     // central→recipient's other devices: another device took the transfer
+    DECLINED_ELSEWHERE = 10;    // central→recipient's other devices: another device declined
+    COMPLETE = 11;              // either side→central: transfer finished, release central slot
+  }
+  Kind kind = 1;
+  string transfer_id = 2;                   // sender-minted UUID (<= 64 bytes)
+  string from = 3;                          // central-stamped username
+  string to = 4;                            // optional typed username (OFFER only)
+  int64  from_uid = 5;                      // central-stamped uid
+  int64  to_uid = 6;                        // routing target uid
+  int64  timestamp = 7;                     // central-stamped unix seconds
+  bytes  pub_key = 8;                       // 32-byte X25519 ephemeral public key (OFFER/ACCEPT/RESUME/RESUME_ACCEPT)
+  bytes  pub_key_sig = 9;                   // 64-byte Ed25519 signature over "decibell-p2p-xfer-v1" domain
+  uint32 key_id = 10;                       // signer's E2EE identity key_id
+  repeated CallCandidate candidates = 11;   // <= 16 UDP candidates
+  // Batch summary (OFFER only). Full manifest streams encrypted over the P2P tunnel.
+  string display_name = 12;                 // primary filename or folder name (<= 256 bytes)
+  uint32 file_count = 13;                   // total file count (>= 1)
+  uint64 total_bytes = 14;                  // sum of all file sizes
+  bool   is_folder = 15;                    // true if folder or multi-file batch
+  repeated P2pTransferItemMeta preview_items = 16; // first <= 8 items for offer preview
+  // Resume handshake fields (ACCEPT / RESUME / RESUME_ACCEPT).
+  uint32 resume_epoch = 17;                 // 0 for initial handshake, incremented per resume
+  uint32 resume_item_index = 18;
+  uint64 resume_byte_offset = 19;
+  string reason = 20;                       // optional cancel/error/policy reason (<= 128 bytes)
+}
+
+enum P2pTransferPolicy {
+  P2P_POLICY_ANYONE        = 0;  // Anyone not blocked
+  P2P_POLICY_SHARED_SERVER = 1;  // Friends and members sharing at least one community server
+  P2P_POLICY_FRIENDS       = 2;  // Accepted friends only
+  P2P_POLICY_WHITELIST     = 3;  // Only manually whitelisted UIDs
+}
+
+message P2pWhitelistEntry {
+  int64  uid = 1;
+  string username = 2;  // current resolved username (survives renames)
+}
+
+message P2pTransferSettingsRequest {}
+
+message P2pTransferSettingsResponse {
+  bool   enabled = 1;
+  P2pTransferPolicy policy = 2;
+  repeated P2pWhitelistEntry whitelist = 3;
+}
+
+message P2pTransferSettingsSetRequest {
+  bool   has_enabled = 1;
+  bool   enabled = 2;
+  bool   has_policy = 3;
+  P2pTransferPolicy policy = 4;
+  // Whitelist mutation (optional, at most one per request):
+  // add by uid or typed username; remove by uid.
+  int64  add_uid = 5;
+  string add_username = 6;
+  int64  remove_uid = 7;
+}
+
+message P2pTransferSettingsUpdated {
+  bool   success = 1;
+  string error = 2;
+  bool   enabled = 3;
+  P2pTransferPolicy policy = 4;
+  repeated P2pWhitelistEntry whitelist = 5;
 }

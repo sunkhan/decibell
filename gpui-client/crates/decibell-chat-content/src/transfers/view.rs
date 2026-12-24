@@ -13,7 +13,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_attachments::AttachmentKind;
-use decibell_model::live::transfers::{Attention, DownloadState, DownloadView, TransfersTab, UploadEntry, UploadState};
+use decibell_model::live::transfers::{
+    Attention, DownloadState, DownloadView, P2pTransferDirection, P2pTransferSnapshot, P2pTransferState, TransfersTab,
+    UploadEntry, UploadState, format_size,
+};
 use decibell_model::{Model, actions};
 use decibell_text::{TextStyle, Wrapping};
 use decibell_ui::{
@@ -65,6 +68,7 @@ impl Act {
 /// One row as `TransferRow` draws it.
 struct Row {
     id: SharedString,
+    is_p2p: bool,
     name: SharedString,
     struck: bool,
     status: String,
@@ -76,6 +80,11 @@ struct Row {
     activate: Option<SharedString>,
     preview: Preview,
     kind: AttachmentKind,
+}
+
+enum RiskyTarget {
+    Download(DownloadView),
+    P2p { path: std::path::PathBuf, filename: String, sender_uid: i64, sender_name: String },
 }
 
 enum Preview {
@@ -110,7 +119,7 @@ pub struct TransfersButton {
     /// The row menu: where, and which download.
     menu: Option<(Point<Pixels>, String)>,
     /// The download whose opening waits for the risky-file confirmation.
-    risky: Option<DownloadView>,
+    risky: Option<RiskyTarget>,
     was_open: bool,
     /// Bumped per opening (the panel's entrance).
     opened: u64,
@@ -199,11 +208,233 @@ impl TransfersButton {
 
     fn open_file(&mut self, d: &DownloadView, cx: &mut Context<Self>) {
         if decibell_attachments::names::is_risky_file(&d.filename) {
-            self.risky = Some(d.clone());
+            self.risky = Some(RiskyTarget::Download(d.clone()));
             cx.notify();
         } else {
             super::open_download(&d.id, cx);
         }
+    }
+
+    fn open_p2p_file(&mut self, p: &P2pTransferSnapshot, cx: &mut Context<Self>) {
+        let Some(dest) = p.dest_path.as_deref() else { return };
+        let path = std::path::PathBuf::from(dest);
+        if !p.is_folder && decibell_attachments::names::is_risky_file(&p.display_name) {
+            self.risky = Some(RiskyTarget::P2p {
+                path,
+                filename: p.display_name.clone(),
+                sender_uid: p.peer_uid,
+                sender_name: p.peer_name.clone(),
+            });
+            cx.notify();
+        } else {
+            super::open_p2p_path(&path, cx);
+        }
+    }
+
+    fn p2p_rows(
+        &self,
+        tab: TransfersTab,
+        p2p: &[P2pTransferSnapshot],
+        cx: &App,
+    ) -> Vec<Row> {
+        let want_dir = match tab {
+            TransfersTab::Downloads => P2pTransferDirection::Receive,
+            TransfersTab::Uploads => P2pTransferDirection::Send,
+        };
+        let model = Self::model(cx);
+        p2p.iter()
+            .filter(|p| {
+                p.direction == want_dir
+                    && !(want_dir == P2pTransferDirection::Receive && p.state == P2pTransferState::Offered)
+            })
+            .map(|p| {
+                let peer_name = model
+                    .as_ref()
+                    .map(|m| m.name_of(p.peer_uid, &SharedString::from(p.peer_name.clone()), cx).to_string())
+                    .unwrap_or_else(|| p.peer_name.clone());
+                let kind = if p.is_folder {
+                    AttachmentKind::Document
+                } else {
+                    AttachmentKind::from_mime(decibell_attachments::kind::guess_mime(&p.display_name))
+                };
+                let mut row = Row {
+                    id: p.transfer_id.clone().into(),
+                    is_p2p: true,
+                    name: p.display_name.clone().into(),
+                    struck: false,
+                    status: format::p2p_status(p, &peer_name, self.now_ms),
+                    error: false,
+                    progress: None,
+                    paused: false,
+                    actions: Vec::new(),
+                    persistent: true,
+                    activate: None,
+                    preview: Preview::Glyph,
+                    kind,
+                };
+                let frac = format::fraction(p.transferred_bytes, p.total_bytes);
+                match p.state {
+                    P2pTransferState::Preparing | P2pTransferState::Offered | P2pTransferState::Connecting => {
+                        if p.transferred_bytes > 0 {
+                            row.progress = Some(frac);
+                            row.paused = true;
+                        }
+                        row.actions = vec![(Act::Cancel, "Cancel")];
+                    }
+                    P2pTransferState::Reconnecting => {
+                        row.progress = Some(frac);
+                        row.paused = true;
+                        row.actions = vec![(Act::Pause, "Pause"), (Act::Cancel, "Cancel")];
+                    }
+                    P2pTransferState::Active => {
+                        row.progress = Some(frac);
+                        row.actions = vec![(Act::Pause, "Pause"), (Act::Cancel, "Cancel")];
+                    }
+                    P2pTransferState::Paused => {
+                        row.progress = Some(frac);
+                        row.paused = true;
+                        row.actions = vec![(Act::Resume, "Resume"), (Act::Cancel, "Cancel")];
+                    }
+                    P2pTransferState::Done => {
+                        row.persistent = false;
+                        if p.direction == P2pTransferDirection::Receive && p.dest_path.is_some() {
+                            row.actions = vec![(Act::Folder, "Show in folder"), (Act::Remove, "Remove from list")];
+                            row.activate = Some(format!("Open {}", p.display_name).into());
+                        } else {
+                            row.actions = vec![(Act::Remove, "Remove from list")];
+                        }
+                    }
+                    P2pTransferState::Failed => {
+                        row.error = true;
+                        if p.resumable {
+                            if p.transferred_bytes > 0 {
+                                row.progress = Some(frac);
+                                row.paused = true;
+                            }
+                            row.actions = vec![(Act::Resume, "Resume from where it stopped"), (Act::Remove, "Remove from list")];
+                        } else {
+                            row.actions = vec![(Act::Remove, "Remove from list")];
+                        }
+                    }
+                    P2pTransferState::Declined | P2pTransferState::Cancelled => {
+                        row.struck = true;
+                        row.persistent = false;
+                        row.actions = vec![(Act::Remove, "Remove from list")];
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn p2p_offer_card(&self, p: &P2pTransferSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let peer_name = Self::model(cx)
+            .map(|m| m.name_of(p.peer_uid, &SharedString::from(p.peer_name.clone()), cx).to_string())
+            .unwrap_or_else(|| p.peer_name.clone());
+        let subtitle = if p.is_folder && p.file_count > 1 {
+            format!("From {peer_name} · {} files · {}", p.file_count, format_size(p.total_bytes))
+        } else {
+            format!("From {peer_name} · {}", format_size(p.total_bytes))
+        };
+        let (badge_label, badge_color) = if p.verified {
+            ("E2EE Verified", theme.color_success)
+        } else {
+            ("Unverified", theme.color_warning)
+        };
+        let id_accept = p.transfer_id.clone();
+        let id_save = p.transfer_id.clone();
+        let name_save = p.display_name.clone();
+        let is_folder_save = p.is_folder;
+        let id_decline = p.transfer_id.clone();
+        let (accent, accent_hover, on_accent) = (theme.color_accent, theme.color_accent_hover, theme.color_on_accent);
+        let (surf, surf_hover, text_sec, text_err) = (
+            theme.color_bg_mid,
+            theme.color_surface_hover,
+            theme.color_text_secondary,
+            theme.color_error,
+        );
+
+        div()
+            .id(SharedString::from(format!("p2p-offer-{}", p.transfer_id)))
+            .mb_1()
+            .rounded(theme.radius_md)
+            .border_1()
+            .border_color(accent.opacity(0.35))
+            .bg(accent.opacity(0.06))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(label(p.display_name.clone(), &row_text(cx, 13., 600., theme.color_text_primary), Wrapping::TRUNCATE)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .rounded(theme.radius_sm)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .bg(badge_color.opacity(0.14))
+                            .child(label(badge_label.to_string(), &row_text(cx, 10., 600., badge_color), Wrapping::NOWRAP)),
+                    ),
+            )
+            .child(label(subtitle, &row_text(cx, 11., 400., theme.color_text_muted), Wrapping::TRUNCATE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("p2p-accept-{}", p.transfer_id)))
+                            .cursor_pointer()
+                            .rounded(theme.radius_sm)
+                            .bg(accent)
+                            .hover(move |s| s.bg(accent_hover))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .child(label("Accept".to_string(), &row_text(cx, 12., 600., on_accent), Wrapping::NOWRAP))
+                            .on_click(move |_, _, cx| actions::p2p_transfer::accept(id_accept.clone(), None, cx)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("p2p-saveas-{}", p.transfer_id)))
+                            .cursor_pointer()
+                            .rounded(theme.radius_sm)
+                            .bg(surf)
+                            .hover(move |s| s.bg(surf_hover))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .child(label("Save as…".to_string(), &row_text(cx, 12., 500., text_sec), Wrapping::NOWRAP))
+                            .on_click(move |_, _, cx| {
+                                super::save_p2p_as(id_save.clone(), name_save.clone(), is_folder_save, cx);
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("p2p-decline-{}", p.transfer_id)))
+                            .ml_auto()
+                            .cursor_pointer()
+                            .rounded(theme.radius_sm)
+                            .hover(move |s| s.bg(text_err.opacity(0.12)))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .child(label("Decline".to_string(), &row_text(cx, 12., 500., text_err), Wrapping::NOWRAP))
+                            .on_click(move |_, _, cx| actions::p2p_transfer::decline(id_decline.clone(), cx)),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn rows(&self, tab: TransfersTab, downloads: &[DownloadView], uploads: &[UploadEntry], scale: f32, cx: &App) -> Vec<Row> {
@@ -219,6 +450,7 @@ impl TransfersButton {
                     };
                     let mut row = Row {
                         id: d.id.clone().into(),
+                        is_p2p: false,
                         name: d.filename.clone().into(),
                         struck: false,
                         status: format::download_status(d, self.now_ms),
@@ -281,6 +513,7 @@ impl TransfersButton {
                     };
                     let mut row = Row {
                         id: u.pending_id.clone(),
+                        is_p2p: false,
                         name: u.filename.clone(),
                         struck: false,
                         status: format::upload_status(u),
@@ -325,8 +558,31 @@ impl TransfersButton {
         }
     }
 
-    fn act(&mut self, tab: TransfersTab, id: &str, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+    fn act(&mut self, tab: TransfersTab, id: &str, is_p2p: bool, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = Self::model(cx) else { return };
+        if is_p2p {
+            match act {
+                Act::Pause => actions::p2p_transfer::pause(id.to_string(), cx),
+                Act::Resume | Act::Retry => actions::p2p_transfer::resume(id.to_string(), cx),
+                Act::Cancel => actions::p2p_transfer::cancel(id.to_string(), cx),
+                Act::Remove => actions::p2p_transfer::remove(id.to_string(), cx),
+                Act::Folder => {
+                    let path = model
+                        .live
+                        .transfers
+                        .read(cx)
+                        .p2p()
+                        .iter()
+                        .find(|p| p.transfer_id == id)
+                        .and_then(|p| p.dest_path.clone());
+                    if let Some(p) = path {
+                        super::show_p2p_in_folder(std::path::Path::new(&p), cx);
+                    }
+                }
+            }
+            let _ = window;
+            return;
+        }
         match tab {
             TransfersTab::Downloads => {
                 let Some(control) = model.live.transfers.read(cx).control() else { return };
@@ -349,8 +605,22 @@ impl TransfersButton {
         let _ = window;
     }
 
-    fn activate(&mut self, tab: TransfersTab, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, tab: TransfersTab, id: &str, is_p2p: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = Self::model(cx) else { return };
+        if is_p2p {
+            let found = model
+                .live
+                .transfers
+                .read(cx)
+                .p2p()
+                .iter()
+                .find(|p| p.transfer_id == id)
+                .cloned();
+            if let Some(p) = found {
+                self.open_p2p_file(&p, cx);
+            }
+            return;
+        }
         match tab {
             TransfersTab::Downloads => {
                 let found = model.live.transfers.read(cx).downloads().iter().find(|d| d.id == id).cloned();
@@ -378,6 +648,7 @@ impl TransfersButton {
         let (preview_bg, muted, primary, active_bg) = (theme.color_bg_mid, theme.color_text_muted, theme.color_text_primary, theme.color_surface_active);
         let (radius_md, radius_sm) = (theme.radius_md, theme.radius_sm);
         let id = row.id.clone();
+        let is_p2p = row.is_p2p;
         let preview = preview_element(&row, preview_bg, muted, radius_sm, cx);
         let mut actions_div = div().flex().flex_none().items_center().gap(px(2.));
         if !row.persistent {
@@ -403,7 +674,7 @@ impl TransfersButton {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.act(tab, &row_id, act, window, cx);
+                        this.act(tab, &row_id, is_p2p, act, window, cx);
                     }))
                     .children(decibell_shell::probes::probe(format!("transfer-{}-{title}", row.id))),
             );
@@ -441,9 +712,9 @@ impl TransfersButton {
             out = out
                 .cursor_pointer()
                 .tooltip(title_tooltip(title))
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(tab, &row_id, window, cx)));
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(tab, &row_id, is_p2p, window, cx)));
         }
-        if tab == TransfersTab::Downloads {
+        if tab == TransfersTab::Downloads && !is_p2p {
             let row_id = id.to_string();
             out = out.on_mouse_down(
                 MouseButton::Right,
@@ -459,25 +730,73 @@ impl TransfersButton {
 
     fn panel(&mut self, tab: TransfersTab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(model) = Self::model(cx) else { return div().into_any_element() };
-        let (downloads, uploads) = {
+        let (downloads, uploads, p2p) = {
             let t = model.live.transfers.read(cx);
-            (t.downloads().to_vec(), t.uploads().to_vec())
+            (t.downloads().to_vec(), t.uploads().to_vec(), t.p2p().to_vec())
         };
-        let downloads_live = downloads.iter().filter(|d| matches!(d.state, DownloadState::Active | DownloadState::Paused)).count();
-        let uploads_live = uploads.iter().filter(|u| matches!(u.state, UploadState::Uploading | UploadState::Paused)).count();
-        let finished = match tab {
-            TransfersTab::Downloads => downloads.iter().any(|d| d.state.is_finished()),
-            TransfersTab::Uploads => uploads.iter().any(|u| !matches!(u.state, UploadState::Uploading | UploadState::Paused)),
+        let p2p_offers: Vec<P2pTransferSnapshot> = p2p
+            .iter()
+            .filter(|p| p.direction == P2pTransferDirection::Receive && p.state == P2pTransferState::Offered)
+            .cloned()
+            .collect();
+        let p2p_dl_live = p2p
+            .iter()
+            .filter(|p| {
+                p.direction == P2pTransferDirection::Receive
+                    && matches!(
+                        p.state,
+                        P2pTransferState::Offered
+                            | P2pTransferState::Connecting
+                            | P2pTransferState::Reconnecting
+                            | P2pTransferState::Active
+                            | P2pTransferState::Paused
+                    )
+            })
+            .count();
+        let p2p_ul_live = p2p
+            .iter()
+            .filter(|p| {
+                p.direction == P2pTransferDirection::Send
+                    && matches!(
+                        p.state,
+                        P2pTransferState::Preparing
+                            | P2pTransferState::Offered
+                            | P2pTransferState::Connecting
+                            | P2pTransferState::Reconnecting
+                            | P2pTransferState::Active
+                            | P2pTransferState::Paused
+                    )
+            })
+            .count();
+        let downloads_live =
+            downloads.iter().filter(|d| matches!(d.state, DownloadState::Active | DownloadState::Paused)).count() + p2p_dl_live;
+        let uploads_live =
+            uploads.iter().filter(|u| matches!(u.state, UploadState::Uploading | UploadState::Paused)).count() + p2p_ul_live;
+        let p2p_finished = match tab {
+            TransfersTab::Downloads => p2p.iter().any(|p| p.direction == P2pTransferDirection::Receive && p.state.is_terminal()),
+            TransfersTab::Uploads => p2p.iter().any(|p| p.direction == P2pTransferDirection::Send && p.state.is_terminal()),
         };
+        let finished = p2p_finished
+            || match tab {
+                TransfersTab::Downloads => downloads.iter().any(|d| d.state.is_finished()),
+                TransfersTab::Uploads => uploads.iter().any(|u| !matches!(u.state, UploadState::Uploading | UploadState::Paused)),
+            };
         let settings = model.settings.read(cx).get().clone();
         let cap = match tab {
             TransfersTab::Downloads => settings.download_limit_bps,
             TransfersTab::Uploads => settings.upload_limit_bps,
         };
-        let rows = self.rows(tab, &downloads, &uploads, window.scale_factor(), cx);
+        let mut rows = self.p2p_rows(tab, &p2p, cx);
+        rows.extend(self.rows(tab, &downloads, &uploads, window.scale_factor(), cx));
         self.want_previews(&rows, cx);
-        let empty = rows.is_empty();
-        let row_elements: Vec<AnyElement> = rows.into_iter().map(|row| self.row_element(tab, row, cx)).collect();
+        let offer_elements: Vec<AnyElement> = if tab == TransfersTab::Downloads {
+            p2p_offers.iter().map(|o| self.p2p_offer_card(o, cx)).collect()
+        } else {
+            Vec::new()
+        };
+        let empty = rows.is_empty() && offer_elements.is_empty();
+        let mut row_elements = offer_elements;
+        row_elements.extend(rows.into_iter().map(|row| self.row_element(tab, row, cx)));
         let theme = cx.theme();
         let count = |n: usize| crate::fmt::count(n as i64);
         let downloads_label: SharedString = if downloads_live > 0 { format!("Downloads · {}", count(downloads_live)).into() } else { "Downloads".into() };
@@ -551,8 +870,12 @@ impl TransfersButton {
                                     if let Some(control) = model.live.transfers.read(cx).control() {
                                         control.clear_finished();
                                     }
+                                    actions::p2p_transfer::clear_finished(P2pTransferDirection::Receive, cx);
                                 }
-                                TransfersTab::Uploads => model.live.transfers.update(cx, |t, cx| t.clear_finished_uploads(cx)),
+                                TransfersTab::Uploads => {
+                                    model.live.transfers.update(cx, |t, cx| t.clear_finished_uploads(cx));
+                                    actions::p2p_transfer::clear_finished(P2pTransferDirection::Send, cx);
+                                }
                             }
                         })),
                 );
@@ -716,11 +1039,18 @@ impl TransfersButton {
         let theme = cx.theme();
         let open = self.risky.is_some();
         let (name, sender) = match &self.risky {
-            Some(d) => {
+            Some(RiskyTarget::Download(d)) => {
                 let sender = (!d.context.sender.is_empty()).then(|| {
                     cx.try_global::<Model>().map_or_else(|| d.context.sender.clone().into(), |m| m.name_of(d.context.sender_uid, &d.context.sender.clone().into(), cx))
                 });
                 (d.filename.clone(), sender)
+            }
+            Some(RiskyTarget::P2p { filename, sender_uid, sender_name, .. }) => {
+                let sender = (!sender_name.is_empty()).then(|| {
+                    let fb = SharedString::from(sender_name.clone());
+                    cx.try_global::<Model>().map_or_else(|| fb.clone(), |m| m.name_of(*sender_uid, &fb, cx))
+                });
+                (filename.clone(), sender)
             }
             None => (String::new(), None),
         };
@@ -734,8 +1064,10 @@ impl TransfersButton {
         runs.push((".".to_string(), plain));
         let mut modal = ConfirmModal::new("transfers-risky", open, "Open this file?", "Open anyway")
             .on_confirm(cx.listener(|this, _, _, cx| {
-                if let Some(d) = this.risky.take() {
-                    super::open_download(&d.id, cx);
+                match this.risky.take() {
+                    Some(RiskyTarget::Download(d)) => super::open_download(&d.id, cx),
+                    Some(RiskyTarget::P2p { path, .. }) => super::open_p2p_path(&path, cx),
+                    None => {}
                 }
                 cx.notify();
             }))

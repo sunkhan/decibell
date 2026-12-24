@@ -379,6 +379,11 @@ pub const CALL_FAILED: &str = "call_failed";
 /// An active call lost its peer (no authenticated datagram for 15 s).
 pub const CALL_DROPPED: &str = "call_dropped";
 
+// --- Direct P2P file transfers ---
+pub const P2P_TRANSFER_UPDATE: &str = "p2p_transfer_update";
+pub const P2P_TRANSFER_REMOVED: &str = "p2p_transfer_removed";
+pub const P2P_TRANSFER_SETTINGS_UPDATED: &str = "p2p_transfer_settings_updated";
+
 // ── Payload structs ───────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -2973,4 +2978,24 @@ pub fn emit_soundboard_play_rejected(p: SoundboardPlayRejectedPayload) {
 }
 pub fn emit_soundboard_user_playing(uid: i64, playing: bool) {
     emit(CoreEvent::SoundboardUserPlaying(SoundboardUserPlayingPayload { uid, playing }));
+}
+
+// --- Direct P2P file transfers ---
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pTransferRemovedPayload {
+    pub transfer_id: String,
+}
+
+pub fn emit_p2p_transfer_update(snapshot: crate::p2p_transfer::TransferSnapshot) {
+    emit(CoreEvent::P2pTransferUpdate(snapshot));
+}
+
+pub fn emit_p2p_transfer_removed(transfer_id: String) {
+    emit(CoreEvent::P2pTransferRemoved(P2pTransferRemovedPayload { transfer_id }));
+}
+
+pub fn emit_p2p_transfer_settings_updated(p: crate::p2p_transfer::P2pTransferSettingsPayload) {
+    emit(CoreEvent::P2pTransferSettingsUpdated(p));
 }

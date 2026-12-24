@@ -33,6 +33,11 @@ pub use decibell_attachments::AttachmentKind;
 pub use decibell_attachments::manager::{
     Destination, DownloadContext, DownloadEvent, DownloadManager, DownloadState, DownloadView, StartArgs,
 };
+pub use decibell_core::p2p_transfer::{
+    P2pTransferPolicy, P2pTransferSettingsPayload, P2pWhitelistEntry,
+    TransferDirection as P2pTransferDirection, TransferItemSummary as P2pTransferItemSummary,
+    TransferSnapshot as P2pTransferSnapshot, TransferState as P2pTransferState,
+};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
@@ -249,12 +254,35 @@ pub struct TransferProgress {
     pub paused_only: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct P2pPrivacySettings {
+    pub enabled: bool,
+    pub policy: P2pTransferPolicy,
+    pub whitelist: Vec<P2pWhitelistEntry>,
+    pub last_error: Option<SharedString>,
+}
+
+impl Default for P2pPrivacySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: P2pTransferPolicy::Anyone,
+            whitelist: Vec::new(),
+            last_error: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Transfers {
     /// Newest first.
     downloads: Vec<DownloadView>,
     /// Newest first; this session only.
     uploads: Vec<UploadEntry>,
+    /// Direct P2P transfers (both Send and Receive), newest first.
+    p2p: Vec<P2pTransferSnapshot>,
+    /// Account-wide P2P transfer privacy preferences & UID-keyed whitelist (from central).
+    p2p_privacy: P2pPrivacySettings,
     /// When each tab last saw something start, and when the panel was last opened:
     /// opening shows the tab with news, else the last one.
     activity_downloads: Option<Instant>,
@@ -282,6 +310,109 @@ impl Transfers {
 
     pub fn uploads(&self) -> &[UploadEntry] {
         &self.uploads
+    }
+
+    pub fn p2p(&self) -> &[P2pTransferSnapshot] {
+        &self.p2p
+    }
+
+    pub fn p2p_privacy(&self) -> &P2pPrivacySettings {
+        &self.p2p_privacy
+    }
+
+    pub fn set_p2p_privacy(&mut self, payload: P2pTransferSettingsPayload, cx: &mut Context<Self>) {
+        self.p2p_privacy = P2pPrivacySettings {
+            enabled: payload.enabled,
+            policy: payload.policy,
+            whitelist: payload.whitelist,
+            last_error: payload.error.map(SharedString::from),
+        };
+        cx.notify();
+    }
+
+    pub fn clear_p2p_privacy_error(&mut self, cx: &mut Context<Self>) {
+        if self.p2p_privacy.last_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn pending_p2p_offers(&self) -> usize {
+        self.p2p
+            .iter()
+            .filter(|p| p.direction == P2pTransferDirection::Receive && p.state == P2pTransferState::Offered)
+            .count()
+    }
+
+    /// Upsert a P2P transfer snapshot from the core. Returns `true` when this is a
+    /// brand-new incoming `Offered` transfer (so the router can surface a toast).
+    pub fn upsert_p2p(&mut self, snap: P2pTransferSnapshot, cx: &mut Context<Self>) -> bool {
+        let at = self.p2p.iter().position(|x| x.transfer_id == snap.transfer_id);
+        let prev_state = at.map(|i| self.p2p[i].state);
+        let is_new_offer = at.is_none()
+            && snap.direction == P2pTransferDirection::Receive
+            && snap.state == P2pTransferState::Offered;
+        let now = cx.background_executor().now();
+
+        if snap.direction == P2pTransferDirection::Receive
+            && snap.state == P2pTransferState::Active
+            && prev_state != Some(P2pTransferState::Active)
+        {
+            self.start_pulse += 1;
+        }
+        if !self.panel_open {
+            if is_new_offer {
+                if self.attention == Attention::None {
+                    self.attention = Attention::Done;
+                }
+            } else if snap.state == P2pTransferState::Failed && prev_state != Some(P2pTransferState::Failed) {
+                self.attention = Attention::Failed;
+            } else if snap.state == P2pTransferState::Done
+                && prev_state != Some(P2pTransferState::Done)
+                && self.attention == Attention::None
+            {
+                self.attention = Attention::Done;
+            }
+        }
+        match at {
+            Some(i) => {
+                if self.p2p[i] == snap {
+                    return false;
+                }
+                self.p2p[i] = snap;
+            }
+            None => {
+                match snap.direction {
+                    P2pTransferDirection::Receive => self.activity_downloads = Some(now),
+                    P2pTransferDirection::Send => self.activity_uploads = Some(now),
+                }
+                self.p2p.insert(0, snap);
+            }
+        }
+        cx.notify();
+        is_new_offer
+    }
+
+    pub fn remove_p2p(&mut self, transfer_id: &str, cx: &mut Context<Self>) {
+        let before = self.p2p.len();
+        self.p2p.retain(|p| p.transfer_id != transfer_id);
+        if self.p2p.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_p2p_for_logout(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if !self.p2p.is_empty() {
+            self.p2p.clear();
+            changed = true;
+        }
+        if self.p2p_privacy != P2pPrivacySettings::default() {
+            self.p2p_privacy = P2pPrivacySettings::default();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Connect the app's download manager: seed the list and follow its events. Returns
@@ -579,9 +710,38 @@ impl Transfers {
         for d in &self.downloads {
             sum.add(d.state == DownloadState::Active, d.state == DownloadState::Paused, d.received_bytes, d.total_bytes);
         }
+        for p in &self.p2p {
+            if p.direction == P2pTransferDirection::Receive {
+                sum.add(
+                    matches!(
+                        p.state,
+                        P2pTransferState::Active | P2pTransferState::Connecting | P2pTransferState::Reconnecting
+                    ),
+                    p.state == P2pTransferState::Paused,
+                    p.transferred_bytes,
+                    p.total_bytes,
+                );
+            }
+        }
         let downloads_running = sum.active + sum.paused;
         for u in &self.uploads {
             sum.add(u.state == UploadState::Uploading, u.state == UploadState::Paused, u.transferred_bytes, u.total_bytes);
+        }
+        for p in &self.p2p {
+            if p.direction == P2pTransferDirection::Send {
+                sum.add(
+                    matches!(
+                        p.state,
+                        P2pTransferState::Preparing
+                            | P2pTransferState::Connecting
+                            | P2pTransferState::Active
+                            | P2pTransferState::Reconnecting
+                    ),
+                    p.state == P2pTransferState::Paused,
+                    p.transferred_bytes,
+                    p.total_bytes,
+                );
+            }
         }
         let Sum { active, paused, done, total } = sum;
         let running = active + paused;
@@ -804,5 +964,62 @@ mod tests {
         assert!(is_risky_file("setup.EXE"));
         assert!(!is_risky_file("photo.png"));
         assert!(!is_risky_file("noext"));
+    }
+
+    #[gpui::test]
+    fn p2p_transfers_feed_attention_progress_and_quit_guard(cx: &mut TestAppContext) {
+        let t = cx.new(|_| Transfers::default());
+        let offer = P2pTransferSnapshot {
+            transfer_id: "p2p-1".into(),
+            direction: P2pTransferDirection::Receive,
+            state: P2pTransferState::Offered,
+            peer_uid: 42,
+            peer_name: "alice".into(),
+            display_name: "modpack.zip".into(),
+            is_folder: false,
+            file_count: 1,
+            total_bytes: 1_000_000,
+            transferred_bytes: 0,
+            speed_bps: 0.0,
+            eta_s: -1,
+            verified: true,
+            path_kind: None,
+            dest_path: None,
+            preview_items: Vec::new(),
+            error: None,
+            started_at: 100,
+            finished_at: None,
+            paused_by_peer: false,
+            retry_attempt: 0,
+            max_retries: 3,
+            resumable: false,
+        };
+        let is_new = t.update(cx, |t, cx| t.upsert_p2p(offer.clone(), cx));
+        assert!(is_new);
+        t.read_with(cx, |t, _| {
+            assert_eq!(t.pending_p2p_offers(), 1);
+            assert_eq!(t.attention, Attention::Done);
+            assert_eq!(t.uploads_in_flight(), 0);
+        });
+
+        let mut upload = offer.clone();
+        upload.transfer_id = "p2p-2".into();
+        upload.direction = P2pTransferDirection::Send;
+        upload.state = P2pTransferState::Active;
+        upload.transferred_bytes = 500_000;
+        t.update(cx, |t, cx| t.upsert_p2p(upload, cx));
+        t.read_with(cx, |t, _| {
+            let p = t.progress();
+            assert_eq!(p.active, 1);
+            assert_eq!(p.uploads, 1);
+            assert_eq!(p.fraction, Some(0.5));
+            assert_eq!(t.uploads_in_flight(), 1);
+        });
+
+        t.update(cx, |t, cx| t.clear_p2p_for_logout(cx));
+        t.read_with(cx, |t, _| {
+            assert!(t.p2p().is_empty());
+            assert_eq!(t.uploads_in_flight(), 0);
+        });
     }
 }

@@ -1087,12 +1087,17 @@ pub fn send_button(enabled: bool, held: bool, dm: bool, cx: &App) -> Stateful<Di
 }
 
 /// The drop overlay over the card while a file is dragged directly over it.
-pub fn drop_overlay(channel_name: &str, cx: &App) -> AnyElement {
+pub fn drop_overlay(target_name: &str, is_dm: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let accent = theme.color_accent;
     let soft = theme.color_accent_soft;
     let top = Hsla { a: soft.a * 0.72, ..soft };
     let bottom = Hsla { a: soft.a * 0.36, ..soft };
+    let label = if is_dm {
+        format!("Drop to send to @{target_name} (P2P)")
+    } else {
+        format!("Drop to upload to #{target_name}")
+    };
     div()
         .absolute()
         .inset_0()
@@ -1120,7 +1125,7 @@ pub fn drop_overlay(channel_name: &str, cx: &App) -> AnyElement {
                 .bg(accent),
         )
         .child(Icon::new(IconName::ComposerUpload).size(px(20.)).color(theme.color_accent_bright))
-        .child(Label::new(format!("Drop to upload to #{channel_name}")).size(13.).weight(600.).color(theme.color_accent_bright).nowrap())
+        .child(Label::new(label).size(13.).weight(600.).color(theme.color_accent_bright).nowrap())
         .into_any_element()
 }
 

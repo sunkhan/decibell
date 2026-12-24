@@ -165,6 +165,21 @@ pub struct LocalKeyPair {
     pub public: [u8; PUBLIC_KEY_LEN],
 }
 
+impl LocalKeyPair {
+    /// Perform an X25519 Diffie-Hellman agreement with `peer` and invoke `kdf`
+    /// on the shared secret, consuming the ephemeral key.
+    pub fn agree_with<F, R, E>(
+        self,
+        peer: &agreement::UnparsedPublicKey<&[u8]>,
+        kdf: F,
+    ) -> Result<Result<R, E>, ring::error::Unspecified>
+    where
+        F: FnOnce(&[u8]) -> Result<R, E>,
+    {
+        agreement::agree_ephemeral(self.secret, peer, kdf)
+    }
+}
+
 pub fn generate() -> Result<LocalKeyPair, String> {
     let rng = rand::SystemRandom::new();
     let secret = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)

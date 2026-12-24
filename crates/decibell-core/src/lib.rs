@@ -24,6 +24,7 @@ pub mod events;
 pub mod hotkeys;
 pub mod media;
 pub mod net;
+pub mod p2p_transfer;
 pub mod plugin_sideband;
 pub mod presence;
 pub mod remote_input;

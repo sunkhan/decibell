@@ -208,6 +208,9 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::SoundboardPlayRejected(_)
         | E::SoundboardUserPlaying(_)
         | E::StreamAnnotation(_)
-        | E::StreamAnnotationPolicy(_) => {}
+        | E::StreamAnnotationPolicy(_)
+        | E::P2pTransferUpdate(_)
+        | E::P2pTransferRemoved(_)
+        | E::P2pTransferSettingsUpdated(_) => {}
     }
 }

@@ -1303,6 +1303,103 @@ pub async fn verify_peer_call_key(
     }
 }
 
+/// Sign our ephemeral P2P file transfer public key with the current identity.
+/// Returns `None` when encryption isn't set up on this device.
+pub async fn sign_own_p2p_transfer_key(
+    state: &Arc<Mutex<AppState>>,
+    transfer_id: &str,
+    resume_epoch: u32,
+    to_uid: i64,
+    to: &str,
+    pub_key: &[u8],
+) -> Option<(Vec<u8>, u32)> {
+    if state.lock().await.e2ee.status != Status::Ready {
+        return None;
+    }
+    let to_uid = match resolve_uid(state, to_uid, to).await {
+        Ok(u) if u > 0 => u,
+        _ => return None,
+    };
+    let s = state.lock().await;
+    let id = s.e2ee.store.as_ref()?.current()?;
+    match crate::p2p_transfer::crypto::sign_ephemeral(id, transfer_id, resume_epoch, s.uid, to_uid, pub_key) {
+        Ok(sig) => Some((sig.to_vec(), id.key_id)),
+        Err(e) => {
+            log::warn!("[e2ee] p2p transfer key signing failed: {e}");
+            None
+        }
+    }
+}
+
+/// Verify the peer's Ed25519 signature over their ephemeral P2P transfer key
+/// against their TOFU-pinned current identity (fail-closed when keyed/pinned).
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_peer_p2p_transfer_key(
+    state: &Arc<Mutex<AppState>>,
+    peer_uid: i64,
+    peer: &str,
+    transfer_id: &str,
+    resume_epoch: u32,
+    peer_pub: &[u8],
+    sig: &[u8],
+    key_id: u32,
+) -> CallKeyAuth {
+    let me = state.lock().await.uid;
+    if me <= 0 {
+        return CallKeyAuth::Unverified;
+    }
+    let peer_uid = match resolve_uid(state, peer_uid, peer).await {
+        Ok(u) if u > 0 => u,
+        Ok(_) => return CallKeyAuth::Rejected("their account couldn't be found".into()),
+        Err(e) => return CallKeyAuth::Rejected(format!("couldn't look up their account ({e})")),
+    };
+    let current = match resolve_peer_current(state, peer_uid, peer).await {
+        Ok(c) => c,
+        Err(e) => return CallKeyAuth::Rejected(format!("couldn't look up their encryption keys ({e})")),
+    };
+    let Some(current) = current else {
+        if !sig.is_empty() {
+            return CallKeyAuth::Rejected("the transfer is signed but the server reports no keys".into());
+        }
+        let pinned = {
+            let s = state.lock().await;
+            s.e2ee.store.as_ref().map(|st| st.is_pinned(peer_uid)).unwrap_or(false)
+        };
+        if pinned {
+            return CallKeyAuth::Rejected("their encryption keys are missing from the server".into());
+        }
+        return CallKeyAuth::Unverified;
+    };
+    if sig.is_empty() || key_id == 0 {
+        return CallKeyAuth::Rejected("they have encryption keys but this transfer isn't signed".into());
+    }
+    let bundle = if key_id == current.key_id {
+        current.clone()
+    } else {
+        match fetch_bundle(state, peer_uid, key_id).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return CallKeyAuth::Rejected("the signing key isn't on the server".into()),
+            Err(e) => return CallKeyAuth::Rejected(format!("couldn't look up the signing key ({e})")),
+        }
+    };
+    if bundle.sign_pub != current.sign_pub {
+        return CallKeyAuth::Rejected("the transfer was signed with a previous identity".into());
+    }
+    if crate::p2p_transfer::crypto::verify_ephemeral(
+        &bundle.sign_pub,
+        transfer_id,
+        resume_epoch,
+        peer_uid,
+        me,
+        peer_pub,
+        sig,
+    ) {
+        CallKeyAuth::Verified
+    } else {
+        CallKeyAuth::Rejected("the transfer signature is invalid".into())
+    }
+}
+
 // ── The DM crypto worker ────────────────────────────────────────────
 
 pub enum DmJob {

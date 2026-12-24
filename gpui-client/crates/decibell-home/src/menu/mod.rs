@@ -676,6 +676,50 @@ pub(crate) fn register_own_sections(cx: &mut App) {
                             })
                             .into_any_element(),
                     );
+                    if decibell_common::presence_of(uid, false, cx).is_online() {
+                        let file_name = target.name.clone();
+                        rows.push(
+                            menu_row("menu-send-p2p-file", "Send file…", cx)
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    close_user_menu(cx);
+                                    let name = file_name.clone();
+                                    let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: true,
+                                        prompt: Some("Select files to send via P2P".into()),
+                                        filters: Vec::new(),
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        let Ok(Ok(Some(paths))) = picked.await else { return };
+                                        let _ = cx.update(|cx| actions::p2p_transfer::send_files(uid, name, paths, cx));
+                                    })
+                                    .detach();
+                                })
+                                .into_any_element(),
+                        );
+                        let folder_name = target.name.clone();
+                        rows.push(
+                            menu_row("menu-send-p2p-folder", "Send folder…", cx)
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    close_user_menu(cx);
+                                    let name = folder_name.clone();
+                                    let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Select folder to send via P2P".into()),
+                                        filters: Vec::new(),
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        let Ok(Ok(Some(paths))) = picked.await else { return };
+                                        let _ = cx.update(|cx| actions::p2p_transfer::send_files(uid, name, paths, cx));
+                                    })
+                                    .detach();
+                                })
+                                .into_any_element(),
+                        );
+                    }
                 }
                 vec![MenuSection::new(Above::Rule, menu_section().children(rows))]
             }),

@@ -1055,7 +1055,10 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // `soundboard_deleted`, `soundboard_action_responded`, `soundboard_config_updated`,
     // `soundboard_config_update_responded`, `soundboard_play_event`, `soundboard_play_rejected`,
     // `soundboard_user_playing`).
-    assert_eq!(CoreEvent::NAMES.len(), 126);
+    // 128: +2 stream annotations (`stream_annotation`, `stream_annotation_policy`).
+    // 131: +3 direct P2P file transfers (`p2p_transfer_update`, `p2p_transfer_removed`,
+    // `p2p_transfer_settings_updated`).
+    assert_eq!(CoreEvent::NAMES.len(), 131);
 }
 
 #[gpui::test]

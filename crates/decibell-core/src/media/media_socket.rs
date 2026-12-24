@@ -309,6 +309,10 @@ impl MediaSocket {
         self.inner.set_read_timeout(d)
     }
 
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.inner.set_nonblocking(nonblocking)
+    }
+
     /// The OS socket, for the receive loops' readiness wait (`udp_recv::wait`).
     pub(crate) fn raw_socket(&self) -> &UdpSocket {
         &self.inner

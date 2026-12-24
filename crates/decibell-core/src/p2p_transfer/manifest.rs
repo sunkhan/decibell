@@ -1,0 +1,459 @@
+//! Batch manifest scanning, strict path sanitization, unique destination
+//! allocation, and prefix SHA-256 hashing for Direct P2P file transfers.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Maximum files allowed in one P2P batch to guard receiver memory / inode exhaustion.
+pub const MAX_BATCH_ITEMS: usize = 100_000;
+/// Maximum serialized manifest JSON size (16 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum preview items sent in OFFER over central.
+pub const MAX_OFFER_PREVIEW_ITEMS: usize = 8;
+
+/// One entry inside an encrypted P2P batch manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestItem {
+    pub index: u32,
+    /// Strictly sanitized POSIX-style relative path (e.g. `"video.mp4"` or `"modpack/mods/a.jar"`).
+    pub rel_path: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+/// Complete manifest sent encrypted inside the P2P tunnel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchManifest {
+    pub display_name: String,
+    pub is_folder: bool,
+    pub file_count: u32,
+    pub total_bytes: u64,
+    pub items: Vec<ManifestItem>,
+}
+
+/// Local sender-side batch: the wire manifest plus the local filesystem path for each item.
+#[derive(Clone, Debug)]
+pub struct LocalBatch {
+    pub manifest: BatchManifest,
+    /// Parallel to `manifest.items` (indexed by `item.index`).
+    pub source_paths: Vec<PathBuf>,
+}
+
+/// Windows reserved device basenames (case-insensitive, with or without extension).
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Sanitize a single filename or path segment for safe writing on Linux, Windows, and macOS.
+pub fn sanitize_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+        {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_end_matches(['.', ' ']).to_string();
+    let mut name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".to_string()
+    } else {
+        trimmed
+    };
+    // Cap segment byte length to 200 bytes cleanly on char boundaries.
+    if name.len() > 200 {
+        let mut end = 200;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+        name = name.trim_end_matches(['.', ' ']).to_string();
+        if name.is_empty() {
+            name = "file".to_string();
+        }
+    }
+    let stem_upper = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if WINDOWS_RESERVED.contains(&stem_upper.as_str()) {
+        name = format!("_{name}");
+    }
+    name
+}
+
+/// Validate and normalize an untrusted relative path received from a remote peer.
+/// Rejects empty paths, absolute paths, `..`, `.`, drive prefixes, NUL/control characters,
+/// or backslashes masquerading as traversal, and returns a clean relative `PathBuf` + POSIX string.
+pub fn sanitize_remote_rel_path(raw: &str) -> Result<(String, PathBuf), String> {
+    if raw.is_empty() || raw.len() > 1024 {
+        return Err("invalid relative path length".into());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\0') {
+        return Err("absolute or NUL path rejected".into());
+    }
+    let mut clean_parts = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("unsafe path component in '{raw}'"));
+        }
+        // Reject Windows drive-letter prefixes like "C:"
+        if part.len() >= 2 && part.as_bytes()[1] == b':' {
+            return Err(format!("drive prefix rejected in '{raw}'"));
+        }
+        let seg = sanitize_segment(part);
+        clean_parts.push(seg);
+    }
+    if clean_parts.is_empty() || clean_parts.len() > 64 {
+        return Err("path depth out of bounds".into());
+    }
+    let mut pb = PathBuf::new();
+    for p in &clean_parts {
+        pb.push(p);
+    }
+    // Paranoia check using std::path::Path components.
+    for comp in pb.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("non-normal path component".into());
+        }
+    }
+    Ok((clean_parts.join("/"), pb))
+}
+
+/// Scan one or more local file/folder paths into a `LocalBatch`.
+/// Symlinks are skipped so a malicious or accidental symlink loop cannot pull
+/// unintended files outside the selected tree.
+pub fn scan_local_paths(paths: &[PathBuf]) -> Result<LocalBatch, String> {
+    if paths.is_empty() {
+        return Err("No files selected".into());
+    }
+
+    let mut items: Vec<ManifestItem> = Vec::new();
+    let mut source_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_rel: HashSet<String> = HashSet::new();
+    let mut file_count: u32 = 0;
+    let mut total_bytes: u64 = 0;
+
+    let single_input = paths.len() == 1;
+    let first_meta = fs::symlink_metadata(&paths[0])
+        .map_err(|e| format!("Cannot read '{}': {e}", paths[0].display()))?;
+    let is_folder = !single_input || first_meta.is_dir();
+
+    let display_name = if single_input {
+        paths[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_segment)
+            .unwrap_or_else(|| "transfer".into())
+    } else {
+        let first_name = paths[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_segment)
+            .unwrap_or_else(|| "files".into());
+        format!("{first_name} (+{} more)", paths.len() - 1)
+    };
+
+    for input in paths {
+        let meta = fs::symlink_metadata(input)
+            .map_err(|e| format!("Cannot read '{}': {e}", input.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let base_name = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_segment)
+            .unwrap_or_else(|| "file".into());
+
+        if meta.is_file() {
+            let rel = unique_rel(&base_name, &mut seen_rel);
+            let size = meta.len();
+            let idx = u32::try_from(items.len()).map_err(|_| "Too many files".to_string())?;
+            items.push(ManifestItem { index: idx, rel_path: rel, size_bytes: size, is_dir: false });
+            source_paths.push(input.clone());
+            file_count = file_count.saturating_add(1);
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "Total batch size overflows u64".to_string())?;
+        } else if meta.is_dir() {
+            // If sending a single folder, paths inside are relative to that folder's root
+            // (receiver places them inside a folder named `display_name`).
+            // If sending multiple inputs including folders, prefix with the folder name.
+            let prefix = if single_input { String::new() } else { base_name };
+            walk_dir(
+                input,
+                &prefix,
+                &mut items,
+                &mut source_paths,
+                &mut seen_rel,
+                &mut file_count,
+                &mut total_bytes,
+                0,
+            )?;
+        }
+    }
+
+    if file_count == 0 {
+        return Err("Selected folder contains no files".into());
+    }
+
+    Ok(LocalBatch {
+        manifest: BatchManifest {
+            display_name,
+            is_folder,
+            file_count,
+            total_bytes,
+            items,
+        },
+        source_paths,
+    })
+}
+
+fn unique_rel(candidate: &str, seen: &mut HashSet<String>) -> String {
+    if seen.insert(candidate.to_string()) {
+        return candidate.to_string();
+    }
+    let path = Path::new(candidate);
+    let parent = path.parent().and_then(|p| p.to_str()).unwrap_or("");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 1..100_000u32 {
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let full = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+        if seen.insert(full.clone()) {
+            return full;
+        }
+    }
+    format!("{candidate}_dup")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    items: &mut Vec<ManifestItem>,
+    source_paths: &mut Vec<PathBuf>,
+    seen_rel: &mut HashSet<String>,
+    file_count: &mut u32,
+    total_bytes: &mut u64,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 48 {
+        return Err("Folder nesting exceeds maximum depth (48)".into());
+    }
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+        .map_err(|e| format!("Cannot read directory '{}': {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut had_child = false;
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let seg = entry
+            .file_name()
+            .to_str()
+            .map(sanitize_segment)
+            .unwrap_or_else(|| "item".into());
+        let rel = if rel_prefix.is_empty() {
+            seg
+        } else {
+            format!("{rel_prefix}/{seg}")
+        };
+        if meta.is_file() {
+            if items.len() >= MAX_BATCH_ITEMS {
+                return Err(format!("Batch exceeds maximum of {MAX_BATCH_ITEMS} items"));
+            }
+            let rel = unique_rel(&rel, seen_rel);
+            let size = meta.len();
+            let idx = u32::try_from(items.len()).map_err(|_| "Too many items".to_string())?;
+            items.push(ManifestItem { index: idx, rel_path: rel, size_bytes: size, is_dir: false });
+            source_paths.push(path);
+            *file_count = file_count.saturating_add(1);
+            *total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "Total batch size overflows u64".to_string())?;
+            had_child = true;
+        } else if meta.is_dir() {
+            had_child = true;
+            walk_dir(&path, &rel, items, source_paths, seen_rel, file_count, total_bytes, depth + 1)?;
+        }
+    }
+    if !had_child && !rel_prefix.is_empty() && items.len() < MAX_BATCH_ITEMS {
+        let rel = unique_rel(rel_prefix, seen_rel);
+        let idx = u32::try_from(items.len()).map_err(|_| "Too many items".to_string())?;
+        items.push(ManifestItem { index: idx, rel_path: rel, size_bytes: 0, is_dir: true });
+        source_paths.push(dir.to_path_buf());
+    }
+    Ok(())
+}
+
+/// Validate a remote manifest received over the E2EE tunnel against the
+/// summary the user originally approved in the `OFFER`.
+pub fn validate_remote_manifest(
+    manifest: &BatchManifest,
+    expected_file_count: u32,
+    expected_total_bytes: u64,
+) -> Result<Vec<PathBuf>, String> {
+    if manifest.items.is_empty() || manifest.items.len() > MAX_BATCH_ITEMS {
+        return Err("Manifest item count out of bounds".into());
+    }
+    let mut actual_files: u32 = 0;
+    let mut actual_bytes: u64 = 0;
+    let mut seen = HashSet::with_capacity(manifest.items.len());
+    let mut rel_paths = Vec::with_capacity(manifest.items.len());
+
+    for (i, item) in manifest.items.iter().enumerate() {
+        if item.index as usize != i {
+            return Err("Manifest indices out of order".into());
+        }
+        let (norm, pb) = sanitize_remote_rel_path(&item.rel_path)?;
+        if !seen.insert(norm) {
+            return Err("Duplicate relative path in manifest".into());
+        }
+        if !item.is_dir {
+            actual_files = actual_files.saturating_add(1);
+            actual_bytes = actual_bytes
+                .checked_add(item.size_bytes)
+                .ok_or_else(|| "Manifest byte sum overflow".to_string())?;
+        }
+        rel_paths.push(pb);
+    }
+
+    if actual_files != expected_file_count {
+        return Err(format!(
+            "Manifest file count mismatch (offered {expected_file_count}, got {actual_files})"
+        ));
+    }
+    if actual_bytes != expected_total_bytes {
+        return Err(format!(
+            "Manifest total size mismatch (offered {expected_total_bytes}, got {actual_bytes})"
+        ));
+    }
+    Ok(rel_paths)
+}
+
+/// Reserve a non-colliding path inside `dir` for a file or folder named `raw_name`.
+pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf {
+    let clean = sanitize_segment(raw_name);
+    let candidate = dir.join(&clean);
+    let part = with_part(&candidate);
+    if !candidate.exists() && !part.exists() {
+        return candidate;
+    }
+    let (stem, ext) = if is_folder {
+        (clean.as_str(), None)
+    } else {
+        match clean.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (clean.as_str(), None),
+        }
+    };
+    for n in 1..100_000u32 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let p = dir.join(&name);
+        if !p.exists() && !with_part(&p).exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{clean}_p2p"))
+}
+
+/// Temporary `.part` path alongside a target file path.
+pub fn with_part(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// Compute the SHA-256 of the first `len` bytes of `path`.
+pub fn hash_file_prefix(path: &Path, len: u64) -> io::Result<[u8; 32]> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file shorter than requested prefix length",
+            ));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_and_absolute_paths() {
+        assert!(sanitize_remote_rel_path("../secret.txt").is_err());
+        assert!(sanitize_remote_rel_path("a/../../b").is_err());
+        assert!(sanitize_remote_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_remote_rel_path("\\Windows\\System32").is_err());
+        assert!(sanitize_remote_rel_path("C:/Users/x").is_err());
+        assert!(sanitize_remote_rel_path("a/./b").is_err());
+        assert!(sanitize_remote_rel_path("").is_err());
+        let (norm, pb) = sanitize_remote_rel_path("modpack/mods/cool.jar").unwrap();
+        assert_eq!(norm, "modpack/mods/cool.jar");
+        assert_eq!(pb, PathBuf::from("modpack").join("mods").join("cool.jar"));
+    }
+
+    #[test]
+    fn sanitizes_windows_reserved_names() {
+        assert_eq!(sanitize_segment("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_segment("nul"), "_nul");
+        assert_eq!(sanitize_segment("file:name?.mp4"), "file_name_.mp4");
+    }
+
+    #[test]
+    fn scans_folder_and_validates_manifest() {
+        let tmp = std::env::temp_dir().join(format!("decibell_p2p_manifest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("a.txt"), b"hello").unwrap();
+        fs::write(tmp.join("sub").join("b.bin"), b"0123456789").unwrap();
+
+        let batch = scan_local_paths(std::slice::from_ref(&tmp)).unwrap();
+        assert!(batch.manifest.is_folder);
+        assert_eq!(batch.manifest.file_count, 2);
+        assert_eq!(batch.manifest.total_bytes, 15);
+        assert_eq!(batch.manifest.items.len(), 2);
+
+        let paths = validate_remote_manifest(&batch.manifest, 2, 15).unwrap();
+        assert_eq!(paths.len(), 2);
+        // Bait-and-switch size mismatch rejected.
+        assert!(validate_remote_manifest(&batch.manifest, 2, 14).is_err());
+        assert!(validate_remote_manifest(&batch.manifest, 1, 15).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

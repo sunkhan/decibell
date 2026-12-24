@@ -466,6 +466,13 @@ impl CentralClient {
                                 Some(&resp.jwt_token),
                             ));
                         }
+                        resend.push(build_packet(
+                            packet::Type::P2pTransferSettingsReq,
+                            packet::Payload::P2pTransferSettingsReq(
+                                crate::net::proto::P2pTransferSettingsRequest {},
+                            ),
+                            Some(&resp.jwt_token),
+                        ));
                         let mut replayed_activities = Vec::new();
                         if resp.presence_statuses {
                             let activities = crate::presence::current_activities();
@@ -1153,6 +1160,43 @@ impl CentralClient {
                         pub_key_sig,
                         key_id: sig.key_id,
                     });
+                }
+                Some(packet::Payload::P2pTransferSignal(sig)) => {
+                    crate::p2p_transfer::handle_central_signal(sig);
+                }
+                Some(packet::Payload::P2pTransferSettingsRes(res)) => {
+                    let payload = crate::p2p_transfer::P2pTransferSettingsPayload {
+                        enabled: res.enabled,
+                        policy: crate::p2p_transfer::P2pTransferPolicy::from_proto(res.policy),
+                        whitelist: res
+                            .whitelist
+                            .into_iter()
+                            .map(|w| crate::p2p_transfer::P2pWhitelistEntry {
+                                uid: w.uid,
+                                username: w.username,
+                            })
+                            .collect(),
+                        error: None,
+                    };
+                    crate::state::shared().lock().await.p2p_transfers.privacy_enabled = payload.enabled;
+                    events::emit_p2p_transfer_settings_updated(payload);
+                }
+                Some(packet::Payload::P2pTransferSettingsUpdated(u)) => {
+                    let payload = crate::p2p_transfer::P2pTransferSettingsPayload {
+                        enabled: u.enabled,
+                        policy: crate::p2p_transfer::P2pTransferPolicy::from_proto(u.policy),
+                        whitelist: u
+                            .whitelist
+                            .into_iter()
+                            .map(|w| crate::p2p_transfer::P2pWhitelistEntry {
+                                uid: w.uid,
+                                username: w.username,
+                            })
+                            .collect(),
+                        error: (!u.success && !u.error.is_empty()).then_some(u.error),
+                    };
+                    crate::state::shared().lock().await.p2p_transfers.privacy_enabled = payload.enabled;
+                    events::emit_p2p_transfer_settings_updated(payload);
                 }
                 Some(packet::Payload::ServerPictureChanged(b)) => {
                     events::emit_server_picture_changed(

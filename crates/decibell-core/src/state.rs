@@ -224,6 +224,8 @@ pub struct AppState {
     /// (server_id, thread_id) -> parent_channel_id so threads inside E2EE text
     /// channels inherit their parent channel's epoch keys seamlessly.
     pub thread_parents: HashMap<(String, String), String>,
+    /// Direct P2P unlimited file transfers (zero threads/sockets at rest).
+    pub p2p_transfers: crate::p2p_transfer::P2pTransferManager,
 }
 
 impl Default for AppState {
@@ -278,6 +280,7 @@ impl Default for AppState {
             channel_crypto_tx: HashMap::new(),
             channel_key_loads: HashMap::new(),
             thread_parents: HashMap::new(),
+            p2p_transfers: Default::default(),
         }
     }
 }
