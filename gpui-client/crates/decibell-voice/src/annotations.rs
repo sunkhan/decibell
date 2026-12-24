@@ -5,20 +5,21 @@
 //! Zero idle cost: when no laser trail or non-pinned fading item exists on the
 //! active board, zero animation frames are requested.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use decibell_common::{display_name, user_name};
 use decibell_model::live::voice::annotations::{
-    AnnotationItem, AnnotationMsg, AnnotationShape, AnnotationTool, LASER_TTL, MAX_STROKE_POINTS,
-    MAX_TEXT_BYTES, PALETTE_LEN, StrokeKind,
+    AnnotationItem, AnnotationMsg, AnnotationShape, AnnotationTool, LASER_HOLD_TIMEOUT, LASER_TTL,
+    MAX_STROKE_POINTS, MAX_TEXT_BYTES, PALETTE_LEN, StrokeKind,
 };
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ClickEvent, Corners, Edges, Hsla, KeyDownEvent,
-    MouseButton, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, hsla, point,
-    prelude::*, px, quad, size, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, Corners, DispatchPhase, Edges, Hsla,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    SharedString, Window, canvas, div, hsla, point, prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::scrim::{self, black, white};
@@ -29,8 +30,12 @@ const TOOLBAR_TRANSITION: Transition =
     Transition::new(200, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 /// Outbound throttling interval (~30 Hz) for laser moves and live stroke updates.
 const SEND_INTERVAL: Duration = Duration::from_millis(33);
+/// Local laser sampling interval (~80 Hz) so 1000 Hz gaming mice don't overflow the trail buffer.
+const LOCAL_LASER_INTERVAL: Duration = Duration::from_millis(12);
+/// Minimum normalized frame distance between consecutive local laser samples.
+const MIN_LASER_STEP_SQ: f32 = 0.0025 * 0.0025;
 /// Minimum normalized frame distance between consecutive freehand pen samples.
-const MIN_PEN_STEP_SQ: f32 = 0.004 * 0.004;
+const MIN_PEN_STEP_SQ: f32 = 0.003 * 0.003;
 
 /// 5 vivid high-contrast swatch colors (Cyan, Coral, Amber, Emerald, Violet)
 /// tuned to pop cleanly over both dark IDEs and light documents.
@@ -104,6 +109,7 @@ pub struct TextDraft {
 pub struct AnnotationController {
     laser_down: bool,
     last_laser_sent: Option<Instant>,
+    last_laser_local: Option<(f32, f32, Instant)>,
     stroke: Option<ActiveStroke>,
     text_draft: Option<TextDraft>,
     space_held: bool,
@@ -136,11 +142,54 @@ impl AnnotationController {
         self.text_draft.as_ref()
     }
 
+    /// Invisible 0×0 window-level capture guard mounted while Annotate mode is
+    /// active (`active == true`). Captures `MouseMoveEvent` and `MouseUpEvent`
+    /// at `DispatchPhase::Capture` across the whole window as soon as LMB is
+    /// pressed (zero first-frame lag before the next repaint), so holding LMB
+    /// stays continuous over HUD overlays or past the video edges and never
+    /// sticks on release.
+    pub fn drag_guard(
+        &self,
+        active: bool,
+        on_move: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+        on_up: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Option<AnyElement> {
+        let dragging = self.is_dragging();
+        (active || dragging).then(|| {
+            let on_move = Rc::new(on_move);
+            let on_up = Rc::new(on_up);
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if dragging {
+                        window.set_window_cursor_style(gpui::CursorStyle::Crosshair);
+                    }
+                    let on_move = on_move.clone();
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            on_move(e.position, window, cx);
+                        }
+                    });
+                    let on_up = on_up.clone();
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                            on_up(window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+            .into_any_element()
+        })
+    }
+
     /// Cleanly abort any in-progress laser, drag, or text callout (e.g., on
     /// permission revocation, Takeover engagement, or closing annotation mode).
     pub fn cancel_active(&mut self, stream_owner: Option<Uid>, cx: &mut App) {
         if self.laser_down {
             self.laser_down = false;
+            self.last_laser_local = None;
             if let Some(owner) = stream_owner {
                 self.finish_laser(owner, cx);
             }
@@ -195,6 +244,7 @@ impl AnnotationController {
             AnnotationTool::Laser => {
                 self.laser_down = true;
                 self.last_laser_sent = Some(now);
+                self.last_laser_local = Some((u, v, now));
                 let msg = AnnotationMsg::LaserMove { u, v, color };
                 model.live.voice.annotations.update(cx, |a, cx| {
                     a.apply(stream_owner, me, &msg, now, focused, cx);
@@ -256,7 +306,7 @@ impl AnnotationController {
         if !self.laser_down && self.stroke.is_none() {
             return false;
         }
-        let Some((u, v)) = zoom.pointer_to_frame(pos, bounds, picture) else {
+        let Some((u, v)) = zoom.pointer_to_frame_clamped(pos, bounds, picture) else {
             return true;
         };
         let now = Instant::now();
@@ -266,10 +316,19 @@ impl AnnotationController {
 
         if self.laser_down {
             let color = model.live.voice.annotations.read(cx).active_color(me);
-            let msg = AnnotationMsg::LaserMove { u, v, color };
-            model.live.voice.annotations.update(cx, |a, cx| {
-                a.apply(stream_owner, me, &msg, now, focused, cx);
+            let local_due = self.last_laser_local.is_none_or(|(lu, lv, lt)| {
+                let dx = u - lu;
+                let dy = v - lv;
+                dx * dx + dy * dy >= MIN_LASER_STEP_SQ
+                    || now.saturating_duration_since(lt) >= LOCAL_LASER_INTERVAL
             });
+            let msg = AnnotationMsg::LaserMove { u, v, color };
+            if local_due {
+                self.last_laser_local = Some((u, v, now));
+                model.live.voice.annotations.update(cx, |a, cx| {
+                    a.apply(stream_owner, me, &msg, now, focused, cx);
+                });
+            }
             let due = self
                 .last_laser_sent
                 .is_none_or(|t| now.saturating_duration_since(t) >= SEND_INTERVAL);
@@ -277,18 +336,41 @@ impl AnnotationController {
                 self.last_laser_sent = Some(now);
                 actions::annotations::send_annotation(stream_owner, &msg, cx);
             }
-            return true;
+            return local_due;
         }
 
         if let Some(stroke) = self.stroke.as_mut() {
+            let mut rolled_over = false;
             let changed = match stroke.kind {
                 StrokeKind::Pen => {
                     let last = stroke.points.last().copied().unwrap_or((u, v));
                     let dx = u - last.0;
                     let dy = v - last.1;
-                    if dx * dx + dy * dy >= MIN_PEN_STEP_SQ && stroke.points.len() < MAX_STROKE_POINTS
-                    {
-                        stroke.points.push((u, v));
+                    if dx * dx + dy * dy >= MIN_PEN_STEP_SQ {
+                        if stroke.points.len() >= MAX_STROKE_POINTS {
+                            // Seamlessly finalize the current 256-point segment and
+                            // continue into a fresh connected segment so continuous
+                            // freehand strokes never hit a hard length cap.
+                            let done_msg = AnnotationMsg::StrokeUpdate {
+                                id: stroke.id,
+                                kind: stroke.kind,
+                                pinned: stroke.pinned,
+                                finished: true,
+                                color: stroke.color,
+                                points: stroke.points.clone(),
+                            };
+                            let next_id = model.live.voice.annotations.update(cx, |a, cx| {
+                                a.apply(stream_owner, me, &done_msg, now, focused, cx);
+                                a.alloc_id()
+                            });
+                            actions::annotations::send_annotation(stream_owner, &done_msg, cx);
+                            stroke.id = next_id;
+                            stroke.points = vec![last, (u, v)];
+                            stroke.last_sent = now;
+                            rolled_over = true;
+                        } else {
+                            stroke.points.push((u, v));
+                        }
                         true
                     } else {
                         false
@@ -315,12 +397,12 @@ impl AnnotationController {
                 model.live.voice.annotations.update(cx, |a, cx| {
                     a.apply(stream_owner, me, &msg, now, focused, cx);
                 });
-                if now.saturating_duration_since(stroke.last_sent) >= SEND_INTERVAL {
+                if rolled_over || now.saturating_duration_since(stroke.last_sent) >= SEND_INTERVAL {
                     stroke.last_sent = now;
                     actions::annotations::send_annotation(stream_owner, &msg, cx);
                 }
             }
-            return true;
+            return changed;
         }
         false
     }
@@ -329,6 +411,7 @@ impl AnnotationController {
     pub fn on_mouse_up(&mut self, stream_owner: Uid, cx: &mut App) -> bool {
         if self.laser_down {
             self.laser_down = false;
+            self.last_laser_local = None;
             self.finish_laser(stream_owner, cx);
             return true;
         }
@@ -604,12 +687,20 @@ fn render_annotation_canvas(
                     .lasers
                     .iter()
                     .filter_map(|(&uid, trail)| {
+                        let holding = trail.ended_at.is_none();
+                        let last_idx = trail.points.len().saturating_sub(1);
                         let pts: Vec<(f32, f32, f32)> = trail
                             .points
                             .iter()
-                            .filter_map(|&(u, v, ts)| {
-                                let age = now.saturating_duration_since(ts).as_secs_f32();
+                            .enumerate()
+                            .filter_map(|(idx, &(u, v, ts))| {
+                                let elapsed = now.saturating_duration_since(ts);
+                                let age = elapsed.as_secs_f32();
                                 let ttl = LASER_TTL.as_secs_f32();
+                                if holding && idx == last_idx && elapsed < LASER_HOLD_TIMEOUT {
+                                    let (x, y) = map_point(u, v);
+                                    return Some((x, y, 1.0));
+                                }
                                 if age >= ttl {
                                     return None;
                                 }

@@ -189,6 +189,33 @@ impl StreamZoom {
         bounds: Bounds<Pixels>,
         picture: (u32, u32),
     ) -> Option<(f32, f32)> {
+        let (u, v) = self.pointer_to_frame_unclamped(pos, bounds, picture)?;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            Some((u, v))
+        } else {
+            None
+        }
+    }
+
+    /// Like [`Self::pointer_to_frame`], but clamps `(u, v)` to `[0.0, 1.0]` so
+    /// active click-and-drag gestures (such as stream annotations) stay smooth
+    /// when the cursor reaches or passes the edge of the displayed video frame.
+    pub fn pointer_to_frame_clamped(
+        &self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        picture: (u32, u32),
+    ) -> Option<(f32, f32)> {
+        let (u, v) = self.pointer_to_frame_unclamped(pos, bounds, picture)?;
+        Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+    }
+
+    fn pointer_to_frame_unclamped(
+        &self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        picture: (u32, u32),
+    ) -> Option<(f32, f32)> {
         let vw = f32::from(bounds.size.width);
         let vh = f32::from(bounds.size.height);
         if vw <= 1. || vh <= 1. || picture.0 == 0 || picture.1 == 0 {
@@ -203,13 +230,7 @@ impl StreamZoom {
         let my = f32::from(pos.y - bounds.origin.y);
         let left = vw * 0.5 - cx * pw;
         let top = vh * 0.5 - cy * ph;
-        let u = (mx - left) / pw;
-        let v = (my - top) / ph;
-        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-            Some((u, v))
-        } else {
-            None
-        }
+        Some(((mx - left) / pw, (my - top) / ph))
     }
 
     /// Maps a single normalized `[0.0, 1.0]` video frame point `(u, v)` back into

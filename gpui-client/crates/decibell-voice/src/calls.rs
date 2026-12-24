@@ -994,6 +994,33 @@ impl Render for CallStage {
             } else {
                 14.
             };
+            let ann_drag_guard = self.annotations.drag_guard(
+                annotate_active && !preview_paused && has_picture,
+                {
+                    let entity = me_entity.clone();
+                    let bounds_for_ann_move = self.video_bounds.clone();
+                    move |pos, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if !this.annotations.is_dragging() {
+                                return;
+                            }
+                            if this.annotations.on_mouse_move(uid, pos, bounds_for_ann_move.get(), picture_size, &this.zoom, cx) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                {
+                    let entity = me_entity.clone();
+                    move |_, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.annotations.on_mouse_up(uid, cx) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+            );
             let drag_guard = self.zoom.drag_guard(
                 {
                     let entity = me_entity.clone();
@@ -1082,7 +1109,6 @@ impl Render for CallStage {
             let bounds_for_scroll = self.video_bounds.clone();
             let bounds_for_plugin = self.video_bounds.clone();
             let bounds_for_ann_down = self.video_bounds.clone();
-            let bounds_for_ann_move = self.video_bounds.clone();
             let model_for_plugin = model.clone();
             let video_focus = self.video_focus.clone();
 
@@ -1272,9 +1298,7 @@ impl Render for CallStage {
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                     crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
                     if this.annotations.is_dragging() {
-                        if this.annotations.on_mouse_move(uid, e.position, bounds_for_ann_move.get(), picture_size, &this.zoom, cx) {
-                            cx.notify();
-                        }
+                        // Handled window-wide at Capture phase by `ann_drag_guard`.
                         return;
                     }
                     let suppressed = kbm_engaged_now || annotate_active || this.zoom.is_dragging() || preview_paused || !has_picture;
@@ -1293,9 +1317,6 @@ impl Render for CallStage {
                 }))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if !*hovered {
-                        if this.annotations.on_mouse_up(uid, cx) {
-                            cx.notify();
-                        }
                         if this.plugin_hover.clear() {
                             cx.notify();
                         }
@@ -1304,6 +1325,7 @@ impl Render for CallStage {
                 }))
                 .children(decibell_shell::probes::probe("call-video"))
                 .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
+                .children(ann_drag_guard)
                 .children(drag_guard)
                 .child(crate::takeover::cursor_clip_guard(
                     self.cursor_clip_active.clone(),

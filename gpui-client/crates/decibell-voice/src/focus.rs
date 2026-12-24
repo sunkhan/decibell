@@ -861,6 +861,38 @@ impl Render for FocusView {
             ((54. - vertical_margin).max(12.), (80. - vertical_margin).max(14.))
         };
         let drag_entity = cx.entity().downgrade();
+        let ann_drag_guard = self.annotations.drag_guard(
+            annotate_active && !growing && !preview_paused && has_picture,
+            {
+                let entity = drag_entity.clone();
+                move |pos, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if !this.annotations.is_dragging() {
+                            return;
+                        }
+                        let mut inner = bounds_for_ann_move.get();
+                        if !fullscreen {
+                            inner.origin += gpui::point(px(1.), px(1.));
+                            inner.size.width = (inner.size.width - px(2.)).max(px(0.));
+                            inner.size.height = (inner.size.height - px(2.)).max(px(0.));
+                        }
+                        if this.annotations.on_mouse_move(uid, pos, inner, picture_size, &this.zoom, cx) {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+            {
+                let entity = drag_entity.clone();
+                move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.annotations.on_mouse_up(uid, cx) {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
         let drag_guard = self.zoom.drag_guard(
             {
                 let entity = drag_entity.clone();
@@ -1118,15 +1150,7 @@ impl Render for FocusView {
             .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                 crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
                 if this.annotations.is_dragging() {
-                    let mut inner = bounds_for_ann_move.get();
-                    if !fullscreen {
-                        inner.origin += gpui::point(px(1.), px(1.));
-                        inner.size.width = (inner.size.width - px(2.)).max(px(0.));
-                        inner.size.height = (inner.size.height - px(2.)).max(px(0.));
-                    }
-                    if this.annotations.on_mouse_move(uid, e.position, inner, picture_size, &this.zoom, cx) {
-                        cx.notify();
-                    }
+                    // Handled window-wide at Capture phase by `ann_drag_guard`.
                     return;
                 }
                 if !kbm_engaged_now {
@@ -1153,9 +1177,6 @@ impl Render for FocusView {
             }))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered {
-                    if this.annotations.on_mouse_up(uid, cx) {
-                        cx.notify();
-                    }
                     if this.plugin_hover.clear() {
                         cx.notify();
                     }
@@ -1164,6 +1185,7 @@ impl Render for FocusView {
             }))
             .children(decibell_shell::probes::probe("focus-video"))
             .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
+            .children(ann_drag_guard)
             .children(drag_guard)
             .child(crate::takeover::cursor_clip_guard(
                 self.cursor_clip_active.clone(),

@@ -16,14 +16,16 @@ use crate::ids::Uid;
 
 /// Duration a laser pointer sample remains visible in the comet trail.
 pub const LASER_TTL: Duration = Duration::from_millis(1200);
+/// Safety timeout for a held laser dot if a remote sender disconnects mid-hold.
+pub const LASER_HOLD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Duration a non-pinned stroke/callout stays at full opacity before fading.
 pub const FADE_HOLD: Duration = Duration::from_secs(6);
 /// Smooth fade-out duration after `FADE_HOLD`.
 pub const FADE_OUT: Duration = Duration::from_secs(1);
 /// Hard cap on active items per author per stream (oldest dropped first).
-pub const MAX_ITEMS_PER_AUTHOR: usize = 30;
+pub const MAX_ITEMS_PER_AUTHOR: usize = 64;
 /// Maximum laser samples retained per author trail.
-pub const MAX_LASER_POINTS: usize = 48;
+pub const MAX_LASER_POINTS: usize = 120;
 /// Number of selectable swatches in the annotation color palette.
 pub const PALETTE_LEN: usize = 5;
 
@@ -118,7 +120,25 @@ impl StreamAnnotationBoard {
         let mut changed = false;
         self.lasers.retain(|_, trail| {
             let before = trail.points.len();
-            trail.points.retain(|&(_, _, ts)| now.saturating_duration_since(ts) < LASER_TTL);
+            let holding = trail.ended_at.is_none();
+            let last_held = if holding {
+                trail
+                    .points
+                    .last()
+                    .copied()
+                    .filter(|&(_, _, ts)| now.saturating_duration_since(ts) < LASER_HOLD_TIMEOUT)
+            } else {
+                None
+            };
+            trail
+                .points
+                .retain(|&(_, _, ts)| now.saturating_duration_since(ts) < LASER_TTL);
+            if trail.points.is_empty()
+                && let Some(pt) = last_held
+            {
+                // Keep the head dot alive while the sender is actively holding LMB stationary.
+                trail.points.push(pt);
+            }
             if trail.points.len() != before {
                 changed = true;
             }
@@ -310,6 +330,13 @@ impl Annotations {
                     && let Some(trail) = board.lasers.get_mut(&from_uid)
                 {
                     trail.ended_at = Some(now);
+                    // Refresh the head timestamp on release so a stationary held dot
+                    // fades out smoothly over LASER_TTL instead of snapping away.
+                    if let Some(last) = trail.points.last_mut()
+                        && now.saturating_duration_since(last.2) >= LASER_TTL
+                    {
+                        last.2 = now;
+                    }
                     cx.notify();
                 }
             }
@@ -588,5 +615,28 @@ mod tests {
 
         let pinned = AnnotationItem { pinned: true, ..fading };
         assert_eq!(pinned.opacity(t0 + Duration::from_secs(3600)), 1.0);
+    }
+
+    #[test]
+    fn stationary_laser_holds_until_end_then_fades() {
+        let t0 = Instant::now();
+        let mut board = StreamAnnotationBoard::default();
+        board.lasers.insert(
+            7,
+            LaserTrail {
+                color: 1,
+                points: vec![(0.2, 0.2, t0), (0.4, 0.4, t0 + Duration::from_millis(200))],
+                ended_at: None,
+            },
+        );
+        // Past LASER_TTL while still holding: old tail point pruned, head point stays alive.
+        assert!(board.prune(t0 + LASER_TTL + Duration::from_secs(2)));
+        let trail = board.lasers.get(&7).expect("held laser dot stays alive");
+        assert_eq!(trail.points.len(), 1);
+        assert_eq!((trail.points[0].0, trail.points[0].1), (0.4, 0.4));
+
+        // Safety timeout eventually clears orphaned held lasers.
+        assert!(board.prune(t0 + LASER_HOLD_TIMEOUT + Duration::from_secs(1)));
+        assert!(board.lasers.is_empty());
     }
 }
