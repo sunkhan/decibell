@@ -6527,8 +6527,12 @@ void CommunityDb::migrate_to_v22_clips_() {
         "  thumbnail_path TEXT NOT NULL DEFAULT '',"
         "  sealed_keys BLOB,"
         "  codec INTEGER NOT NULL DEFAULT 1,"
-        "  stream_id TEXT NOT NULL DEFAULT ''"
+        "  stream_id TEXT NOT NULL DEFAULT '',"
+        "  source_app TEXT NOT NULL DEFAULT ''"
         ");");
+    if (!column_exists(db_, "clips", "source_app")) {
+        exec_sql(db_, "ALTER TABLE clips ADD COLUMN source_app TEXT NOT NULL DEFAULT '';");
+    }
     exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_owner ON clips(clipped_by_uid, is_published, created_at DESC);");
     exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_gallery ON clips(is_published, upload_status, created_at DESC);");
     exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_expires ON clips(expires_at);");
@@ -6614,8 +6618,9 @@ static DbClip read_clip_row(Stmt& q) {
     c.sealed_keys = q.col_blob(16);
     c.codec = q.col_int(17);
     c.stream_id = q.col_text(18);
-    c.clipped_by_name = clamp_utf8(q.col_text(19), kMaxUsernameBytes);
-    c.streamer_name = clamp_utf8(q.col_text(20), kMaxUsernameBytes);
+    c.source_app = clamp_utf8(q.col_text(19), kMaxClipSourceAppBytes);
+    c.clipped_by_name = clamp_utf8(q.col_text(20), kMaxUsernameBytes);
+    c.streamer_name = clamp_utf8(q.col_text(21), kMaxUsernameBytes);
     return c;
 }
 
@@ -6623,7 +6628,7 @@ static constexpr const char* kClipSelectPrefix =
     "SELECT c.id, c.is_published, c.upload_status, c.title, c.clipped_by_uid, c.streamer_uid, "
     "       c.channel_id, c.created_at, c.expires_at, c.duration_ms, c.width, c.height, "
     "       c.size_bytes, c.expected_size, c.storage_path, c.thumbnail_path, c.sealed_keys, "
-    "       c.codec, c.stream_id, COALESCE(mc.username, ''), COALESCE(ms.username, '') "
+    "       c.codec, c.stream_id, c.source_app, COALESCE(mc.username, ''), COALESCE(ms.username, '') "
     "FROM clips c "
     "LEFT JOIN members mc ON mc.uid = c.clipped_by_uid "
     "LEFT JOIN members ms ON ms.uid = c.streamer_uid ";
@@ -6633,8 +6638,8 @@ int64_t CommunityDb::insert_clip(const DbClip& clip) {
     Stmt q(db_,
         "INSERT INTO clips(is_published, upload_status, title, clipped_by_uid, streamer_uid, "
         "  channel_id, created_at, expires_at, duration_ms, width, height, size_bytes, "
-        "  expected_size, storage_path, thumbnail_path, sealed_keys, codec, stream_id) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
+        "  expected_size, storage_path, thumbnail_path, sealed_keys, codec, stream_id, source_app) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
     if (!q.s) return 0;
     q.bind_int(1, clip.is_published ? 1 : 0);
     q.bind_text(2, clip.upload_status.empty() ? "ready" : clip.upload_status);
@@ -6654,6 +6659,7 @@ int64_t CommunityDb::insert_clip(const DbClip& clip) {
     q.bind_blob_or_null(16, clip.sealed_keys);
     q.bind_int(17, clip.codec);
     q.bind_text(18, clip.stream_id);
+    q.bind_text(19, clamp_utf8(clip.source_app, kMaxClipSourceAppBytes));
     if (q.step() != SQLITE_DONE) return 0;
     return sqlite3_last_insert_rowid(db_);
 }

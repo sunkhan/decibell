@@ -29,6 +29,8 @@ pub struct PublishClipMeta {
     pub width: u32,
     pub height: u32,
     pub codec: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_app: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,6 +173,7 @@ impl Attachments {
             "width": meta.width,
             "height": meta.height,
             "codec": meta.codec,
+            "sourceApp": meta.source_app,
         });
         let init_bytes = Bytes::from(init_json.to_string());
         let init_headers = vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))];

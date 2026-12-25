@@ -377,9 +377,12 @@ impl GoLiveDialog {
         actions::voice::go_live(cx);
     }
 
-    fn start_with_source(&mut self, id: String, cx: &mut Context<Self>) {
+    fn start_with_source(&mut self, id: String, app_name: Option<String>, cx: &mut Context<Self>) {
         let model = Model::global(cx).clone();
-        model.live.voice.own_stream.update(cx, |own, cx| own.set_source(Some(id), cx));
+        model.live.voice.own_stream.update(cx, |own, cx| {
+            own.set_source(Some(id), cx);
+            own.set_source_app(app_name, cx);
+        });
         self.start_stream(cx);
     }
 
@@ -1483,6 +1486,7 @@ impl GoLiveDialog {
                     };
 
                     let tile_id = id.clone();
+                    let tile_app = (source.kind == SourceKind::Window).then(|| source.name.to_string());
                     div()
                         .id(SharedString::from(format!("source-tile:{id}")))
                         .group(group.clone())
@@ -1501,7 +1505,8 @@ impl GoLiveDialog {
                                 .hover(move |st| st.bg(hover_bg).border_color(hover_border))
                                 .on_click(move |_: &ClickEvent, _, cx| {
                                     let id = tile_id.to_string();
-                                    let _ = this_entity.update(cx, |dialog, cx| dialog.start_with_source(id, cx));
+                                    let app = tile_app.clone();
+                                    let _ = this_entity.update(cx, |dialog, cx| dialog.start_with_source(id, app, cx));
                                 })
                         })
                         .tooltip(title_tooltip(source.name.clone()))

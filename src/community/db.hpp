@@ -352,6 +352,7 @@ constexpr int32_t kMaxClipStorageCapMb             = 1048576; // 1 TiB
 constexpr int32_t kDefaultClipPrivateRetentionDays = 7;
 constexpr int32_t kDefaultClipGalleryRetentionDays = 0;     // 0 = keep forever
 constexpr size_t  kMaxClipTitleBytes               = 128;
+constexpr size_t  kMaxClipSourceAppBytes           = 128;
 constexpr size_t  kMaxClipSealedKeysBytes          = 16384;
 
 struct DbClipConfig {
@@ -386,6 +387,7 @@ struct DbClip {
     std::string sealed_keys;
     int32_t codec = 1;
     std::string stream_id;
+    std::string source_app;
 };
 
 struct DbAuditEntry {

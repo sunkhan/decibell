@@ -168,6 +168,7 @@ fn stream(owner: Uid) -> StreamInfoPayload {
         annotations_enabled: true,
         annotations_friends_only: false,
         clippable: false,
+        source_app: String::new(),
     }
 }
 

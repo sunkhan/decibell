@@ -44,6 +44,8 @@ pub struct StreamInfo {
     pub annotations_enabled: bool,
     pub annotations_friends_only: bool,
     pub clippable: bool,
+    /// Non-empty when streaming a specific window/game directly; empty for full-screen shares.
+    pub source_app: SharedString,
 }
 
 impl From<&StreamInfoPayload> for StreamInfo {
@@ -64,6 +66,7 @@ impl From<&StreamInfoPayload> for StreamInfo {
             annotations_enabled: s.annotations_enabled,
             annotations_friends_only: s.annotations_friends_only,
             clippable: s.clippable,
+            source_app: SharedString::from(s.source_app.clone()),
         }
     }
 }
@@ -520,6 +523,8 @@ pub struct OwnStream {
     pub error: Option<SharedString>,
     /// Windows: the source the picker chose (the portal picks on Linux).
     pub source_id: Option<String>,
+    /// Non-empty when streaming a specific window/game directly; `None` for screenshares.
+    pub source_app: Option<String>,
     /// Windows: when streaming a window in "Only these" audio mode, the owning app's
     /// normalized identity automatically included for this stream without mutating saved settings.
     pub auto_audio_app: Option<String>,
@@ -534,6 +539,7 @@ impl Default for OwnStream {
             phase: OwnStreamPhase::Idle,
             error: None,
             source_id: None,
+            source_app: None,
             auto_audio_app: None,
             attempt: 0,
         }
@@ -554,11 +560,12 @@ impl OwnStream {
     }
 
     pub fn set_phase(&mut self, phase: OwnStreamPhase, cx: &mut Context<Self>) {
-        let reset_auto = phase == OwnStreamPhase::Idle && self.auto_audio_app.is_some();
+        let reset_auto = phase == OwnStreamPhase::Idle && (self.auto_audio_app.is_some() || self.source_app.is_some());
         if self.phase != phase || reset_auto {
             self.phase = phase;
             if self.phase == OwnStreamPhase::Idle {
                 self.auto_audio_app = None;
+                self.source_app = None;
             }
             cx.notify();
         }
@@ -593,6 +600,14 @@ impl OwnStream {
     pub fn set_source(&mut self, source: Option<String>, cx: &mut Context<Self>) {
         if self.source_id != source {
             self.source_id = source;
+            cx.notify();
+        }
+    }
+
+    pub fn set_source_app(&mut self, app: Option<String>, cx: &mut Context<Self>) {
+        let clean = app.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if self.source_app != clean {
+            self.source_app = clean;
             cx.notify();
         }
     }
@@ -702,6 +717,7 @@ mod tests {
             annotations_enabled: true,
             annotations_friends_only: false,
             clippable: false,
+            source_app: SharedString::default(),
         }
     }
 

@@ -1656,7 +1656,7 @@ private:
         if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
         if (!init_rate_limiter().allow(std::to_string(uid_))) { send_error(429, "Too Many Requests"); return; }
 
-        std::string title, channel_id, stream_id;
+        std::string title, channel_id, stream_id, source_app;
         int64_t streamer_uid = 0;
         int64_t size = 0;
         int32_t duration_ms = 0;
@@ -1667,6 +1667,7 @@ private:
             title = chatproj::clamp_utf8(j.value("title", std::string()), chatproj::kMaxClipTitleBytes);
             channel_id = j.value("channelId", std::string());
             stream_id = j.value("streamId", std::string());
+            source_app = chatproj::clamp_utf8(j.value("sourceApp", std::string()), chatproj::kMaxClipSourceAppBytes);
             streamer_uid = j.value("streamerUid", (int64_t)0);
             size = j.value("size", (int64_t)0);
             duration_ms = j.value("durationMs", 0);
@@ -1723,6 +1724,7 @@ private:
         clip.expected_size = size;
         clip.codec = codec;
         clip.stream_id = stream_id;
+        clip.source_app = source_app;
         const int64_t new_id = db_.insert_clip(clip);
         if (new_id <= 0) { send_error(500, "Internal Server Error"); return; }
 

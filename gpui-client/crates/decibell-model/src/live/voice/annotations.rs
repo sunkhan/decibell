@@ -1049,6 +1049,7 @@ mod tests {
             annotations_enabled: enabled,
             annotations_friends_only: friends_only,
             clippable: false,
+            source_app: Default::default(),
         }
     }
 

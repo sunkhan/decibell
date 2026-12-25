@@ -370,10 +370,12 @@ async fn stop_stream_engine(key: Option<&VoiceKey>) {
 /// core re-points the senders and re-announces; capture and the encoder keep running.
 /// On failure the stream ends.
 pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: ChannelId, cx: &mut AsyncApp) {
-    let (live, settings, blocked_annotators) = cx.update(|cx| {
+    let (live, source_app, settings, blocked_annotators) = cx.update(|cx| {
         let s = model.settings.read(cx).get();
+        let own = model.live.voice.own_stream.read(cx);
         (
-            model.live.voice.own_stream.read(cx).live().cloned(),
+            own.live().cloned(),
+            own.source_app.clone(),
             StreamSettings::of(s),
             s.annotation_blocked_uids.clone(),
         )
@@ -396,6 +398,7 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
         enforced_codec: live.enforced.wire(),
         blocked_annotators: Some(blocked_annotators),
         allow_clipping: Some(settings.allow_clipping),
+        source_app,
     }))
     .await;
     match moved {
@@ -1582,6 +1585,7 @@ fn launch_screen_share(
         blocked_annotators: Some(model.settings.read(cx).get().annotation_blocked_uids.clone()),
         auto_bitrate: Some(st.auto_bitrate),
         allow_clipping: Some(st.allow_clipping),
+        source_app: model.live.voice.own_stream.read(cx).source_app.clone(),
     };
     let fps = st.fps;
     let unnamed = st.start_codec();

@@ -1936,6 +1936,9 @@ pub struct StreamInfoPayload {
     /// True when the community server is DVR-buffering this stream for server-side clips.
     #[serde(default)]
     pub clippable: bool,
+    /// Non-empty when streaming a specific window/game directly; empty for screenshares.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_app: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3052,6 +3055,9 @@ pub struct CommunityClipInfoPayload {
     pub sealed_keys: Vec<u8>,
     pub codec: i32,
     pub stream_id: String,
+    /// Non-empty when clipped from a direct window/game stream; empty for screenshares.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_app: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

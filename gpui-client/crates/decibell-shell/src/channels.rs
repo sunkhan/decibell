@@ -281,6 +281,7 @@ impl ChannelSidebar {
             let subscriptions = vec![
                 cx.observe(&c.channels, |_, _, cx| cx.notify()),
                 cx.observe(&c.threads, |_, _, cx| cx.notify()),
+                cx.observe(&c.clips, |_, _, cx| cx.notify()),
                 // The owner and the roles decide who can be moved: the shown state follows.
                 cx.observe(&c.meta, |this, _, cx| {
                     this.shown = this.compute_shown(cx);
@@ -1847,10 +1848,14 @@ impl Render for ChannelSidebar {
 
         let clips_nav_row = server.map(|srv| {
             let clips_active = view == ActiveView::Clips;
+            let my_drafts = model
+                .community(srv, cx)
+                .map(|c| c.clips.read(cx).my_clips.len())
+                .unwrap_or(0);
             div()
                 .px_2()
                 .pt_2()
-                .pb_1()
+                .pb_1p5()
                 .border_b_1()
                 .border_color(t.color_border_divider)
                 .child(
@@ -1858,6 +1863,7 @@ impl Render for ChannelSidebar {
                         .id("sidebar-server-clips")
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap_2()
                         .rounded(t.radius_md)
                         .px_2()
@@ -1869,16 +1875,42 @@ impl Render for ChannelSidebar {
                             actions::clips::open_server_clips_view(srv, cx);
                         })
                         .child(
-                            Icon::new(IconName::TransfersKindVideo)
-                                .size(px(15.))
-                                .color(if clips_active { t.color_accent } else { t.color_text_muted }),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::SettingsFilm)
+                                        .size(px(15.))
+                                        .color(if clips_active { t.color_accent } else { t.color_text_muted }),
+                                )
+                                .child(
+                                    Label::new("Clips")
+                                        .font(FontRole::Channel)
+                                        .size(cx.theme().scaled.text_channel)
+                                        .weight(if clips_active { 600. } else { 500. })
+                                        .color(if clips_active { t.color_text_bright } else { t.color_text_secondary })
+                                        .truncate(),
+                                ),
                         )
-                        .child(
-                            Label::new("Clips")
-                                .size(13.)
-                                .weight(if clips_active { 600. } else { 500. })
-                                .color(if clips_active { t.color_text_bright } else { t.color_text_secondary }),
-                        ),
+                        .when(my_drafts > 0, |d| {
+                            let theme = cx.theme();
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .rounded(t.radius_sm)
+                                    .bg(if clips_active { theme.color_accent_mid } else { theme.color_bg_lighter })
+                                    .px_1p5()
+                                    .child(
+                                        Label::new(SharedString::from(my_drafts.to_string()))
+                                            .font(FontRole::Meta)
+                                            .size(11.)
+                                            .weight(600.)
+                                            .color(if clips_active { theme.color_accent_bright } else { t.color_text_secondary }),
+                                    ),
+                            )
+                        }),
                 )
         });
 

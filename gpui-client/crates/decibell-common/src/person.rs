@@ -1079,6 +1079,7 @@ mod tests {
             annotations_enabled: true,
             annotations_friends_only: false,
             clippable: false,
+            source_app: SharedString::default(),
         };
 
         cx.update(|cx| {

@@ -691,6 +691,7 @@ fn emit_samples() {
             annotations_enabled: false,
             annotations_friends_only: false,
             clippable: false,
+            source_app: String::new(),
         }],
     );
     emit_stream_codec_changed(StreamCodecChangedPayload {
@@ -1177,6 +1178,7 @@ fn emit_samples() {
         sealed_keys: vec![1, 2, 3],
         codec: 1,
         stream_id: "1002_screen".into(),
+        source_app: String::new(),
     };
     emit_clip_config_updated(ClipConfigUpdatedPayload {
         server_id: "7".into(),

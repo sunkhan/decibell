@@ -1725,6 +1725,9 @@ message VideoStreamInfo {
   bool annotations_friends_only = 14;
   // True when the community server is actively DVR-buffering this stream for server-side clips.
   bool clippable = 15;
+  // Non-empty when capturing a specific window/game directly (e.g. "Counter-Strike 2");
+  // empty for full-screen shares.
+  string source_app = 16;
 }
 
 message StreamPresenceUpdate {
@@ -1758,6 +1761,9 @@ message StartStreamRequest {
   repeated int64 blocked_annotators = 13;
   // True when the streamer permits community server-side DVR buffering of this stream.
   bool allow_clipping = 14;
+  // Optional captured window / game name when streaming a single window directly (<= 128 bytes);
+  // empty for full-screen shares.
+  string source_app = 15;
 }
 
 message StopStreamRequest {
@@ -3911,6 +3917,8 @@ message CommunityClipInfo {
   bytes      sealed_keys = 16;
   VideoCodec codec = 17;
   string     stream_id = 18;
+  // Captured window / game name when clipped from a direct window stream; empty for screenshares.
+  string     source_app = 19;
 }
 
 message ClipCreateRequest {

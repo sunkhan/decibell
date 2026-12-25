@@ -356,24 +356,35 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                         clip.streamer_name.clone().into()
                     };
                     let streamer = model.users.read(cx).name_of(clip.streamer_uid, &fallback).to_string();
+                    let app_part = if clip.source_app.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", clip.source_app.trim())
+                    };
+                    let clip_for_action = clip.clone();
                     let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
                     comm.clips.update(cx, |cl, cx| cl.upsert_my_clip(clip, cx));
-                    let m_action = model.clone();
                     let action = crate::stores::toasts::ToastAction {
-                        label: gpui::SharedString::from("Open Clips"),
+                        label: gpui::SharedString::from("Trim & Publish"),
                         run: std::rc::Rc::new(move |cx| {
-                            m_action.nav.update(cx, |n, cx| {
-                                n.set_active_server(Some(server), cx);
-                                n.set_active_view(crate::stores::navigation::ActiveView::Clips, cx);
-                            });
-                            crate::actions::clips::fetch_server_clips(server, cx);
+                            crate::actions::clips::open_server_clips_tab(
+                                server,
+                                crate::stores::navigation::ClipsTab::MyClips,
+                                cx,
+                            );
+                            crate::actions::clips::download_and_open_server_private_clip(
+                                server,
+                                clip_for_action.clone(),
+                                |_, _| {},
+                                cx,
+                            );
                         }),
                     };
                     model.toasts.update(cx, |t, cx| {
                         t.push(
                             crate::stores::toasts::Severity::Success,
-                            "Clip saved to server",
-                            Some(gpui::SharedString::from(format!("{streamer} · {dur} · {size}"))),
+                            "Clip saved to My Clips",
+                            Some(gpui::SharedString::from(format!("{streamer}{app_part} · {dur} · {size}"))),
                             Some(std::time::Duration::from_secs(8)),
                             Some(action),
                             cx,

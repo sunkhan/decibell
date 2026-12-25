@@ -166,6 +166,7 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 annotations_enabled: meta.annotations_enabled,
                 annotations_friends_only: meta.annotations_friends_only,
                 clippable: false,
+                source_app: SharedString::default(),
             };
             model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
             let focused = model.live.voice.watching.read(cx).focused;

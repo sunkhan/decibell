@@ -282,6 +282,7 @@ void fill_clip_info(chatproj::CommunityClipInfo* out,
     out->set_size_bytes(c.size_bytes);
     out->set_codec(static_cast<chatproj::VideoCodec>(c.codec));
     out->set_stream_id(c.stream_id);
+    out->set_source_app(c.source_app);
     if (include_secrets) {
         out->set_has_thumbnail(!c.thumbnail_path.empty());
         if (!c.sealed_keys.empty()) {
@@ -899,7 +900,8 @@ public:
                       bool takeover_enabled = false, bool takeover_friends_only = false,
                       bool annotations_enabled = false, bool annotations_friends_only = false,
                       const std::vector<int64_t>& blocked_annotators = {},
-                      bool allow_clipping = false);
+                      bool allow_clipping = false,
+                      const std::string& source_app = "");
     void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
                                      bool enabled, bool friends_only);
     void set_stream_annotations_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
@@ -910,6 +912,7 @@ public:
     // Gates STREAM_THUMBNAIL_UPDATE so only actual streamers can push
     // into the thumbnail cache / broadcast to the channel.
     bool has_active_stream(const std::string& channel_id, int64_t uid);
+    std::string stream_source_app(const std::string& channel_id, int64_t uid);
 
     // On-demand thumbnail cache for the UserPopup live preview.
     // Written by update_thumbnail_cache() (called from the
@@ -1117,6 +1120,7 @@ private:
         bool annotations_enabled = false;
         bool annotations_friends_only = false;
         bool clippable = false;
+        std::string source_app;
         // Host-managed per-stream blocked annotator UIDs (enforced server-side before fan-out).
         std::unordered_set<int64_t> blocked_annotators;
         // Session that started this stream. On a reconnect the same user
@@ -2403,7 +2407,8 @@ private:
                 req.resolution_width(), req.resolution_height(),
                 chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only(),
                 req.annotations_enabled(), req.annotations_friends_only(),
-                blocked_annotators, req.allow_clipping());
+                blocked_annotators, req.allow_clipping(),
+                chatproj::clamp_utf8(req.source_app(), chatproj::kMaxClipSourceAppBytes));
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -5270,6 +5275,7 @@ private:
                 : 0;
             row.sealed_keys = req.sealed_keys();
             row.stream_id = std::to_string(req.streamer_uid()) + "_screen";
+            row.source_app = manager_.stream_source_app(current_voice_channel_, req.streamer_uid());
             const int64_t clip_id = db->insert_clip(row);
             if (clip_id <= 0) {
                 fail("Failed to allocate clip record.");
@@ -6991,7 +6997,8 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
                                   bool takeover_enabled, bool takeover_friends_only,
                                   bool annotations_enabled, bool annotations_friends_only,
                                   const std::vector<int64_t>& blocked_annotators,
-                                  bool allow_clipping) {
+                                  bool allow_clipping,
+                                  const std::string& source_app) {
     chatproj::ClipRegisterResult clip_reg;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -7003,7 +7010,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         if (clip_dvr_) {
             clip_reg = clip_dvr_->register_stream(
                 channel_id, session->get_uid(), allow_clipping,
-                static_cast<int32_t>(chosen_codec), width, height);
+                static_cast<int32_t>(chosen_codec), width, height, source_app);
         }
         StreamInfo info;
         info.has_audio = has_audio;
@@ -7017,6 +7024,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.annotations_enabled = annotations_enabled;
         info.annotations_friends_only = annotations_friends_only;
         info.clippable = clip_reg.clippable;
+        info.source_app = source_app;
         for (int64_t buid : blocked_annotators) {
             if (buid > 0 && buid != session->get_uid() && info.blocked_annotators.size() < 256) {
                 info.blocked_annotators.insert(buid);
@@ -7142,6 +7150,14 @@ bool SessionManager::has_active_stream(const std::string& channel_id, int64_t ui
     return it != active_streams_.end() && it->second.count(uid) > 0;
 }
 
+std::string SessionManager::stream_source_app(const std::string& channel_id, int64_t uid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = active_streams_.find(channel_id);
+    if (it == active_streams_.end()) return {};
+    auto st = it->second.find(uid);
+    return st != it->second.end() ? st->second.source_app : std::string{};
+}
+
 void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
     chatproj::Packet packet;
     packet.set_type(chatproj::Packet::STREAM_PRESENCE_UPDATE);
@@ -7181,6 +7197,7 @@ void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
                 info->set_annotations_enabled(pair.second.annotations_enabled);
                 info->set_annotations_friends_only(pair.second.annotations_friends_only);
                 info->set_clippable(pair.second.clippable);
+                info->set_source_app(pair.second.source_app);
             }
         }
         packet.SerializeToString(&serialized);

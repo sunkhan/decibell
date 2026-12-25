@@ -514,6 +514,7 @@ pub fn announce_stream_start(model: &Model, live: &LiveStream, cx: &mut App) {
         annotations_enabled,
         annotations_friends_only,
         clippable: false,
+        source_app: SharedString::default(),
     };
     model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
     if me > 0 {

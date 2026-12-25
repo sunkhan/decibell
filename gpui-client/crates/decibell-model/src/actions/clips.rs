@@ -17,7 +17,7 @@ use gpui::{App, SharedString};
 
 use crate::chat::composer::CoreAttachmentService;
 use crate::live::voice::streams::OwnStreamPhase;
-use crate::stores::navigation::ActiveView;
+use crate::stores::navigation::{ActiveView, ClipsTab};
 use crate::stores::overlays::ClipTrimmerContext;
 use crate::stores::permissions::perm;
 use crate::stores::toasts::{Severity, ToastAction};
@@ -311,6 +311,16 @@ pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
     }
 
     let voice_ctx = m.live.voice.session.read(cx).connected();
+    let local_source_app = match kind {
+        ClipSourceKind::OwnStream => m.live.voice.own_stream.read(cx).source_app.clone(),
+        ClipSourceKind::WatchedStream => {
+            let own_uid = m.auth.read(cx).uid;
+            let w = m.live.voice.watching.read(cx);
+            effective_watched_stream(w.focused, w.pip, w.list(), own_uid)
+                .and_then(|uid| m.live.voice.streams.read(cx).of_user(uid).map(|l| l.info.source_app.to_string()))
+                .filter(|s| !s.is_empty())
+        }
+    };
     let toasts = m.toasts.clone();
     let overlays = m.overlays.clone();
     cx.spawn(async move |cx| {
@@ -323,6 +333,7 @@ pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
                 let body = SharedString::from(format!("{} · {} · {}", info.source_label, dur, size));
                 let overlays_for_action = overlays.clone();
                 let ctx_voice = voice_ctx.clone();
+                let ctx_app = local_source_app.clone().map(SharedString::from);
                 let action = ToastAction {
                     label: SharedString::from("Edit / Share"),
                     run: Rc::new(move |cx| {
@@ -333,6 +344,8 @@ pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
                                     server: ctx_voice.as_ref().map(|(s, _)| *s),
                                     channel_id: ctx_voice.as_ref().map(|(_, c)| c.clone()),
                                     initial_title: None,
+                                    source_app: ctx_app.clone(),
+                                    from_server_private: false,
                                 },
                                 cx,
                             );
@@ -366,6 +379,16 @@ pub fn open_server_clips_view(server: ServerId, cx: &mut App) {
     let Some(m) = model(cx) else { return };
     m.nav.update(cx, |n, cx| {
         n.set_active_server(Some(server), cx);
+        n.set_active_view(ActiveView::Clips, cx);
+    });
+    fetch_server_clips(server, cx);
+}
+
+pub fn open_server_clips_tab(server: ServerId, tab: ClipsTab, cx: &mut App) {
+    let Some(m) = model(cx) else { return };
+    m.nav.update(cx, |n, cx| {
+        n.set_active_server(Some(server), cx);
+        n.set_clips_tab(tab, cx);
         n.set_active_view(ActiveView::Clips, cx);
     });
     fetch_server_clips(server, cx);
@@ -465,6 +488,11 @@ pub fn download_and_open_server_private_clip(
     } else {
         Some(clip.title.clone().into())
     };
+    let source_app: Option<SharedString> = if clip.source_app.trim().is_empty() {
+        None
+    } else {
+        Some(clip.source_app.trim().to_string().into())
+    };
 
     let (tx, rx) = futures::channel::oneshot::channel::<Result<SavedClipInfo, String>>();
     crate::core::spawn_detached(async move {
@@ -502,6 +530,8 @@ pub fn download_and_open_server_private_clip(
                             server: Some(server),
                             channel_id,
                             initial_title,
+                            source_app,
+                            from_server_private: true,
                         },
                         cx,
                     );
@@ -589,6 +619,7 @@ pub fn publish_clip_to_server_gallery(
     channel_id: String,
     streamer_uid: i64,
     title: String,
+    source_app: String,
     mp4_path: PathBuf,
     duration_ms: i32,
     width: u32,
@@ -612,6 +643,7 @@ pub fn publish_clip_to_server_gallery(
         width,
         height,
         codec,
+        source_app,
     };
     let (tx, rx) = futures::channel::oneshot::channel();
     crate::core::spawn_detached(async move {

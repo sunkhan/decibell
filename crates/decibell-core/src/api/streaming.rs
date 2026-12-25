@@ -89,6 +89,8 @@ pub struct StartScreenShareArgs {
     /// Allow the community server to buffer this stream for server-side clipping.
     /// Defaults to true when absent.
     pub allow_clipping: Option<bool>,
+    /// Captured window/game name when streaming a single window directly; None/empty for screenshares.
+    pub source_app: Option<String>,
 }
 
 /// What `start_screen_share` encodes at: the requested size, or for
@@ -163,6 +165,7 @@ fn start_stream_packet(
             annotations_friends_only,
             blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
             allow_clipping: args.allow_clipping.unwrap_or(true),
+            source_app: args.source_app.clone().unwrap_or_default(),
         }),
         None,
     )
@@ -803,6 +806,8 @@ pub struct MoveStreamToChannelArgs {
     pub blocked_annotators: Option<Vec<i64>>,
     /// Allow the community server to buffer this stream for server-side clipping (default true).
     pub allow_clipping: Option<bool>,
+    /// Captured window/game name when streaming a single window directly; None/empty for screenshares.
+    pub source_app: Option<String>,
 }
 
 /// Carry an already-running stream into a new voice channel WITHOUT restarting
@@ -885,6 +890,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             annotations_friends_only,
                             blocked_annotators,
                             allow_clipping: args.allow_clipping.unwrap_or(true),
+                            source_app: args.source_app.clone().unwrap_or_default(),
                         }),
                         None,
                     );

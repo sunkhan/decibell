@@ -63,6 +63,7 @@ struct ClipFreezeResult {
     uint32_t width = 0;
     uint32_t height = 0;
     int32_t codec = 1;
+    std::string source_app;
 };
 
 class ClipDvrManager {
@@ -142,7 +143,8 @@ public:
                                        bool allow_clipping,
                                        int32_t codec,
                                        uint32_t width,
-                                       uint32_t height) {
+                                       uint32_t height,
+                                       std::string source_app = {}) {
         std::lock_guard<std::mutex> lock(state_mu_);
         ClipRegisterResult res;
         res.max_clippable_streams = cfg_.max_clippable_streams;
@@ -171,6 +173,7 @@ public:
         ring.codec = codec;
         ring.width = width;
         ring.height = height;
+        ring.source_app = std::move(source_app);
         if (cfg_.dvr_mode == 2 && !temp_root_.empty()) {
             ring.disk_dir = make_stream_dir_(channel_id, streamer_uid);
             std::error_code ec;
@@ -378,6 +381,7 @@ public:
             res.width = sr.width;
             res.height = sr.height;
             res.codec = sr.codec;
+            res.source_app = sr.source_app;
             ann_pkts.assign(sr.ann_packets.begin(), sr.ann_packets.end());
 
             if (dvr_mode == 1) {
@@ -582,6 +586,7 @@ private:
         int32_t codec = 1;
         uint32_t width = 0;
         uint32_t height = 0;
+        std::string source_app;
         // RAM mode
         std::deque<DvrPacket> ram_packets;
         int64_t ram_bytes = 0;

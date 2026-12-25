@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use decibell_attachments::upload::UploadSource;
-use decibell_common::BoundsCell;
+use decibell_common::{BoundsCell, UserAvatar, display_name};
 use decibell_core::annotations::StrokeKind;
 use decibell_core::config::ClipExportTracks;
 use decibell_core::media::clip::{ExportEditedClipRequest, SavedClipInfo};
@@ -79,8 +79,9 @@ impl Render for PlayheadTimecode {
             clip_actions::format_clip_duration(self.playhead_ms),
             clip_actions::format_clip_duration(self.duration_ms.max(1)),
         )))
-        .font(FontRole::Mono)
+        .font(FontRole::Meta)
         .size(12.)
+        .weight(500.)
         .color(theme.color_text_primary)
     }
 }
@@ -105,16 +106,30 @@ impl Render for PlayheadNeedle {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let dur_ms = self.duration_ms.max(1);
         let play_pct = (self.playhead_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-        div().absolute().inset_0().child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(gpui::relative(play_pct))
-                .w(px(2.))
-                .bg(gpui::white())
-                .shadow_sm(),
-        )
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(gpui::relative(play_pct))
+                    .ml(px(-4.))
+                    .w(px(10.))
+                    .h(px(6.))
+                    .rounded_b(px(2.))
+                    .bg(gpui::white()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(play_pct))
+                    .w(px(2.))
+                    .bg(gpui::white())
+                    .shadow_sm(),
+            )
     }
 }
 
@@ -415,6 +430,13 @@ enum DragTarget {
     Playhead,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportDest {
+    Publish,
+    Chat,
+    Local,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShareChannelOption {
     server: ServerId,
@@ -471,6 +493,7 @@ pub struct ClipTrimmerOverlay {
     annotation_preview: Entity<ClipAnnotationPreviewLayer>,
 
     // Export / Share state
+    export_dest: ExportDest,
     title_input: Option<Entity<InputState>>,
     title_pending: Option<String>,
     _title_sub: Option<Subscription>,
@@ -547,6 +570,7 @@ impl ClipTrimmerOverlay {
             include_annotations: false,
             hidden_annotators: HashSet::new(),
             annotation_preview,
+            export_dest: ExportDest::Publish,
             title_input: None,
             title_pending: None,
             _title_sub: None,
@@ -634,6 +658,13 @@ impl ClipTrimmerOverlay {
         }
         self.export_tracks = model.settings.read(cx).get().clips.export_tracks;
         self.refresh_share_channels(cx);
+        self.export_dest = if self.publish_target(cx).is_some() {
+            ExportDest::Publish
+        } else if !self.share_channels.is_empty() {
+            ExportDest::Chat
+        } else {
+            ExportDest::Local
+        };
         let needs_dual_preview = info.export_tracks == ClipExportTracks::Dual
             && info.has_stream_audio
             && info.include_voice_default
@@ -1556,6 +1587,14 @@ impl ClipTrimmerOverlay {
         } else {
             Model::global(cx).auth.read(cx).uid
         };
+        let source_app = Model::global(cx)
+            .overlays
+            .read(cx)
+            .clip_trimmer_ctx
+            .as_ref()
+            .and_then(|c| c.source_app.as_ref())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         let width = clip.width;
         let height = clip.height;
 
@@ -1591,6 +1630,7 @@ impl ClipTrimmerOverlay {
                     channel_id,
                     streamer_uid,
                     title,
+                    source_app,
                     mp4_path,
                     dur_ms,
                     width,
@@ -1708,6 +1748,15 @@ impl Render for ClipTrimmerOverlay {
         let model = Model::global(cx).clone();
 
         let card: AnyElement = if let Some(clip) = self.clip.clone() {
+            let trimmer_ctx = model.overlays.read(cx).clip_trimmer_ctx.clone();
+            let from_server_private = trimmer_ctx.as_ref().is_some_and(|c| c.from_server_private);
+            let ctx_server = trimmer_ctx.as_ref().and_then(|c| c.server);
+            let ctx_source_app = trimmer_ctx
+                .as_ref()
+                .and_then(|c| c.source_app.as_ref())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
             let dur_ms = clip.duration_ms.max(1);
             let sel_ms = self.end_ms.saturating_sub(self.start_ms);
             let est_bytes = self.estimated_output_bytes();
@@ -1724,14 +1773,30 @@ impl Render for ClipTrimmerOverlay {
                 .unwrap_or(0);
             let over_cap = active_server_cap > 0 && est_bytes > active_server_cap as u64;
 
-            // ── Header ───────────────────────────────────────────────────────────────────────
+            let res_label = if clip.width > 0 && clip.height > 0 {
+                scrim::format_resolution(clip.width, clip.height)
+            } else {
+                String::new()
+            };
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(app) = ctx_source_app {
+                meta_parts.push(app);
+            }
+            if !res_label.is_empty() {
+                meta_parts.push(res_label);
+            }
+            meta_parts.push(clip_actions::format_clip_duration(clip.duration_ms));
+            meta_parts.push(clip_actions::format_clip_size(clip.file_size_bytes));
+            let header_meta = meta_parts.join(" · ");
+
+            // ── Decluttered Header ───────────────────────────────────────────────────────────
             let header = div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
                 .px_5()
-                .py_3p5()
+                .py_3()
                 .border_b_1()
                 .border_color(theme.color_border_divider)
                 .child(
@@ -1739,7 +1804,7 @@ impl Render for ClipTrimmerOverlay {
                         .flex()
                         .items_center()
                         .gap_2p5()
-                        .flex_none()
+                        .min_w_0()
                         .child(
                             div()
                                 .flex()
@@ -1750,7 +1815,7 @@ impl Render for ClipTrimmerOverlay {
                                 .rounded(theme.radius_md)
                                 .bg(theme.color_accent.opacity(0.16))
                                 .child(
-                                    Icon::new(IconName::TransfersKindVideo)
+                                    Icon::new(IconName::SettingsFilm)
                                         .size(px(16.))
                                         .color(theme.color_accent),
                                 ),
@@ -1766,9 +1831,9 @@ impl Render for ClipTrimmerOverlay {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            Label::new("Clip Trimmer")
+                                            Label::new("Clip Studio")
                                                 .font(FontRole::Display)
-                                                .size(15.)
+                                                .size(14.5)
                                                 .weight(600.)
                                                 .color(theme.color_text_bright),
                                         )
@@ -1780,98 +1845,60 @@ impl Render for ClipTrimmerOverlay {
                                                 .py_0p5()
                                                 .child(
                                                     Label::new(SharedString::from(clip.source_label.clone()))
+                                                        .font(FontRole::Meta)
                                                         .size(11.)
                                                         .weight(600.)
                                                         .color(theme.color_text_secondary),
                                                 ),
-                                        ),
+                                        )
+                                        .when(from_server_private, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .rounded(theme.radius_sm)
+                                                    .bg(theme.color_accent_soft)
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .child(
+                                                        Icon::new(IconName::ChatLock)
+                                                            .size(px(10.))
+                                                            .color(theme.color_accent),
+                                                    )
+                                                    .child(
+                                                        Label::new("Private E2EE Draft")
+                                                            .font(FontRole::Meta)
+                                                            .size(11.)
+                                                            .weight(500.)
+                                                            .color(theme.color_accent),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(
-                                    Label::new(SharedString::from(format!(
-                                        "{} · {}×{} · {}",
-                                        clip.filename,
-                                        clip.width,
-                                        clip.height,
-                                        clip_actions::format_clip_size(clip.file_size_bytes),
-                                    )))
-                                    .font(FontRole::Meta)
-                                    .size(11.)
-                                    .color(theme.color_text_muted),
+                                    Label::new(SharedString::from(header_meta))
+                                        .font(FontRole::Meta)
+                                        .size(11.5)
+                                        .color(theme.color_text_muted)
+                                        .truncate(),
                                 ),
                         ),
                 )
-                .when_some(title_input.clone(), |d, input| {
-                    let clear_input = input.clone();
-                    d.child(
-                        div()
-                            .id("trimmer-title-field")
-                            .flex()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .max_w(px(340.))
-                            .h_8()
-                            .items_center()
-                            .gap_2()
-                            .rounded(theme.radius_md)
-                            .border_1()
-                            .border_color(if title_focused {
-                                theme.color_accent
-                            } else {
-                                theme.color_border
-                            })
-                            .bg(theme.color_bg_darkest)
-                            .px_2p5()
-                            .when(title_focused, |el| el.shadow(theme.shadow_ring.clone()))
-                            .tooltip(title_tooltip("Clip title shown in Server Clips gallery"))
-                            .child(
-                                Label::new("Title")
-                                    .size(11.)
-                                    .weight(600.)
-                                    .color(theme.color_text_muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(TextInput::new(&input, title_style.clone())),
-                            )
-                            .when(title_has_text, |el| {
-                                el.child(
-                                    div()
-                                        .id("trimmer-title-clear")
-                                        .flex()
-                                        .flex_none()
-                                        .size_4()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(theme.radius_sm)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.color_surface_hover))
-                                        .tooltip(title_tooltip("Clear title"))
-                                        .on_click(move |_, _, cx| {
-                                            clear_input.update(cx, |s, cx| s.clear(cx));
-                                        })
-                                        .child(
-                                            Icon::new(IconName::ComposerX)
-                                                .size(px(11.))
-                                                .stroke_width(2.2)
-                                                .color(theme.color_text_muted),
-                                        ),
-                                )
-                            }),
-                    )
-                })
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap_2()
-                        .child(
-                            Button::new("trimmer-open-folder", "Show in folder")
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .on_click(cx.listener(|this, _, _, _| this.open_clip_folder())),
-                        )
+                        .when(!from_server_private, |d| {
+                            d.child(
+                                Button::new("trimmer-open-folder", "Show in folder")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .on_click(cx.listener(|this, _, _, _| this.open_clip_folder())),
+                            )
+                        })
                         .child(
                             div()
                                 .id("trimmer-close")
@@ -2146,15 +2173,23 @@ impl Render for ClipTrimmerOverlay {
                 }
             }
 
-            let timeline = div()
+            let ruler_ticks = (0..=4).map(|i| {
+                let t_secs = ((dur_ms as f64 * (i as f64 / 4.0)) / 1000.0).round() as u64;
+                Label::new(SharedString::from(format!("{}:{:02}", t_secs / 60, t_secs % 60)))
+                    .font(FontRole::Meta)
+                    .size(10.5)
+                    .color(theme.color_text_faint)
+            });
+
+            let timeline_track = div()
                 .id("trimmer-timeline")
                 .relative()
                 .w_full()
-                .h(px(58.))
+                .h(px(62.))
                 .rounded(theme.radius_md)
                 .border_1()
                 .border_color(theme.color_border)
-                .bg(theme.color_bg_tertiary)
+                .bg(theme.color_bg_primary)
                 .overflow_hidden()
                 .cursor_pointer()
                 .child(self.timeline_bounds.probe())
@@ -2172,7 +2207,7 @@ impl Render for ClipTrimmerOverlay {
                         .bottom_0()
                         .left_0()
                         .w(gpui::relative(start_pct))
-                        .bg(gpui::black().opacity(0.6)),
+                        .bg(gpui::black().opacity(0.66)),
                 )
                 // Right dimmed curtain (outside trim range)
                 .child(
@@ -2182,7 +2217,7 @@ impl Render for ClipTrimmerOverlay {
                         .bottom_0()
                         .left(gpui::relative(end_pct))
                         .right_0()
-                        .bg(gpui::black().opacity(0.6)),
+                        .bg(gpui::black().opacity(0.66)),
                 )
                 // Active trim highlight frame
                 .child(
@@ -2231,6 +2266,20 @@ impl Render for ClipTrimmerOverlay {
                 // Isolated 30 Hz playhead needle
                 .child(self.playhead_needle.clone());
 
+            let timeline = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_1()
+                        .children(ruler_ticks),
+                )
+                .child(timeline_track);
+
             // ── Per-Speaker Audio Mixer Panel ────────────────────────────────────────────────
             let mut speaker_chips: Vec<AnyElement> = Vec::new();
             for sp in &clip.speakers {
@@ -2240,11 +2289,14 @@ impl Render for ClipTrimmerOverlay {
                 } else {
                     format!("User {uid}")
                 });
-                let base_name = model.users.read(cx).name_of(uid, &fallback).to_string();
+                let base_name: SharedString = match ctx_server {
+                    Some(srv) => display_name(Some(srv), uid, &fallback, cx),
+                    None => model.users.read(cx).name_of(uid, &fallback),
+                };
                 let label_text = if sp.is_self {
                     format!("{base_name} (You)")
                 } else {
-                    base_name
+                    base_name.to_string()
                 };
 
                 if sp.opted_out {
@@ -2257,14 +2309,15 @@ impl Render for ClipTrimmerOverlay {
                             .rounded(theme.radius_md)
                             .border_1()
                             .border_color(theme.color_border_divider)
-                            .bg(theme.color_bg_tertiary)
+                            .bg(theme.color_bg_secondary)
                             .px_2p5()
                             .py_1()
                             .opacity(0.6)
                             .tooltip(title_tooltip("Opted out of clips (privacy setting)"))
+                            .child(UserAvatar::new(uid, base_name, 16.))
                             .child(
                                 Icon::new(IconName::StageLock)
-                                    .size(px(12.))
+                                    .size(px(11.))
                                     .color(theme.color_text_muted),
                             )
                             .child(
@@ -2291,7 +2344,7 @@ impl Render for ClipTrimmerOverlay {
                                 col.opacity(0.55)
                             })
                             .bg(if muted {
-                                theme.color_bg_tertiary
+                                theme.color_bg_secondary
                             } else {
                                 col.opacity(0.14)
                             })
@@ -2325,22 +2378,8 @@ impl Render for ClipTrimmerOverlay {
                             }))
                             .child(
                                 div()
-                                    .size_2()
-                                    .rounded_full()
-                                    .bg(if muted { theme.color_text_faint } else { col }),
-                            )
-                            .child(
-                                Icon::new(if muted {
-                                    IconName::StageMicOff
-                                } else {
-                                    IconName::StageMic
-                                })
-                                .size(px(12.))
-                                .color(if muted {
-                                    theme.color_error
-                                } else {
-                                    theme.color_text_primary
-                                }),
+                                    .when(muted, |d| d.opacity(0.45))
+                                    .child(UserAvatar::new(uid, base_name, 16.)),
                             )
                             .child(
                                 Label::new(SharedString::from(label_text))
@@ -2351,6 +2390,19 @@ impl Render for ClipTrimmerOverlay {
                                     } else {
                                         theme.color_text_primary
                                     }),
+                            )
+                            .child(
+                                Icon::new(if muted {
+                                    IconName::StageMicOff
+                                } else {
+                                    IconName::StageMic
+                                })
+                                .size(px(11.5))
+                                .color(if muted {
+                                    theme.color_error
+                                } else {
+                                    col
+                                }),
                             )
                             .into_any_element(),
                     );
@@ -2692,39 +2744,175 @@ impl Render for ClipTrimmerOverlay {
                     )
                 });
 
-            // ── Footer: Save Tracks + Share to Chat ──────────────────────────────────────────
-            let tracks_seg = SegmentedControl::new(
-                "trimmer-tracks",
-                vec![
-                    Segment::new(ClipExportTracks::Single, "Single"),
-                    Segment::new(ClipExportTracks::Dual, "Dual"),
-                    Segment::new(ClipExportTracks::Triple, "3-Track"),
-                ],
-                self.export_tracks,
-            )
-            .on_change(cx.listener(|this, &val: &ClipExportTracks, _, cx| {
-                this.export_tracks = val;
-                cx.notify();
-            }));
-
-            let share_select = (!self.share_channels.is_empty()).then(|| {
-                let options: Vec<SelectOption<usize>> = self
-                    .share_channels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| SelectOption::new(i, c.label.clone()))
-                    .collect();
-                div().w(px(210.)).child(
-                    Select::options("trimmer-share-channel", Some(self.selected_share_idx), options)
-                        .size(SelectSize::Sm)
-                        .on_change(cx.listener(|this, &idx: &usize, _, cx| {
-                            this.selected_share_idx = idx;
-                            cx.notify();
-                        })),
-                )
-            });
-
+            // ── Destination-Tabbed Footer (Publish / Share to Channel / Save to PC) ─────────
             let can_publish_gallery = self.publish_target(cx).is_some();
+            if self.export_dest == ExportDest::Publish && !can_publish_gallery {
+                self.export_dest = if !self.share_channels.is_empty() {
+                    ExportDest::Chat
+                } else {
+                    ExportDest::Local
+                };
+            }
+
+            let mut dest_segments: Vec<Segment<ExportDest>> = Vec::new();
+            if can_publish_gallery {
+                dest_segments.push(Segment::new(ExportDest::Publish, "Publish to Server Clips"));
+            }
+            if !self.share_channels.is_empty() {
+                dest_segments.push(Segment::new(ExportDest::Chat, "Share to Channel"));
+            }
+            dest_segments.push(Segment::new(ExportDest::Local, "Save to PC"));
+
+            let dest_switcher = SegmentedControl::new("trimmer-dest-mode", dest_segments, self.export_dest)
+                .on_change(cx.listener(|this, &val: &ExportDest, _, cx| {
+                    this.export_dest = val;
+                    cx.notify();
+                }));
+
+            let dest_controls: AnyElement = match self.export_dest {
+                ExportDest::Publish => div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(260.))
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .when_some(title_input.clone(), |d, input| {
+                        let clear_input = input.clone();
+                        d.child(
+                            div()
+                                .id("trimmer-title-field")
+                                .flex()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .max_w(px(320.))
+                                .h_8()
+                                .items_center()
+                                .gap_2()
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .border_color(if title_focused {
+                                    theme.color_accent
+                                } else {
+                                    theme.color_border
+                                })
+                                .bg(theme.color_bg_primary)
+                                .px_2p5()
+                                .when(title_focused, |el| el.shadow(theme.shadow_ring.clone()))
+                                .tooltip(title_tooltip("Clip title shown in Server Clips gallery"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(TextInput::new(&input, title_style.clone())),
+                                )
+                                .when(title_has_text, |el| {
+                                    el.child(
+                                        div()
+                                            .id("trimmer-title-clear")
+                                            .flex()
+                                            .flex_none()
+                                            .size_4()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(theme.radius_sm)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.color_surface_hover))
+                                            .tooltip(title_tooltip("Clear title"))
+                                            .on_click(move |_, _, cx| {
+                                                clear_input.update(cx, |s, cx| s.clear(cx));
+                                            })
+                                            .child(
+                                                Icon::new(IconName::ComposerX)
+                                                    .size(px(11.))
+                                                    .stroke_width(2.2)
+                                                    .color(theme.color_text_muted),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("trimmer-publish-gallery", "Publish Clip")
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_publish_to_gallery(cx))),
+                    )
+                    .into_any_element(),
+                ExportDest::Chat => {
+                    let options: Vec<SelectOption<usize>> = self
+                        .share_channels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| SelectOption::new(i, c.label.clone()))
+                        .collect();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div().w(px(220.)).child(
+                                Select::options("trimmer-share-channel", Some(self.selected_share_idx), options)
+                                    .size(SelectSize::Sm)
+                                    .on_change(cx.listener(|this, &idx: &usize, _, cx| {
+                                        this.selected_share_idx = idx;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(
+                            Button::new("trimmer-share-chat", "Send to Channel")
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Sm)
+                                .disabled(self.busy || self.share_channels.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.run_export(false, true, cx))),
+                        )
+                        .into_any_element()
+                }
+                ExportDest::Local => {
+                    let tracks_seg = SegmentedControl::new(
+                        "trimmer-tracks",
+                        vec![
+                            Segment::new(ClipExportTracks::Single, "Single"),
+                            Segment::new(ClipExportTracks::Dual, "Dual"),
+                            Segment::new(ClipExportTracks::Triple, "3-Track"),
+                        ],
+                        self.export_tracks,
+                    )
+                    .on_change(cx.listener(|this, &val: &ClipExportTracks, _, cx| {
+                        this.export_tracks = val;
+                        cx.notify();
+                    }));
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(tracks_seg)
+                        .when(!from_server_private, |d| {
+                            d.child(
+                                Button::new("trimmer-save-over", "Overwrite")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_export(true, false, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new(
+                                "trimmer-save-copy",
+                                if from_server_private { "Save MP4" } else { "Save Copy" },
+                            )
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_export(false, false, cx))),
+                        )
+                        .into_any_element()
+                }
+            };
 
             let footer = div()
                 .flex()
@@ -2737,50 +2925,8 @@ impl Render for ClipTrimmerOverlay {
                 .border_t_1()
                 .border_color(theme.color_border_divider)
                 .bg(theme.color_bg_light)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(tracks_seg)
-                        .child(
-                            Button::new("trimmer-save-copy", "Save Copy")
-                                .variant(ButtonVariant::Secondary)
-                                .size(ButtonSize::Sm)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.run_export(false, false, cx))),
-                        )
-                        .child(
-                            Button::new("trimmer-save-over", "Overwrite")
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.run_export(true, false, cx))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children(share_select)
-                        .child(
-                            Button::new("trimmer-share-chat", "Share to Chat")
-                                .variant(ButtonVariant::Secondary)
-                                .size(ButtonSize::Sm)
-                                .disabled(self.busy || self.share_channels.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| this.run_export(false, true, cx))),
-                        )
-                        .when(can_publish_gallery, |d| {
-                            d.child(
-                                Button::new("trimmer-publish-gallery", "Publish to Server Clips")
-                                    .variant(ButtonVariant::Primary)
-                                    .size(ButtonSize::Sm)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.run_publish_to_gallery(cx))),
-                            )
-                        }),
-                );
+                .child(dest_switcher)
+                .child(dest_controls);
 
             div()
                 .occlude()

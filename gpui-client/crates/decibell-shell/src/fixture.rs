@@ -313,6 +313,7 @@ pub fn events() -> Vec<CoreEvent> {
             annotations_enabled: true,
             annotations_friends_only: false,
             clippable: true,
+            source_app: String::new(),
         }],
     }));
 

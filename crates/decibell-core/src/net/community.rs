@@ -667,6 +667,7 @@ impl CommunityClient {
                 annotations_friends_only: false,
                 blocked_annotators: Vec::new(),
                 allow_clipping: true,
+                source_app: String::new(),
             }),
             None,
         );
@@ -1822,6 +1823,7 @@ impl CommunityClient {
                             annotations_enabled: s.annotations_enabled,
                             annotations_friends_only: s.annotations_friends_only,
                             clippable: s.clippable,
+                            source_app: s.source_app,
                         })
                         .collect();
                     events::emit_stream_presence_updated(
@@ -2413,6 +2415,7 @@ fn map_clip_info(c: CommunityClipInfo) -> events::CommunityClipInfoPayload {
         sealed_keys: c.sealed_keys,
         codec: c.codec,
         stream_id: c.stream_id,
+        source_app: c.source_app,
     }
 }
 

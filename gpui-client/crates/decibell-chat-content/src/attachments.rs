@@ -1067,17 +1067,17 @@ fn video_surface(
     if spoiler_hidden {
         out = out.child(spoiler_cover(a_id, corners, list, revealed.clone(), cx));
     } else if !active {
-        let (btn_size, icon_size) = if cell { (38., 15.) } else { (48., 20.) };
+        let (btn_w, btn_h, icon_size) = if cell { (48., 34., 15.) } else { (60., 42., 20.) };
         out = out.child(
             div()
                 .relative()
-                .w(px(btn_size))
-                .h(px(btn_size))
+                .w(px(btn_w))
+                .h(px(btn_h))
                 .flex()
                 .items_center()
                 .justify_center()
                 .pl(px(2.))
-                .rounded_full()
+                .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(gpui::white().opacity(0.18))
                 .bg(pill_bg())

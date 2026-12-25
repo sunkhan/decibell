@@ -18,6 +18,15 @@ pub enum ActiveView {
     Clips,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipsTab {
+    #[default]
+    Gallery,
+    MyClips,
+    Moderation,
+}
+
 pub struct Navigation {
     pub active_view: ActiveView,
     pub active_server: Option<ServerId>,
@@ -29,6 +38,8 @@ pub struct Navigation {
     pub active_thread: Option<ChannelId>,
     /// Settings → the open tab (`uiStore.settingsTab`).
     pub settings_tab: SharedString,
+    /// Active sub-tab in the Server Clips view (`ActiveView::Clips`).
+    pub clips_tab: ClipsTab,
     /// Whether the user was last viewing a DM conversation (`ActiveView::Dm`) vs the Friends
     /// page (`ActiveView::Home`) before navigating away to a server or Browse.
     pub last_home_was_dm: bool,
@@ -42,6 +53,7 @@ impl Default for Navigation {
             active_channel: None,
             active_thread: None,
             settings_tab: SharedString::new_static("account"),
+            clips_tab: ClipsTab::Gallery,
             last_home_was_dm: false,
         }
     }
@@ -129,6 +141,13 @@ impl Navigation {
         let tab = tab.into();
         if self.settings_tab != tab {
             self.settings_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn set_clips_tab(&mut self, tab: ClipsTab, cx: &mut Context<Self>) {
+        if self.clips_tab != tab {
+            self.clips_tab = tab;
             cx.notify();
         }
     }

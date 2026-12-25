@@ -99,6 +99,10 @@ pub struct ClipTrimmerContext {
     pub server: Option<ServerId>,
     pub channel_id: Option<ChannelId>,
     pub initial_title: Option<SharedString>,
+    /// Captured window / game name if the clip came from a direct window stream.
+    pub source_app: Option<SharedString>,
+    /// True when opened from a server private E2EE `.dcdvr` draft (temp file on disk).
+    pub from_server_private: bool,
 }
 
 #[derive(Default)]
@@ -158,6 +162,8 @@ impl Overlays {
                 server: None,
                 channel_id: None,
                 initial_title: None,
+                source_app: None,
+                from_server_private: false,
             },
             cx,
         );
