@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use ffmpeg_sys_next as ff;
-use gpui_wgpu::WgpuSurface;
+use gpui_wgpu::{WgpuSurface, wgpu};
 
 use super::slots::{SlotRing, Work, read_luma_row};
 use super::{GpuDevice, classify, surface_color, vk_error};
