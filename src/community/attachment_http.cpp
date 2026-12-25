@@ -400,6 +400,7 @@ public:
                          chatproj::CommunityDb& db,
                          const chatproj::Authorizer* authz,
                          AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded,
+                         AttachmentHttpServer::ClipPublishedCallback on_clip_published,
                          const std::string& jwt_secret,
                          const std::string& storage_root,
                          int64_t max_attachment_bytes,
@@ -412,6 +413,7 @@ public:
           db_(db),
           authz_(authz),
           on_sb_uploaded_(std::move(on_sb_uploaded)),
+          on_clip_published_(std::move(on_clip_published)),
           jwt_secret_(jwt_secret),
           storage_root_(storage_root),
           max_attachment_bytes_(max_attachment_bytes) {}
@@ -515,8 +517,20 @@ private:
         if (req_.method == "POST" && req_.path == "/soundboard") {
             return handle_soundboard_upload();
         }
+        if (req_.method == "POST" && req_.path == "/clips/publish/init") {
+            return handle_clip_publish_init();
+        }
         int64_t id = 0;
         std::string tail;
+        if (parse_clip_publish_path(req_.path, id, tail)) {
+            if (req_.method == "PATCH" && tail.empty())         return handle_clip_publish_patch(id);
+            if (req_.method == "POST"  && tail == "/complete")  return handle_clip_publish_complete(id);
+            if (req_.method == "POST"  && tail == "/thumbnail") return handle_clip_publish_thumbnail(id);
+        }
+        if (parse_clip_path(req_.path, id, tail)) {
+            if (req_.method == "GET" && tail.empty())           return handle_clip_get(id, false);
+            if (req_.method == "GET" && tail == "/thumbnail")   return handle_clip_get(id, true);
+        }
         if (parse_soundboard_path(req_.path, id)) {
             if (req_.method == "GET") return handle_soundboard_get(id);
         }
@@ -529,6 +543,34 @@ private:
             if (req_.method == "POST"  && tail == "/thumbnail")      return handle_thumbnail_upload(id);
         }
         send_error(404, "Not Found");
+    }
+
+    // Parses "/clips/<id>" or "/clips/<id>/thumbnail".
+    static bool parse_clip_path(const std::string& path, int64_t& id_out, std::string& tail_out) {
+        constexpr const char* prefix = "/clips/";
+        constexpr size_t prefix_len = 7;
+        if (path.size() < prefix_len + 1 || std::memcmp(path.data(), prefix, prefix_len) != 0) return false;
+        size_t i = prefix_len;
+        while (i < path.size() && std::isdigit(static_cast<unsigned char>(path[i]))) ++i;
+        if (i == prefix_len) return false;
+        try { id_out = std::stoll(path.substr(prefix_len, i - prefix_len)); }
+        catch (...) { return false; }
+        tail_out = path.substr(i);
+        return id_out > 0;
+    }
+
+    // Parses "/clips/publish/<id>" or "/clips/publish/<id>/suffix".
+    static bool parse_clip_publish_path(const std::string& path, int64_t& id_out, std::string& tail_out) {
+        constexpr const char* prefix = "/clips/publish/";
+        constexpr size_t prefix_len = 15;
+        if (path.size() < prefix_len + 1 || std::memcmp(path.data(), prefix, prefix_len) != 0) return false;
+        size_t i = prefix_len;
+        while (i < path.size() && std::isdigit(static_cast<unsigned char>(path[i]))) ++i;
+        if (i == prefix_len) return false;
+        try { id_out = std::stoll(path.substr(prefix_len, i - prefix_len)); }
+        catch (...) { return false; }
+        tail_out = path.substr(i);
+        return id_out > 0;
     }
 
     // Parses "/soundboard/<id>" (no trailing suffix).
@@ -809,6 +851,7 @@ private:
         }
 
         patch_id_     = id;
+        patch_is_clip_ = false;
         patch_final_  = offset + req_.content_length;
         patch_remain_ = req_.content_length;
         patch_fp_     = fp;
@@ -877,7 +920,9 @@ private:
         }
         // Progress keeps the row off the abandoned-upload sweep, which goes
         // by idle time: a slow or paused upload is still alive.
-        db_.touch_attachment_activity(patch_id_, static_cast<int64_t>(std::time(nullptr)));
+        if (!patch_is_clip_) {
+            db_.touch_attachment_activity(patch_id_, static_cast<int64_t>(std::time(nullptr)));
+        }
         // Respond 204 with Upload-Offset so the client knows where we are.
         std::string resp =
             "HTTP/1.1 204 No Content\r\n"
@@ -1424,6 +1469,7 @@ private:
         }
 
         thumb_id_       = id;
+        thumb_is_clip_  = false;
         thumb_path_     = thumb_size_px_ != 0
             ? att->storage_path + ".thumb-" + std::to_string(thumb_size_px_) + "px.jpg"
             : att->storage_path + ".thumb.jpg";
@@ -1486,7 +1532,9 @@ private:
         }
         const int64_t bytes = static_cast<int64_t>(thumb_buf_.size());
         bool ok = false;
-        if (thumb_size_px_ == 0) {
+        if (thumb_is_clip_) {
+            ok = db_.set_clip_thumbnail_path(thumb_id_, thumb_path_);
+        } else if (thumb_size_px_ == 0) {
             // Legacy single-thumb path. Stamps the row's bytes-only field.
             ok = db_.set_attachment_thumbnail_size(thumb_id_, bytes);
         } else {
@@ -1500,6 +1548,304 @@ private:
             send_error(500, "Internal Server Error"); return;
         }
         send_response("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n" + conn_header() + "\r\n");
+    }
+
+    // ---- Clips HTTP endpoints (server-side clipping & Clips Gallery) ----
+
+    // GET /clips/<id> and GET /clips/<id>/thumbnail
+    void handle_clip_get(int64_t id, bool thumbnail) {
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
+        auto clip = db_.get_clip(id);
+        if (!clip || clip->upload_status != "ready") { send_error(404, "Not Found"); return; }
+
+        // Strict zero-knowledge access control:
+        // - Private clips (is_published == false): ONLY clipped_by_uid may read bytes or thumbnail.
+        //   Even PERM_MANAGE_CLIPS moderators get 403 Forbidden (metadata-only deletion only).
+        // - Published gallery clips: require PERM_VIEW_CLIPS_GALLERY.
+        if (!clip->is_published) {
+            if (clip->clipped_by_uid != uid_) { send_error(403, "Forbidden"); return; }
+        } else {
+            if (authz_ && !authz_->check(chatproj::Action::ViewClipsGallery, {uid_, "", 0})) {
+                send_error(403, "Forbidden"); return;
+            }
+        }
+
+        const std::string& file_path = thumbnail ? clip->thumbnail_path : clip->storage_path;
+        if (file_path.empty()) { send_error(404, "Not Found"); return; }
+
+        std::error_code ec;
+        if (!std::filesystem::exists(file_path, ec)) { send_error(404, "Not Found"); return; }
+        const int64_t total = static_cast<int64_t>(std::filesystem::file_size(file_path, ec));
+        if (ec || total <= 0) { send_error(500, "Internal Server Error"); return; }
+
+        int64_t start = 0, end = total - 1;
+        bool partial = false;
+        if (!thumbnail) {
+            const std::string range_hdr = req_.header("range");
+            if (!range_hdr.empty() && starts_with(range_hdr, "bytes=")) {
+                const std::string r = range_hdr.substr(6);
+                auto dash = r.find('-');
+                if (dash == std::string::npos) { send_error(416, "Range Not Satisfiable"); return; }
+                try {
+                    if (dash > 0) start = std::stoll(r.substr(0, dash));
+                    if (dash + 1 < r.size()) end = std::stoll(r.substr(dash + 1));
+                } catch (...) { send_error(416, "Range Not Satisfiable"); return; }
+                if (start < 0 || start >= total || end < start || end >= total) {
+                    send_error(416, "Range Not Satisfiable"); return;
+                }
+                partial = true;
+            }
+        }
+
+        auto fp = std::make_shared<std::FILE*>(std::fopen(file_path.c_str(), "rb"));
+        if (!*fp) { send_error(500, "Internal Server Error"); return; }
+        if (start > 0 && std::fseek(*fp, start, SEEK_SET) != 0) {
+            std::fclose(*fp); send_error(500, "Internal Server Error"); return;
+        }
+
+        const int64_t body_len = end - start + 1;
+        std::string headers;
+        if (partial) {
+            headers = "HTTP/1.1 206 Partial Content\r\n";
+            headers += "Content-Range: bytes " + std::to_string(start) + "-" +
+                       std::to_string(end) + "/" + std::to_string(total) + "\r\n";
+        } else {
+            headers = "HTTP/1.1 200 OK\r\n";
+        }
+        const std::string ctype = thumbnail ? "image/jpeg"
+                                            : (clip->is_published ? "video/mp4" : "application/octet-stream");
+        headers += "Content-Type: " + ctype + "\r\n";
+        headers += "X-Content-Type-Options: nosniff\r\n";
+        headers += "Content-Length: " + std::to_string(body_len) + "\r\n";
+        if (!thumbnail) headers += "Accept-Ranges: bytes\r\n";
+        headers += conn_header() + "\r\n";
+
+        auto self = shared_from_this();
+        auto hdr = std::make_shared<std::string>(std::move(headers));
+        boost::asio::async_write(socket_, boost::asio::buffer(*hdr),
+            [this, self, hdr, fp, body_len](const boost::system::error_code& write_ec, std::size_t) {
+                if (write_ec) { std::fclose(*fp); *fp = nullptr; close_now(); return; }
+                send_file_body(fp, body_len);
+            });
+    }
+
+    // POST /clips/publish/init — start resumable upload of a finalized MP4 to Server Clips gallery.
+    void handle_clip_publish_init() {
+        if (req_.content_length <= 0 || req_.content_length > 64 * 1024) {
+            send_error(400, "Bad Request"); return;
+        }
+        body_.resize(static_cast<size_t>(req_.content_length));
+        size_t already = std::min(head_buf_.size(), body_.size());
+        if (already > 0) {
+            std::memcpy(body_.data(),
+                        boost::asio::buffers_begin(head_buf_.data()).operator->(),
+                        already);
+            head_buf_.consume(already);
+        }
+        if (already == body_.size()) return do_clip_publish_init_body();
+        auto self = shared_from_this();
+        boost::asio::async_read(socket_,
+            boost::asio::buffer(body_.data() + already, body_.size() - already),
+            [this, self](const boost::system::error_code& ec, std::size_t) {
+                if (ec) { close_now(); return; }
+                do_clip_publish_init_body();
+            });
+    }
+
+    void do_clip_publish_init_body() {
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
+        if (!init_rate_limiter().allow(std::to_string(uid_))) { send_error(429, "Too Many Requests"); return; }
+
+        std::string title, channel_id, stream_id;
+        int64_t streamer_uid = 0;
+        int64_t size = 0;
+        int32_t duration_ms = 0;
+        uint32_t width = 0, height = 0;
+        int32_t codec = 1;
+        try {
+            auto j = json::parse(std::string(body_.begin(), body_.end()));
+            title = chatproj::clamp_utf8(j.value("title", std::string()), chatproj::kMaxClipTitleBytes);
+            channel_id = j.value("channelId", std::string());
+            stream_id = j.value("streamId", std::string());
+            streamer_uid = j.value("streamerUid", (int64_t)0);
+            size = j.value("size", (int64_t)0);
+            duration_ms = j.value("durationMs", 0);
+            width = j.value("width", 0u);
+            height = j.value("height", 0u);
+            codec = j.value("codec", 1);
+        } catch (...) { send_error(400, "Bad Request"); return; }
+
+        if (size <= 0 || streamer_uid <= 0) { send_error(400, "Bad Request"); return; }
+        if (max_attachment_bytes_ > 0 && size > max_attachment_bytes_) {
+            send_error(413, "Payload Too Large"); return;
+        }
+        // Require PERM_CREATE_CLIP (channel-scoped if channel_id given, else server-wide).
+        if (authz_) {
+            const bool can_create = !channel_id.empty()
+                ? static_cast<bool>(authz_->check(chatproj::Action::CreateClip, {uid_, channel_id, 0}))
+                : db_.has_permission(uid_, chatproj::perms::kCreateClip);
+            if (!can_create) { send_error(403, "Forbidden"); return; }
+        }
+        const auto cfg = db_.clip_config();
+        const int64_t storage_cap_bytes = static_cast<int64_t>(cfg.clip_storage_cap_mb) * 1024LL * 1024LL;
+        if (storage_cap_bytes > 0 && db_.total_clips_bytes() + size > storage_cap_bytes) {
+            send_error(507, "Insufficient Storage"); return;
+        }
+        {
+            std::error_code sp_ec;
+            const auto info = std::filesystem::space(storage_root_, sp_ec);
+            if (!sp_ec && static_cast<int64_t>(info.available) - size < db_.min_free_bytes()) {
+                send_error(507, "Insufficient Storage"); return;
+            }
+        }
+
+        std::filesystem::path dir = std::filesystem::path(storage_root_) / "clips";
+        std::error_code dir_ec;
+        std::filesystem::create_directories(dir, dir_ec);
+        if (dir_ec) { send_error(500, "Internal Server Error"); return; }
+
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        chatproj::DbClip clip;
+        clip.is_published = true;
+        clip.upload_status = "uploading";
+        clip.title = title;
+        clip.clipped_by_uid = uid_;
+        clip.streamer_uid = streamer_uid;
+        clip.channel_id = channel_id;
+        clip.created_at = now;
+        clip.expires_at = cfg.gallery_retention_days > 0
+            ? now + static_cast<int64_t>(cfg.gallery_retention_days) * 86400LL
+            : 0;
+        clip.duration_ms = std::clamp(duration_ms, 0, 120000);
+        clip.width = width;
+        clip.height = height;
+        clip.size_bytes = 0;
+        clip.expected_size = size;
+        clip.codec = codec;
+        clip.stream_id = stream_id;
+        const int64_t new_id = db_.insert_clip(clip);
+        if (new_id <= 0) { send_error(500, "Internal Server Error"); return; }
+
+        const std::string final_path = (dir / ("pub_" + std::to_string(new_id) + ".mp4")).string();
+        db_.set_clip_paths(new_id, final_path, "", 0);
+
+        json resp = { {"id", new_id}, {"uploadOffset", 0} };
+        send_json(201, "Created", resp.dump());
+    }
+
+    // PATCH /clips/publish/<id>
+    void handle_clip_publish_patch(int64_t id) {
+        auto clip = db_.get_clip(id);
+        if (!clip || !clip->is_published)         { send_error(404, "Not Found"); return; }
+        if (clip->upload_status != "uploading")   { send_error(409, "Conflict"); return; }
+        if (clip->clipped_by_uid != uid_)         { send_error(403, "Forbidden"); return; }
+        if (!db_.is_member(uid_))                 { send_error(403, "Forbidden"); return; }
+
+        int64_t offset = 0;
+        try { offset = std::stoll(req_.header("upload-offset")); }
+        catch (...) { send_error(400, "Bad Request"); return; }
+        if (offset < 0) { send_error(400, "Bad Request"); return; }
+
+        const std::string partial_path = clip->storage_path + ".partial";
+        std::error_code ec;
+        const int64_t cur_size = static_cast<int64_t>(
+            std::filesystem::exists(partial_path, ec)
+                ? std::filesystem::file_size(partial_path, ec) : 0);
+        if (ec) { send_error(500, "Internal Server Error"); return; }
+        if (offset != cur_size) { send_error(409, "Conflict"); return; }
+        if (req_.content_length < 0) { send_error(411, "Length Required"); return; }
+        if (clip->expected_size > 0 && req_.content_length > clip->expected_size - offset) {
+            send_error(413, "Payload Too Large"); return;
+        }
+
+        auto fp = std::make_shared<std::FILE*>(std::fopen(partial_path.c_str(), "r+b"));
+        if (!*fp) {
+            if (std::FILE* f = std::fopen(partial_path.c_str(), "w+b")) *fp = f;
+        }
+        if (!*fp) { send_error(500, "Internal Server Error"); return; }
+        if (std::fseek(*fp, offset, SEEK_SET) != 0) {
+            std::fclose(*fp); *fp = nullptr; send_error(500, "Internal Server Error"); return;
+        }
+
+        patch_id_ = id;
+        patch_is_clip_ = true;
+        patch_final_ = offset + req_.content_length;
+        patch_remain_ = req_.content_length;
+        patch_fp_ = fp;
+
+        if (head_buf_.size() > 0) {
+            auto data = head_buf_.data();
+            const size_t have = std::min<size_t>(head_buf_.size(), static_cast<size_t>(patch_remain_));
+            const char* src = boost::asio::buffers_begin(data).operator->();
+            if (std::fwrite(src, 1, have, *patch_fp_) != have) {
+                std::fclose(*patch_fp_); *patch_fp_ = nullptr; send_error(500, "Internal Server Error"); return;
+            }
+            head_buf_.consume(have);
+            patch_remain_ -= static_cast<int64_t>(have);
+        }
+        if (patch_remain_ == 0) return finish_patch();
+        read_patch_chunk();
+    }
+
+    // POST /clips/publish/<id>/thumbnail
+    void handle_clip_publish_thumbnail(int64_t id) {
+        auto clip = db_.get_clip(id);
+        if (!clip || !clip->is_published)         { send_error(404, "Not Found"); return; }
+        if (clip->clipped_by_uid != uid_)         { send_error(403, "Forbidden"); return; }
+        if (!db_.is_member(uid_))                 { send_error(403, "Forbidden"); return; }
+        if (req_.content_length <= 0 || req_.content_length > 512 * 1024) {
+            send_error(413, "Payload Too Large"); return;
+        }
+        thumb_id_ = id;
+        thumb_is_clip_ = true;
+        thumb_size_px_ = 0;
+        thumb_path_ = clip->storage_path + ".thumb.jpg";
+        thumb_remain_ = req_.content_length;
+        thumb_buf_.clear();
+        thumb_buf_.reserve(static_cast<size_t>(req_.content_length));
+        if (head_buf_.size() > 0) {
+            const size_t have = std::min<size_t>(head_buf_.size(), static_cast<size_t>(thumb_remain_));
+            const char* src = boost::asio::buffers_begin(head_buf_.data()).operator->();
+            thumb_buf_.insert(thumb_buf_.end(), src, src + have);
+            head_buf_.consume(have);
+            thumb_remain_ -= static_cast<int64_t>(have);
+        }
+        if (thumb_remain_ == 0) return finish_thumbnail();
+        read_thumbnail_chunk();
+    }
+
+    // POST /clips/publish/<id>/complete
+    void handle_clip_publish_complete(int64_t id) {
+        auto clip = db_.get_clip(id);
+        if (!clip || !clip->is_published)         { send_error(404, "Not Found"); return; }
+        if (clip->upload_status != "uploading")   { send_error(409, "Conflict"); return; }
+        if (clip->clipped_by_uid != uid_)         { send_error(403, "Forbidden"); return; }
+        if (!db_.is_member(uid_))                 { send_error(403, "Forbidden"); return; }
+
+        const std::string partial = clip->storage_path + ".partial";
+        std::error_code ec;
+        if (!std::filesystem::exists(partial, ec)) { send_error(409, "Conflict"); return; }
+        const int64_t actual = static_cast<int64_t>(std::filesystem::file_size(partial, ec));
+        if (ec) { send_error(500, "Internal Server Error"); return; }
+        if (clip->expected_size > 0 && actual != clip->expected_size) {
+            send_error(409, "Conflict"); return;
+        }
+        std::filesystem::rename(partial, clip->storage_path, ec);
+        if (ec) { send_error(500, "Internal Server Error"); return; }
+        auto finalized = db_.finalize_published_clip(id, actual);
+        if (!finalized) {
+            std::error_code revert_ec;
+            std::filesystem::rename(clip->storage_path, partial, revert_ec);
+            send_error(500, "Internal Server Error"); return;
+        }
+        if (on_clip_published_) on_clip_published_(*finalized);
+        json resp = {
+            {"id", finalized->id},
+            {"title", finalized->title},
+            {"sizeBytes", finalized->size_bytes},
+            {"isPublished", true},
+        };
+        send_json(200, "OK", resp.dump());
     }
 
     void send_file_body(std::shared_ptr<std::FILE*> fp, int64_t remaining) {
@@ -1592,8 +1938,8 @@ private:
         uid_ = 0;
         username_.clear();
         body_.clear();
-        patch_id_ = 0; patch_final_ = 0; patch_remain_ = 0; patch_fp_.reset(); patch_chunk_.clear();
-        thumb_id_ = 0; thumb_remain_ = 0; thumb_size_px_ = 0; thumb_path_.clear(); thumb_buf_.clear();
+        patch_id_ = 0; patch_is_clip_ = false; patch_final_ = 0; patch_remain_ = 0; patch_fp_.reset(); patch_chunk_.clear();
+        thumb_id_ = 0; thumb_is_clip_ = false; thumb_remain_ = 0; thumb_size_px_ = 0; thumb_path_.clear(); thumb_buf_.clear();
         sb_remain_ = 0; sb_name_.clear(); sb_emoji_.clear(); sb_volume_ = 100; sb_buf_.clear();
         arm_deadline();
         read_head();
@@ -1639,6 +1985,7 @@ private:
     chatproj::CommunityDb& db_;
     const chatproj::Authorizer* authz_;
     AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded_;
+    AttachmentHttpServer::ClipPublishedCallback on_clip_published_;
     std::string jwt_secret_;
     std::string storage_root_;
     int64_t max_attachment_bytes_;
@@ -1657,6 +2004,7 @@ private:
 
     // PATCH streaming state
     int64_t patch_id_ = 0;
+    bool patch_is_clip_ = false;
     int64_t patch_final_ = 0;
     int64_t patch_remain_ = 0;
     std::shared_ptr<std::FILE*> patch_fp_;
@@ -1664,6 +2012,7 @@ private:
 
     // Thumbnail upload state
     int64_t thumb_id_ = 0;
+    bool thumb_is_clip_ = false;
     int64_t thumb_remain_ = 0;
     int thumb_size_px_ = 0; // 0 = legacy single-file path
     std::string thumb_path_;
@@ -1735,7 +2084,8 @@ void AttachmentHttpServer::do_accept() {
                         std::shared_ptr<AttachmentConnection> conn;
                         try {
                             conn = std::make_shared<AttachmentConnection>(
-                                std::move(socket), ssl_ctx_, db_, authz_, on_soundboard_uploaded_,
+                                std::move(socket), ssl_ctx_, db_, authz_,
+                                on_soundboard_uploaded_, on_clip_published_,
                                 jwt_secret_, storage_root_, max_attachment_bytes_, &limits_, ip);
                         } catch (...) {
                             limits_.release(ip);   // never constructed: its slot isn't held

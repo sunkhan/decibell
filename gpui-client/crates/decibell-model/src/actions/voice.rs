@@ -395,6 +395,7 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
         // it encodes in: a carry must not lock an Auto stream.
         enforced_codec: live.enforced.wire(),
         blocked_annotators: Some(blocked_annotators),
+        allow_clipping: Some(settings.allow_clipping),
     }))
     .await;
     match moved {
@@ -1580,6 +1581,7 @@ fn launch_screen_share(
         annotations_friends_only: Some(model.settings.read(cx).get().stream_annotations_friends_only),
         blocked_annotators: Some(model.settings.read(cx).get().annotation_blocked_uids.clone()),
         auto_bitrate: Some(st.auto_bitrate),
+        allow_clipping: Some(st.allow_clipping),
     };
     let fps = st.fps;
     let unnamed = st.start_codec();

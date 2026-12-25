@@ -395,6 +395,7 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
                 annotations_friends_only: None,
                 blocked_annotators: None,
                 auto_bitrate: Some(false),
+                allow_clipping: Some(true),
             };
             let started = streaming::start_screen_share(args).await.map_err(|e| format!("stream-file: {e}"))?;
             if in_call {

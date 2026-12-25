@@ -145,7 +145,9 @@ pub fn titlebar_title(cx: &gpui::App) -> SharedString {
     let Some(model) = cx.try_global::<Model>() else { return SharedString::new_static("Decibell") };
     let nav = model.nav.read(cx);
     match nav.active_view {
-        decibell_model::stores::navigation::ActiveView::Server | decibell_model::stores::navigation::ActiveView::Voice => nav
+        decibell_model::stores::navigation::ActiveView::Server
+        | decibell_model::stores::navigation::ActiveView::Voice
+        | decibell_model::stores::navigation::ActiveView::Clips => nav
             .active_server
             .and_then(|id| model.servers.read(cx).get(id).map(|s| s.name.clone()))
             .unwrap_or_else(|| SharedString::new_static("Decibell")),

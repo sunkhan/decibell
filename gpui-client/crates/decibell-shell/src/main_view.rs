@@ -134,7 +134,7 @@ impl Render for MainView {
 
         // The sidebar for the view, built on first show and dropped when it goes.
         let sidebar: Option<AnyView> = match view {
-            ActiveView::Server | ActiveView::Voice => {
+            ActiveView::Server | ActiveView::Voice | ActiveView::Clips => {
                 self.dm_sidebar = None;
                 let panel = self.panel.clone();
                 Some(self.server_sidebar.get_or_insert_with(|| cx.new(|cx| ChannelSidebar::new(panel, cx))).clone().into())
@@ -161,6 +161,7 @@ impl Render for MainView {
                     ActiveView::Home => Slot::Home,
                     ActiveView::Dm => Slot::Dm,
                     ActiveView::Voice => Slot::Voice,
+                    ActiveView::Clips => Slot::Clips,
                     _ => Slot::Browse,
                 };
                 self.pane.view(slot, window, cx, None)
@@ -172,6 +173,7 @@ impl Render for MainView {
             ActiveView::Dm => ("dm", px(crate::HEADER_HEIGHT)),
             ActiveView::Home => ("home", px(crate::HEADER_HEIGHT)),
             ActiveView::Voice => ("voice", px(crate::HEADER_HEIGHT)),
+            ActiveView::Clips => ("clips", px(crate::HEADER_HEIGHT)),
             ActiveView::Browse => ("browse", px(0.)),
         };
 

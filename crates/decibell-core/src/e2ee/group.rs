@@ -740,7 +740,9 @@ impl Driver {
         };
         // Per-sender keys derive from media keys (uids), as the relay names senders.
         let names: Vec<String> = members.iter().map(|l| l.media_key()).collect();
-        let keys = EpochKeys::derive(group.epoch().as_u64(), &exporter, &names);
+        let epoch_u64 = group.epoch().as_u64();
+        crate::media::frame_crypto::record_clip_epoch(epoch_u64, &exporter);
+        let keys = EpochKeys::derive(epoch_u64, &exporter, &names);
         let next = next_ring(&self.ring.load(), keys, sealing, self.now());
         self.ring.store(Arc::new(next));
         log::info!(

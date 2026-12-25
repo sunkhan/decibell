@@ -86,6 +86,9 @@ pub struct StartScreenShareArgs {
     /// adaptive congestion control underneath it. When false (Manual mode),
     /// locks the encoder to `video_bitrate_kbps` with AIMD disabled.
     pub auto_bitrate: Option<bool>,
+    /// Allow the community server to buffer this stream for server-side clipping.
+    /// Defaults to true when absent.
+    pub allow_clipping: Option<bool>,
 }
 
 /// What `start_screen_share` encodes at: the requested size, or for
@@ -159,6 +162,7 @@ fn start_stream_packet(
             annotations_enabled,
             annotations_friends_only,
             blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
+            allow_clipping: args.allow_clipping.unwrap_or(true),
         }),
         None,
     )
@@ -797,6 +801,8 @@ pub struct MoveStreamToChannelArgs {
     pub enforced_codec: u8,
     /// Optional in-memory list of globally blocked annotator UIDs (avoids disk read).
     pub blocked_annotators: Option<Vec<i64>>,
+    /// Allow the community server to buffer this stream for server-side clipping (default true).
+    pub allow_clipping: Option<bool>,
 }
 
 /// Carry an already-running stream into a new voice channel WITHOUT restarting
@@ -878,6 +884,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             annotations_enabled,
                             annotations_friends_only,
                             blocked_annotators,
+                            allow_clipping: args.allow_clipping.unwrap_or(true),
                         }),
                         None,
                     );

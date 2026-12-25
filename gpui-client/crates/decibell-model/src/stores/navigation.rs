@@ -15,6 +15,7 @@ pub enum ActiveView {
     Browse,
     Voice,
     Dm,
+    Clips,
 }
 
 pub struct Navigation {

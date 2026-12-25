@@ -18,6 +18,7 @@ class CommunityDb;
 class Authorizer;
 class ConnectionLimits;
 struct DbSoundboardSound;
+struct DbClip;
 }
 
 // HTTP/TLS endpoint for resumable attachment upload/download. Runs alongside
@@ -56,6 +57,8 @@ public:
     void set_authz(const chatproj::Authorizer* a) { authz_ = a; }
     using SoundboardUploadCallback = std::function<void(const chatproj::DbSoundboardSound&)>;
     void set_on_soundboard_uploaded(SoundboardUploadCallback cb) { on_soundboard_uploaded_ = std::move(cb); }
+    using ClipPublishedCallback = std::function<void(const chatproj::DbClip&)>;
+    void set_on_clip_published(ClipPublishedCallback cb) { on_clip_published_ = std::move(cb); }
     int64_t max_attachment_bytes() const { return max_attachment_bytes_; }
     const std::string& storage_root() const { return storage_root_; }
 
@@ -72,6 +75,7 @@ private:
     chatproj::CommunityDb& db_;
     const chatproj::Authorizer* authz_ = nullptr;
     SoundboardUploadCallback on_soundboard_uploaded_;
+    ClipPublishedCallback on_clip_published_;
     std::string jwt_secret_;
     std::string storage_root_;
     int64_t max_attachment_bytes_;

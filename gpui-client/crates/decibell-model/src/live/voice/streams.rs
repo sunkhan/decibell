@@ -43,6 +43,7 @@ pub struct StreamInfo {
     pub takeover_friends_only: bool,
     pub annotations_enabled: bool,
     pub annotations_friends_only: bool,
+    pub clippable: bool,
 }
 
 impl From<&StreamInfoPayload> for StreamInfo {
@@ -62,6 +63,7 @@ impl From<&StreamInfoPayload> for StreamInfo {
             takeover_friends_only: s.takeover_friends_only,
             annotations_enabled: s.annotations_enabled,
             annotations_friends_only: s.annotations_friends_only,
+            clippable: s.clippable,
         }
     }
 }
@@ -699,6 +701,7 @@ mod tests {
             takeover_friends_only: false,
             annotations_enabled: true,
             annotations_friends_only: false,
+            clippable: false,
         }
     }
 

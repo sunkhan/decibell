@@ -1099,6 +1099,7 @@ mod tests {
             takeover_friends_only: false,
             annotations_enabled: true,
             annotations_friends_only: false,
+            clippable: false,
         };
 
         cx.update(|cx| {

@@ -400,6 +400,19 @@ message Packet {
     P2P_TRANSFER_SETTINGS_RES     = 242;  // central→requester
     P2P_TRANSFER_SETTINGS_SET_REQ = 243;  // client→central: update P2P enabled/policy or whitelist
     P2P_TRANSFER_SETTINGS_UPDATED = 244;  // central→all user devices: multi-device sync
+    // Community server-side clipping & Clips Gallery (docs/superpowers/specs/2026-12-25-server-side-clipping-design.md).
+    CLIP_CONFIG_UPDATE_REQ        = 245;  // client→community (MANAGE_SERVER)
+    CLIP_CONFIG_UPDATE_RES        = 246;  // community→requester
+    CLIP_CONFIG_UPDATED           = 247;  // community→all members (also pushed after auth)
+    CLIP_CREATE_REQ               = 248;  // client→community (in voice, CREATE_CLIP)
+    CLIP_CREATE_RES               = 249;  // community→requester
+    CLIP_LIST_REQ                 = 250;  // client→community
+    CLIP_LIST_RES                 = 251;  // community→requester
+    CLIP_DELETE_REQ               = 252;  // client→community (owner or MANAGE_CLIPS)
+    CLIP_DELETE_RES               = 253;  // community→requester
+    CLIP_DELETED                  = 254;  // community→gallery viewers / owner
+    CLIP_GALLERY_UPSERT           = 255;  // community→gallery viewers: clip published to gallery
+    STREAM_CLIP_LIMIT_NOTIFY      = 256;  // community→streamer: max clippable streams limit hit
   }
 
   Type type = 1;
@@ -685,6 +698,18 @@ message Packet {
     P2pTransferSettingsResponse   p2p_transfer_settings_res     = 242;
     P2pTransferSettingsSetRequest p2p_transfer_settings_set_req = 243;
     P2pTransferSettingsUpdated    p2p_transfer_settings_updated = 244;
+    ClipConfigUpdateRequest       clip_config_update_req        = 245;
+    ClipConfigUpdateResponse      clip_config_update_res        = 246;
+    CommunityClipConfig           clip_config_updated           = 247;
+    ClipCreateRequest             clip_create_req               = 248;
+    ClipCreateResponse            clip_create_res               = 249;
+    ClipListRequest               clip_list_req                 = 250;
+    ClipListResponse              clip_list_res                 = 251;
+    ClipDeleteRequest             clip_delete_req               = 252;
+    ClipDeleteResponse            clip_delete_res               = 253;
+    ClipDeleted                   clip_deleted                  = 254;
+    CommunityClipInfo             clip_gallery_upsert           = 255;
+    StreamClipLimitNotify         stream_clip_limit_notify      = 256;
   }
 }
 
@@ -1630,6 +1655,9 @@ message JoinVoiceRequest {
   // client that pre-dates negotiation; server treats that as "H.264
   // decode/encode only, conservative ceilings" for back-compat.
   ClientCapabilities capabilities = 2;
+  // Privacy opt-out: when true, the server must never store this user's
+  // AUDIO_SEALED packets in any server-side DVR clip buffer.
+  bool clip_opt_out = 3;
 }
 
 message LeaveVoiceRequest {
@@ -1662,6 +1690,10 @@ message VoicePresenceUpdate {
 message VoiceStateNotify {
   bool is_muted = 1;
   bool is_deafened = 2;
+  // Privacy opt-out: mirrors the user's "Allow my voice in clips" setting (inverted).
+  // When flipped to true mid-session, the server immediately purges this user's
+  // buffered voice packets from active DVR rings.
+  bool clip_opt_out = 3;
 }
 
 message VideoStreamInfo {
@@ -1691,6 +1723,8 @@ message VideoStreamInfo {
   bool annotations_enabled = 13;
   // True when only accepted friends may annotate this stream.
   bool annotations_friends_only = 14;
+  // True when the community server is actively DVR-buffering this stream for server-side clips.
+  bool clippable = 15;
 }
 
 message StreamPresenceUpdate {
@@ -1722,6 +1756,8 @@ message StartStreamRequest {
   bool annotations_friends_only = 12;
   // Optional initial list of account UIDs blocked from annotating this stream (capped at 256).
   repeated int64 blocked_annotators = 13;
+  // True when the streamer permits community server-side DVR buffering of this stream.
+  bool allow_clipping = 14;
 }
 
 message StopStreamRequest {
@@ -2149,6 +2185,9 @@ enum Permission {
   // --- 64-bit permission bits (> 1<<30, beyond protobuf int32 enum range; carried in uint64 bitfields) ---
   // PERM_USE_SOUNDBOARD        = 1ull << 31 (2147483648) — play soundboard sounds in voice (channel-overwritable, default on)
   // PERM_MANAGE_SOUNDBOARD     = 1ull << 32 (4294967296) — upload, edit, and delete server soundboards (server-wide, default off)
+  // PERM_CREATE_CLIP           = 1ull << 33 (8589934592) — create server-side clips from clippable streams (channel-overwritable, default on)
+  // PERM_VIEW_CLIPS_GALLERY    = 1ull << 34 (17179869184) — browse, watch, and download published Server Clips (server-wide, default on)
+  // PERM_MANAGE_CLIPS          = 1ull << 35 (34359738368) — delete any published or unshared private clip (server-wide, default off)
 }
 
 message RoleInfo {
@@ -2432,6 +2471,8 @@ message StorageInfoResponse {
   repeated StorageLargestItem  largest    = 12;  // highest first, capped
   int64  soundboard_bytes = 13;   // SUM(size_bytes) of live soundboard sounds
   int64  soundboard_count = 14;   // live soundboard sound rows
+  int64  clips_bytes      = 15;   // SUM(size_bytes) of stored private + published clips
+  int64  clips_count      = 16;   // total stored clip rows
 }
 message StorageConfigSetRequest {
   int64 min_free_bytes = 1;  // clamped server-side to a sane range
@@ -3810,4 +3851,115 @@ message P2pTransferSettingsUpdated {
   bool   enabled = 3;
   P2pTransferPolicy policy = 4;
   repeated P2pWhitelistEntry whitelist = 5;
+}
+
+// --- Community Server-Side Clipping & Clips Gallery ---
+// Zero-knowledge server-side rolling DVR for MLS-encrypted streams + shared
+// Clips Gallery. See docs/superpowers/specs/2026-12-25-server-side-clipping-design.md.
+
+enum ClipDvrMode {
+  CLIP_DVR_OFF  = 0;
+  CLIP_DVR_RAM  = 1;  // default: rolling in-memory ring buffer
+  CLIP_DVR_DISK = 2;  // rolling temporary segment files on disk
+}
+
+message CommunityClipConfig {
+  ClipDvrMode dvr_mode = 1;
+  // Maximum concurrent streams the server will DVR-buffer (0 = unlimited, default 4).
+  int32 max_clippable_streams = 2;
+  // Rolling DVR window per stream in seconds (default 60, clamped [15, 60]).
+  int32 max_duration_secs = 3;
+  // Global rolling DVR memory/disk cap across all buffered streams in MiB (default 512).
+  int32 dvr_buffer_cap_mb = 4;
+  // Total disk cap for frozen private clips + published gallery clips in MiB (default 5120).
+  int32 clip_storage_cap_mb = 5;
+  // Days before unshared private clips expire automatically (default 7, clamped [1, 365]).
+  int32 private_retention_days = 6;
+  // Days before published gallery clips expire (default 0 = keep forever, clamped [0, 3650]).
+  int32 gallery_retention_days = 7;
+}
+
+message ClipConfigUpdateRequest {
+  CommunityClipConfig config = 1;
+}
+
+message ClipConfigUpdateResponse {
+  bool success = 1;
+  string message = 2;
+  CommunityClipConfig config = 3;
+}
+
+message CommunityClipInfo {
+  int64      id = 1;
+  bool       is_published = 2;
+  string     title = 3;
+  int64      clipped_by_uid = 4;
+  string     clipped_by_name = 5;
+  int64      streamer_uid = 6;
+  string     streamer_name = 7;
+  string     channel_id = 8;
+  int64      created_at = 9;     // unix seconds
+  int64      expires_at = 10;    // unix seconds, 0 = never
+  int32      duration_ms = 11;
+  uint32     width = 12;
+  uint32     height = 13;
+  int64      size_bytes = 14;
+  // False for unshared moderation entries (moderators never see private content or thumbnails).
+  bool       has_thumbnail = 15;
+  // Self-escrowed MLS epoch exporters sealed to clipped_by_uid's static X25519 key.
+  // ONLY populated for the owner's own private clips; always empty for gallery & moderation rows.
+  bytes      sealed_keys = 16;
+  VideoCodec codec = 17;
+  string     stream_id = 18;
+}
+
+message ClipCreateRequest {
+  string channel_id = 1;
+  int64  streamer_uid = 2;
+  int32  duration_secs = 3;      // 0 = server max_duration_secs
+  bytes  sealed_keys = 4;        // <= 16 KiB opaque E2EE key escrow blob
+  string title = 5;              // optional initial title (<= 128 bytes)
+  bytes  thumbnail_jpeg = 6;     // optional fallback JPEG thumbnail (<= 256 KiB)
+}
+
+message ClipCreateResponse {
+  bool              success = 1;
+  string            message = 2;
+  CommunityClipInfo clip = 3;
+}
+
+message ClipListRequest {}
+
+message ClipListResponse {
+  bool                       success = 1;
+  string                     message = 2;
+  // Caller's own private frozen encrypted clips (includes sealed_keys + has_thumbnail).
+  repeated CommunityClipInfo my_clips = 3;
+  // Published MP4 clips in the Server Clips gallery (requires PERM_VIEW_CLIPS_GALLERY).
+  repeated CommunityClipInfo gallery_clips = 4;
+  // Other users' unshared private clips (metadata-only, requires PERM_MANAGE_CLIPS;
+  // sealed_keys is always empty and has_thumbnail is always false).
+  repeated CommunityClipInfo unshared_clips = 5;
+}
+
+message ClipDeleteRequest {
+  int64 clip_id = 1;
+}
+
+message ClipDeleteResponse {
+  bool   success = 1;
+  string message = 2;
+  int64  clip_id = 3;
+}
+
+message ClipDeleted {
+  int64 clip_id = 1;
+  bool  was_published = 2;
+}
+
+message StreamClipLimitNotify {
+  string channel_id = 1;
+  int32  max_clippable_streams = 2;
+  int32  active_clippable_streams = 3;
+  string message = 4;
 }

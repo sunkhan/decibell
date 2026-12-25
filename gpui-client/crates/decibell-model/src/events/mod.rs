@@ -330,6 +330,118 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             }
         }
 
+        // ── Community server-side clipping & Clips Gallery ──
+        E::ClipConfigUpdated(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+            comm.clips.update(cx, |cl, cx| cl.set_config(p.config.clone(), cx));
+        }
+        E::ClipConfigUpdateResponded(p) => {
+            if p.success {
+                let server = crate::ids::ServerId::from_wire(&p.server_id);
+                let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+                comm.clips.update(cx, |cl, cx| cl.set_config(p.config.clone(), cx));
+            }
+            answer(model, E::ClipConfigUpdateResponded(p), cx);
+        }
+        E::ClipCreated(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            if p.success {
+                if let Some(clip) = p.clip.clone() {
+                    let dur = crate::actions::clips::format_clip_duration(clip.duration_ms.max(0) as u64);
+                    let size = crate::actions::clips::format_clip_size(clip.size_bytes.max(0) as u64);
+                    let fallback: gpui::SharedString = if clip.streamer_name.is_empty() {
+                        format!("user_{}", clip.streamer_uid).into()
+                    } else {
+                        clip.streamer_name.clone().into()
+                    };
+                    let streamer = model.users.read(cx).name_of(clip.streamer_uid, &fallback).to_string();
+                    let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+                    comm.clips.update(cx, |cl, cx| cl.upsert_my_clip(clip, cx));
+                    let m_action = model.clone();
+                    let action = crate::stores::toasts::ToastAction {
+                        label: gpui::SharedString::from("Open Clips"),
+                        run: std::rc::Rc::new(move |cx| {
+                            m_action.nav.update(cx, |n, cx| {
+                                n.set_active_server(Some(server), cx);
+                                n.set_active_view(crate::stores::navigation::ActiveView::Clips, cx);
+                            });
+                            crate::actions::clips::fetch_server_clips(server, cx);
+                        }),
+                    };
+                    model.toasts.update(cx, |t, cx| {
+                        t.push(
+                            crate::stores::toasts::Severity::Success,
+                            "Clip saved to server",
+                            Some(gpui::SharedString::from(format!("{streamer} · {dur} · {size}"))),
+                            Some(std::time::Duration::from_secs(8)),
+                            Some(action),
+                            cx,
+                        );
+                    });
+                }
+            } else if !p.message.is_empty() {
+                model.toasts.update(cx, |t, cx| {
+                    t.error("Couldn't create server clip", Some(p.message.clone().into()), cx);
+                });
+            }
+            answer(model, E::ClipCreated(p), cx);
+        }
+        E::ClipListReceived(p) => {
+            if p.success {
+                let server = crate::ids::ServerId::from_wire(&p.server_id);
+                let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+                comm.clips.update(cx, |cl, cx| {
+                    cl.set_lists(
+                        p.my_clips.clone(),
+                        p.gallery_clips.clone(),
+                        p.unshared_clips.clone(),
+                        cx,
+                    );
+                });
+            }
+            answer(model, E::ClipListReceived(p), cx);
+        }
+        E::ClipDeleteResponded(p) => {
+            if !p.success && !p.message.is_empty() {
+                model.toasts.update(cx, |t, cx| {
+                    t.error("Couldn't delete clip", Some(p.message.clone().into()), cx);
+                });
+            }
+            answer(model, E::ClipDeleteResponded(p), cx);
+        }
+        E::ClipDeleted(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            if let Some(comm) = model.community(server, cx) {
+                comm.clips.update(cx, |cl, cx| cl.remove_clip(p.clip_id, cx));
+            }
+        }
+        E::ClipGalleryUpserted(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+            comm.clips.update(cx, |cl, cx| cl.upsert_gallery_clip(p.clip.clone(), cx));
+        }
+        E::StreamClipLimitReached(p) => {
+            let body = if p.message.is_empty() {
+                format!(
+                    "Server clippable stream limit reached ({} max). Server-side clipping is disabled for this stream.",
+                    p.max_clippable_streams
+                )
+            } else {
+                p.message.clone()
+            };
+            model.toasts.update(cx, |t, cx| {
+                t.push(
+                    crate::stores::toasts::Severity::Warning,
+                    "Server clipping limit reached",
+                    Some(gpui::SharedString::from(body)),
+                    Some(std::time::Duration::from_secs(10)),
+                    None,
+                    cx,
+                );
+            });
+        }
+
         // ── Direct P2P file transfers ──
         E::P2pTransferUpdate(snap) => {
             let prev_state = model

@@ -107,7 +107,7 @@ impl TabId {
             TabId::Plugins => "Plugins",
             TabId::Audio => "Audio",
             TabId::Sounds => "Sounds",
-            TabId::Clips => "Clips",
+            TabId::Clips => "Local Clipping",
             TabId::Keybinds => "Keybinds",
             TabId::Network => "Network",
             TabId::Codecs => "Codecs",

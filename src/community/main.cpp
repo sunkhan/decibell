@@ -43,6 +43,7 @@
 #include "../common/udp_packet.hpp"
 #include "udp_path.hpp"
 #include "db.hpp"
+#include "clip_dvr.hpp"
 #include "attachment_http.hpp"
 #include "rate_limit.hpp"
 #include "connection_limits.hpp"
@@ -249,6 +250,62 @@ chatproj::Packet build_soundboard_config_packet(const chatproj::DbSoundboardConf
     chatproj::Packet p;
     p.set_type(chatproj::Packet::SOUNDBOARD_CONFIG_UPDATED);
     fill_soundboard_config(p.mutable_soundboard_config_updated(), c);
+    return p;
+}
+
+void fill_clip_config(chatproj::CommunityClipConfig* out, const chatproj::DbClipConfig& c) {
+    out->set_dvr_mode(static_cast<chatproj::ClipDvrMode>(std::clamp(c.dvr_mode, 0, 2)));
+    out->set_max_clippable_streams(c.max_clippable_streams);
+    out->set_max_duration_secs(c.max_duration_secs);
+    out->set_dvr_buffer_cap_mb(c.dvr_buffer_cap_mb);
+    out->set_clip_storage_cap_mb(c.clip_storage_cap_mb);
+    out->set_private_retention_days(c.private_retention_days);
+    out->set_gallery_retention_days(c.gallery_retention_days);
+}
+
+void fill_clip_info(chatproj::CommunityClipInfo* out,
+                    const chatproj::DbClip& c,
+                    bool include_secrets) {
+    out->set_id(c.id);
+    out->set_is_published(c.is_published);
+    out->set_title(c.title);
+    out->set_clipped_by_uid(c.clipped_by_uid);
+    out->set_clipped_by_name(c.clipped_by_name);
+    out->set_streamer_uid(c.streamer_uid);
+    out->set_streamer_name(c.streamer_name);
+    out->set_channel_id(c.channel_id);
+    out->set_created_at(c.created_at);
+    out->set_expires_at(c.expires_at);
+    out->set_duration_ms(c.duration_ms);
+    out->set_width(c.width);
+    out->set_height(c.height);
+    out->set_size_bytes(c.size_bytes);
+    out->set_codec(static_cast<chatproj::VideoCodec>(c.codec));
+    out->set_stream_id(c.stream_id);
+    if (include_secrets) {
+        out->set_has_thumbnail(!c.thumbnail_path.empty());
+        if (!c.sealed_keys.empty()) {
+            out->set_sealed_keys(c.sealed_keys.data(), c.sealed_keys.size());
+        }
+    } else if (c.is_published) {
+        out->set_has_thumbnail(!c.thumbnail_path.empty());
+    } else {
+        // Zero-knowledge moderation metadata: never expose thumbnail or keys.
+        out->set_has_thumbnail(false);
+    }
+}
+
+chatproj::Packet build_clip_config_packet(const chatproj::DbClipConfig& c) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::CLIP_CONFIG_UPDATED);
+    fill_clip_config(p.mutable_clip_config_updated(), c);
+    return p;
+}
+
+chatproj::Packet build_clip_gallery_upsert_packet(const chatproj::DbClip& c) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::CLIP_GALLERY_UPSERT);
+    fill_clip_info(p.mutable_clip_gallery_upsert(), c, false);
     return p;
 }
 
@@ -676,6 +733,24 @@ public:
     void broadcast_soundboard_upsert(const chatproj::DbSoundboardSound& sound);
     void broadcast_soundboard_deleted(int64_t sound_id);
     void broadcast_soundboard_config(const chatproj::DbSoundboardConfig& cfg);
+    void init_clip_dvr();
+    chatproj::ClipDvrManager* clip_dvr() const { return clip_dvr_.get(); }
+    const std::string& attachments_root() const { return attachments_root_; }
+    void dvr_set_user_opt_out(int64_t uid, bool opt_out) {
+        if (clip_dvr_) clip_dvr_->set_user_opt_out(uid, opt_out);
+    }
+    void dvr_record_voice_audio(const std::string& ch, int64_t uid, uint8_t pkt_type, const char* data, size_t len) {
+        if (clip_dvr_) clip_dvr_->enqueue_voice_audio(ch, uid, pkt_type, data, len);
+    }
+    void dvr_record_stream_audio(const std::string& ch, int64_t uid, uint8_t pkt_type, const char* data, size_t len) {
+        if (clip_dvr_) clip_dvr_->enqueue_stream_audio(ch, uid, pkt_type, data, len);
+    }
+    void dvr_record_video(const std::string& ch, int64_t uid, uint8_t pkt_type, bool is_kf, const char* data, size_t len) {
+        if (clip_dvr_) clip_dvr_->enqueue_video(ch, uid, pkt_type, is_kf, data, len);
+    }
+    void broadcast_clip_config(const chatproj::DbClipConfig& cfg);
+    void broadcast_clip_gallery_upsert(const chatproj::DbClip& clip);
+    void broadcast_clip_deleted(int64_t clip_id, bool was_published, int64_t owner_uid);
     bool relay_soundboard_play(const std::string& channel_id,
                                int64_t uid,
                                const chatproj::DbSoundboardSound& sound,
@@ -823,7 +898,8 @@ public:
                       chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
                       bool takeover_enabled = false, bool takeover_friends_only = false,
                       bool annotations_enabled = false, bool annotations_friends_only = false,
-                      const std::vector<int64_t>& blocked_annotators = {});
+                      const std::vector<int64_t>& blocked_annotators = {},
+                      bool allow_clipping = false);
     void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
                                      bool enabled, bool friends_only);
     void set_stream_annotations_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
@@ -1040,6 +1116,7 @@ private:
         bool takeover_friends_only = false;
         bool annotations_enabled = false;
         bool annotations_friends_only = false;
+        bool clippable = false;
         // Host-managed per-stream blocked annotator UIDs (enforced server-side before fan-out).
         std::unordered_set<int64_t> blocked_annotators;
         // Session that started this stream. On a reconnect the same user
@@ -1114,6 +1191,7 @@ private:
     chatproj::CommunityDb* db_ = nullptr;
     const chatproj::Authorizer* authz_ = nullptr;
     chatproj::SearchWorker* search_ = nullptr;
+    std::unique_ptr<chatproj::ClipDvrManager> clip_dvr_;
 
     // Central-sync config (populated once at startup via set_central_sync).
     std::string central_host_;
@@ -1424,8 +1502,10 @@ public:
     void set_can_speak(bool v) { can_speak_ = v; }
     bool is_muted() const { return is_muted_; }
     bool is_deafened() const { return is_deafened_; }
+    bool clip_opt_out() const { return clip_opt_out_; }
     void set_muted(bool m) { is_muted_ = m; }
     void set_deafened(bool d) { is_deafened_ = d; }
+    void set_clip_opt_out(bool v) { clip_opt_out_ = v; }
 
 private:
     void do_write() {
@@ -1726,6 +1806,9 @@ private:
             // member role_ids and gate its admin UI without a round trip.
             send_packet(build_role_list_packet(manager_.db()));
             send_packet(build_soundboard_list_packet(manager_.db()));
+            if (auto* db = manager_.db()) {
+                send_packet(build_clip_config_packet(db->clip_config()));
+            }
             manager_.send_initial_voice_presences(shared_from_this());
             // Roster delta: a brand-new or renamed member, or a returning
             // member flipping online — one MemberInfo to everyone. Not for
@@ -1904,6 +1987,8 @@ private:
             if (!current_voice_channel_.empty() && current_voice_channel_ != target_channel) {
                 manager_.stop_stream(shared_from_this(), current_voice_channel_);
             }
+            clip_opt_out_ = jvr.clip_opt_out();
+            manager_.dvr_set_user_opt_out(uid_, clip_opt_out_);
             manager_.join_voice_channel(shared_from_this(), target_channel, current_voice_channel_);
             current_voice_channel_ = target_channel;
             std::cout << "[Community] " << username_ << " joined voice channel " << target_channel << "\n";
@@ -2318,7 +2403,7 @@ private:
                 req.resolution_width(), req.resolution_height(),
                 chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only(),
                 req.annotations_enabled(), req.annotations_friends_only(),
-                blocked_annotators);
+                blocked_annotators, req.allow_clipping());
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -2498,11 +2583,13 @@ private:
             send_packet(response);
         }
 
-        // --- VOICE STATE NOTIFY (mute/deafen) ---
+        // --- VOICE STATE NOTIFY (mute/deafen/clip opt-out) ---
         else if (packet.type() == chatproj::Packet::VOICE_STATE_NOTIFY) {
             const auto& notify = packet.voice_state_notify();
             is_muted_ = notify.is_muted();
             is_deafened_ = notify.is_deafened();
+            clip_opt_out_ = notify.clip_opt_out();
+            manager_.dvr_set_user_opt_out(uid_, clip_opt_out_);
             if (!current_voice_channel_.empty()) {
                 manager_.broadcast_voice_presence(current_voice_channel_);
             }
@@ -5069,6 +5156,259 @@ private:
             }
         }
 
+        // --- SERVER-SIDE CLIPPING & CLIPS GALLERY ---
+        else if (packet.type() == chatproj::Packet::CLIP_CONFIG_UPDATE_REQ) {
+            const auto& req = packet.clip_config_update_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::CLIP_CONFIG_UPDATE_RES);
+            auto* res = p.mutable_clip_config_update_res();
+            if (auto a = manager_.authz().check(chatproj::Action::ManageServer, {uid_, "", 0}); !a) {
+                res->set_success(false);
+                res->set_message(a.reason);
+                send_packet(p);
+                return;
+            }
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            chatproj::DbClipConfig next;
+            if (req.has_config()) {
+                const auto& c = req.config();
+                next.dvr_mode = static_cast<int32_t>(c.dvr_mode());
+                next.max_clippable_streams = c.max_clippable_streams();
+                next.max_duration_secs = c.max_duration_secs();
+                next.dvr_buffer_cap_mb = c.dvr_buffer_cap_mb();
+                next.clip_storage_cap_mb = c.clip_storage_cap_mb();
+                next.private_retention_days = c.private_retention_days();
+                next.gallery_retention_days = c.gallery_retention_days();
+            }
+            const auto applied = db->set_clip_config(next);
+            if (auto* dvr = manager_.clip_dvr()) {
+                chatproj::ClipDvrConfig dcfg;
+                dcfg.dvr_mode = applied.dvr_mode;
+                dcfg.max_clippable_streams = applied.max_clippable_streams;
+                dcfg.max_duration_secs = applied.max_duration_secs;
+                dcfg.dvr_buffer_cap_mb = applied.dvr_buffer_cap_mb;
+                dvr->update_config(dcfg);
+            }
+            db->add_audit(uid_, username_, "clip_config", 0, "", "",
+                          "dvr_mode=" + std::to_string(applied.dvr_mode) +
+                          " max_streams=" + std::to_string(applied.max_clippable_streams) +
+                          " max_dur=" + std::to_string(applied.max_duration_secs));
+            res->set_success(true);
+            fill_clip_config(res->mutable_config(), applied);
+            send_packet(p);
+            manager_.broadcast_clip_config(applied);
+        }
+        else if (packet.type() == chatproj::Packet::CLIP_CREATE_REQ) {
+            const auto& req = packet.clip_create_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::CLIP_CREATE_RES);
+            auto* res = p.mutable_clip_create_res();
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(p);
+            };
+            auto* db = manager_.db();
+            auto* dvr = manager_.clip_dvr();
+            if (!db || !dvr) { fail("Server clipping is not initialized."); return; }
+            if (current_voice_channel_.empty() || req.channel_id() != current_voice_channel_) {
+                fail("Join the voice channel to clip a live stream.");
+                return;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::CreateClip, {uid_, current_voice_channel_, 0}); !a) {
+                fail(a.reason);
+                return;
+            }
+            if (req.streamer_uid() <= 0) {
+                fail("No target stream selected.");
+                return;
+            }
+            if (req.sealed_keys().size() > chatproj::kMaxClipSealedKeysBytes) {
+                fail("Escrowed clip keys payload is too large.");
+                return;
+            }
+            const auto cfg = db->clip_config();
+            if (cfg.dvr_mode == 0) {
+                fail("Server-side clipping is disabled on this server.");
+                return;
+            }
+            if (!dvr->is_stream_clippable(current_voice_channel_, req.streamer_uid())) {
+                fail("This stream is not clippable on the server.");
+                return;
+            }
+            const int64_t storage_cap_bytes = static_cast<int64_t>(cfg.clip_storage_cap_mb) * 1024LL * 1024LL;
+            if (storage_cap_bytes > 0 && db->total_clips_bytes() >= storage_cap_bytes) {
+                fail("Server clip storage cap reached. Delete old clips to free space.");
+                return;
+            }
+            {
+                std::error_code sp_ec;
+                const auto info = std::filesystem::space(manager_.attachments_root(), sp_ec);
+                if (!sp_ec && static_cast<int64_t>(info.available) < db->min_free_bytes()) {
+                    fail("Server disk headroom limit reached.");
+                    return;
+                }
+            }
+
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            chatproj::DbClip row;
+            row.is_published = false;
+            row.upload_status = "ready";
+            row.title = chatproj::clamp_utf8(req.title(), chatproj::kMaxClipTitleBytes);
+            row.clipped_by_uid = uid_;
+            row.streamer_uid = req.streamer_uid();
+            row.channel_id = current_voice_channel_;
+            row.created_at = now;
+            row.expires_at = cfg.private_retention_days > 0
+                ? now + static_cast<int64_t>(cfg.private_retention_days) * 86400LL
+                : 0;
+            row.sealed_keys = req.sealed_keys();
+            row.stream_id = std::to_string(req.streamer_uid()) + "_screen";
+            const int64_t clip_id = db->insert_clip(row);
+            if (clip_id <= 0) {
+                fail("Failed to allocate clip record.");
+                return;
+            }
+
+            std::filesystem::path clips_dir = std::filesystem::path(manager_.attachments_root()) / "clips";
+            std::error_code dir_ec;
+            std::filesystem::create_directories(clips_dir, dir_ec);
+            const std::string dvr_path = (clips_dir / ("priv_" + std::to_string(clip_id) + ".dcdvr")).string();
+            const std::string thumb_path = (clips_dir / ("priv_" + std::to_string(clip_id) + ".thumb.jpg")).string();
+
+            const auto fr = dvr->freeze_clip(current_voice_channel_, req.streamer_uid(), req.duration_secs(), dvr_path);
+            if (!fr.ok) {
+                db->delete_clip(clip_id);
+                fail(fr.error);
+                return;
+            }
+
+            // Snapshot the latest cached stream thumbnail JPEG (or optional client fallback <= 256 KiB).
+            std::string saved_thumb;
+            std::vector<uint8_t> thumb_bytes;
+            if (manager_.get_thumbnail(uid_, req.streamer_uid(), thumb_bytes) && !thumb_bytes.empty()) {
+                std::ofstream tf(thumb_path, std::ios::binary | std::ios::trunc);
+                if (tf) {
+                    tf.write(reinterpret_cast<const char*>(thumb_bytes.data()), thumb_bytes.size());
+                    if (tf.good()) saved_thumb = thumb_path;
+                }
+            } else if (!req.thumbnail_jpeg().empty() && req.thumbnail_jpeg().size() <= 256 * 1024 &&
+                       req.thumbnail_jpeg().size() >= 2 &&
+                       static_cast<uint8_t>(req.thumbnail_jpeg()[0]) == 0xFF &&
+                       static_cast<uint8_t>(req.thumbnail_jpeg()[1]) == 0xD8) {
+                std::ofstream tf(thumb_path, std::ios::binary | std::ios::trunc);
+                if (tf) {
+                    tf.write(req.thumbnail_jpeg().data(), req.thumbnail_jpeg().size());
+                    if (tf.good()) saved_thumb = thumb_path;
+                }
+            }
+
+            // Update duration/resolution/codec/paths in-place on the allocated DB row.
+            if (!db->update_clip_frozen(clip_id, fr.duration_ms, fr.width, fr.height,
+                                        fr.size_bytes, fr.codec, dvr_path, saved_thumb)) {
+                db->delete_clip(clip_id);
+                std::error_code rm_ec;
+                std::filesystem::remove(dvr_path, rm_ec);
+                if (!saved_thumb.empty()) std::filesystem::remove(saved_thumb, rm_ec);
+                fail("Failed to save clip metadata.");
+                return;
+            }
+            auto saved = db->get_clip(clip_id);
+            res->set_success(true);
+            if (saved) {
+                fill_clip_info(res->mutable_clip(), *saved, true);
+            }
+            send_packet(p);
+        }
+        else if (packet.type() == chatproj::Packet::CLIP_LIST_REQ) {
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::CLIP_LIST_RES);
+            auto* res = p.mutable_clip_list_res();
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            res->set_success(true);
+            for (const auto& c : db->list_my_private_clips(uid_)) {
+                fill_clip_info(res->add_my_clips(), c, true);
+            }
+            if (manager_.authz().check(chatproj::Action::ViewClipsGallery, {uid_, "", 0})) {
+                for (const auto& c : db->list_gallery_clips()) {
+                    fill_clip_info(res->add_gallery_clips(), c, false);
+                }
+            }
+            if (manager_.authz().check(chatproj::Action::ManageClips, {uid_, "", 0})) {
+                for (const auto& c : db->list_unshared_clips_for_mod(uid_)) {
+                    fill_clip_info(res->add_unshared_clips(), c, false);
+                }
+            }
+            send_packet(p);
+        }
+        else if (packet.type() == chatproj::Packet::CLIP_DELETE_REQ) {
+            const auto& req = packet.clip_delete_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::CLIP_DELETE_RES);
+            auto* res = p.mutable_clip_delete_res();
+            res->set_clip_id(req.clip_id());
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            auto existing = db->get_clip(req.clip_id());
+            if (!existing) {
+                res->set_success(false);
+                res->set_message("Clip not found.");
+                send_packet(p);
+                return;
+            }
+            const bool is_owner = existing->clipped_by_uid == uid_;
+            const bool can_manage = static_cast<bool>(
+                manager_.authz().check(chatproj::Action::ManageClips, {uid_, "", 0}));
+            if (!is_owner && !can_manage) {
+                res->set_success(false);
+                res->set_message("You don't have permission to delete this clip.");
+                send_packet(p);
+                return;
+            }
+            auto deleted = db->delete_clip(req.clip_id());
+            if (!deleted) {
+                res->set_success(false);
+                res->set_message("Clip not found.");
+                send_packet(p);
+                return;
+            }
+            std::error_code rm_ec;
+            if (!deleted->storage_path.empty()) {
+                std::filesystem::remove(deleted->storage_path, rm_ec);
+                std::filesystem::remove(deleted->storage_path + ".partial", rm_ec);
+            }
+            if (!deleted->thumbnail_path.empty()) {
+                std::filesystem::remove(deleted->thumbnail_path, rm_ec);
+            }
+            if (!is_owner) {
+                db->add_audit(uid_, username_,
+                              deleted->is_published ? "clip_delete_gallery" : "clip_delete_private",
+                              deleted->clipped_by_uid, deleted->clipped_by_name,
+                              deleted->channel_id,
+                              "clip_id=" + std::to_string(deleted->id));
+            }
+            res->set_success(true);
+            send_packet(p);
+            manager_.broadcast_clip_deleted(deleted->id, deleted->is_published, deleted->clipped_by_uid);
+        }
+
         // --- STORAGE INFO (MANAGE_SERVER) ---
         else if (packet.type() == chatproj::Packet::STORAGE_INFO_REQ) {
             chatproj::Packet p;
@@ -6109,6 +6449,7 @@ private:
             case T::THREAD_MEMBERS_REQ:
             case T::REACTION_USERS_REQ:
             case T::SOUNDBOARD_LIST_REQ:
+            case T::CLIP_LIST_REQ:
                 return &query_bucket_;
             case T::CHANNEL_UPDATE_REQ:
             case T::CHANNEL_WIPE_REQ:
@@ -6146,6 +6487,9 @@ private:
             case T::SOUNDBOARD_UPDATE_REQ:
             case T::SOUNDBOARD_DELETE_REQ:
             case T::SOUNDBOARD_CONFIG_UPDATE_REQ:
+            case T::CLIP_CONFIG_UPDATE_REQ:
+            case T::CLIP_CREATE_REQ:
+            case T::CLIP_DELETE_REQ:
                 return &admin_bucket_;
             default:
                 *rule = RateRule::Free;
@@ -6489,6 +6833,7 @@ private:
     chatproj::UdpPath media_path_;
     bool is_muted_ = false;
     bool is_deafened_ = false;
+    bool clip_opt_out_ = false;
     bool server_muted_ = false;
     bool can_speak_ = true;
     bool server_deafened_ = false;
@@ -6645,13 +6990,20 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
                                   chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
                                   bool takeover_enabled, bool takeover_friends_only,
                                   bool annotations_enabled, bool annotations_friends_only,
-                                  const std::vector<int64_t>& blocked_annotators) {
+                                  const std::vector<int64_t>& blocked_annotators,
+                                  bool allow_clipping) {
+    chatproj::ClipRegisterResult clip_reg;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Enforce stream limit (0 = unlimited)
         if (max_streams_per_channel_ > 0 && active_streams_[channel_id].size() >= max_streams_per_channel_) {
             std::cout << "[Community] Stream limit reached in " << channel_id << ", rejecting " << session->get_username() << "\n";
             return;
+        }
+        if (clip_dvr_) {
+            clip_reg = clip_dvr_->register_stream(
+                channel_id, session->get_uid(), allow_clipping,
+                static_cast<int32_t>(chosen_codec), width, height);
         }
         StreamInfo info;
         info.has_audio = has_audio;
@@ -6664,6 +7016,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.takeover_friends_only = takeover_friends_only;
         info.annotations_enabled = annotations_enabled;
         info.annotations_friends_only = annotations_friends_only;
+        info.clippable = clip_reg.clippable;
         for (int64_t buid : blocked_annotators) {
             if (buid > 0 && buid != session->get_uid() && info.blocked_annotators.size() < 256) {
                 info.blocked_annotators.insert(buid);
@@ -6672,6 +7025,18 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.owner = session;
         info.owner_name = session->get_username();
         active_streams_[channel_id][session->get_uid()] = info;
+    }
+    if (clip_reg.limit_hit) {
+        chatproj::Packet np;
+        np.set_type(chatproj::Packet::STREAM_CLIP_LIMIT_NOTIFY);
+        auto* n = np.mutable_stream_clip_limit_notify();
+        n->set_channel_id(channel_id);
+        n->set_max_clippable_streams(clip_reg.max_clippable_streams);
+        n->set_active_clippable_streams(clip_reg.active_clippable_streams);
+        n->set_message("Server clippable stream limit reached (" +
+                       std::to_string(clip_reg.max_clippable_streams) +
+                       " max). Your stream is live, but server-side clipping is disabled for it.");
+        session->send_packet_external(np);
     }
     broadcast_stream_presence(channel_id);
 }
@@ -6760,6 +7125,9 @@ void SessionManager::stop_stream(std::shared_ptr<Session> session, const std::st
         }
     }
     if (removed) {
+        if (clip_dvr_) {
+            clip_dvr_->unregister_stream(channel_id, session->get_uid());
+        }
         // Drop any cached thumbnail for this streamer; popup viewers will now
         // get an empty response and stop polling once the next stream-presence
         // event removes the entry from their streamsByUser map.
@@ -6812,6 +7180,7 @@ void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
                 info->set_takeover_friends_only(pair.second.takeover_friends_only);
                 info->set_annotations_enabled(pair.second.annotations_enabled);
                 info->set_annotations_friends_only(pair.second.annotations_friends_only);
+                info->set_clippable(pair.second.clippable);
             }
         }
         packet.SerializeToString(&serialized);
@@ -7420,6 +7789,64 @@ void SessionManager::broadcast_soundboard_config(const chatproj::DbSoundboardCon
     broadcast_to_members(build_soundboard_config_packet(cfg));
 }
 
+void SessionManager::init_clip_dvr() {
+    if (!db_) return;
+    const std::string tmp = attachments_root_.empty() ? "dvr_tmp" : (attachments_root_ + "/dvr_tmp");
+    clip_dvr_ = std::make_unique<chatproj::ClipDvrManager>(tmp);
+    const auto c = db_->clip_config();
+    chatproj::ClipDvrConfig dcfg;
+    dcfg.dvr_mode = c.dvr_mode;
+    dcfg.max_clippable_streams = c.max_clippable_streams;
+    dcfg.max_duration_secs = c.max_duration_secs;
+    dcfg.dvr_buffer_cap_mb = c.dvr_buffer_cap_mb;
+    clip_dvr_->update_config(dcfg);
+}
+
+void SessionManager::broadcast_clip_config(const chatproj::DbClipConfig& cfg) {
+    broadcast_to_members(build_clip_config_packet(cfg));
+}
+
+void SessionManager::broadcast_clip_gallery_upsert(const chatproj::DbClip& clip) {
+    auto framed = frame_packet(build_clip_gallery_upsert_packet(clip));
+    std::vector<std::pair<std::shared_ptr<Session>, int64_t>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& s : sessions_) {
+            if (s->is_authenticated()) targets.emplace_back(s, s->get_uid());
+        }
+    }
+    for (const auto& [session, uid] : targets) {
+        if (!authz_ || authz_->check(chatproj::Action::ViewClipsGallery, {uid, "", 0})) {
+            session->deliver(framed);
+        }
+    }
+}
+
+void SessionManager::broadcast_clip_deleted(int64_t clip_id, bool was_published, int64_t owner_uid) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::CLIP_DELETED);
+    auto* d = p.mutable_clip_deleted();
+    d->set_clip_id(clip_id);
+    d->set_was_published(was_published);
+    if (was_published) {
+        broadcast_to_members(p);
+        return;
+    }
+    auto framed = frame_packet(p);
+    std::vector<std::pair<std::shared_ptr<Session>, int64_t>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& s : sessions_) {
+            if (s->is_authenticated()) targets.emplace_back(s, s->get_uid());
+        }
+    }
+    for (const auto& [session, uid] : targets) {
+        if (uid == owner_uid || (authz_ && authz_->check(chatproj::Action::ManageClips, {uid, "", 0}))) {
+            session->deliver(framed);
+        }
+    }
+}
+
 bool SessionManager::relay_soundboard_play(const std::string& channel_id,
                                            int64_t uid,
                                            const chatproj::DbSoundboardSound& sound,
@@ -7652,6 +8079,8 @@ void SessionManager::fill_storage_info(chatproj::StorageInfoResponse* res) {
     res->set_attachment_count(u.attachment_count);
     res->set_soundboard_bytes(u.soundboard_bytes);
     res->set_soundboard_count(u.soundboard_count);
+    res->set_clips_bytes(u.clips_bytes);
+    res->set_clips_count(u.clips_count);
     res->set_min_free_bytes(db_->min_free_bytes());
     for (const auto& k : u.by_kind) {
         auto* o = res->add_by_kind();
@@ -7986,6 +8415,28 @@ void SessionManager::run_retention_sweep() {
         if (!archived_threads.empty()) {
             std::cout << "[Community] Auto-archived " << archived_threads.size()
                       << " inactive thread(s)\n";
+        }
+    }
+
+    // Prune expired server-side clips (private retention / gallery retention / abandoned uploads).
+    {
+        auto expired_clips = db_->prune_expired_clips(now, now - 3600);
+        for (const auto& c : expired_clips) {
+            std::error_code ec;
+            if (!c.storage_path.empty()) {
+                std::filesystem::remove(c.storage_path, ec);
+                std::filesystem::remove(c.storage_path + ".partial", ec);
+            }
+            if (!c.thumbnail_path.empty()) {
+                std::filesystem::remove(c.thumbnail_path, ec);
+            }
+            if (c.upload_status == "ready") {
+                broadcast_clip_deleted(c.id, c.is_published, c.clipped_by_uid);
+            }
+        }
+        if (!expired_clips.empty()) {
+            std::cout << "[Community] Retention sweep pruned " << expired_clips.size()
+                      << " expired clip(s)\n";
         }
     }
 
@@ -8575,6 +9026,11 @@ void SessionManager::handle_stream_codec_changed(
         st_it->second.width = notify.new_width();
         st_it->second.height = notify.new_height();
         st_it->second.fps = notify.new_fps();
+    }
+    if (clip_dvr_) {
+        clip_dvr_->update_stream_meta(notify.channel_id(), sender->get_uid(),
+                                      static_cast<int32_t>(notify.new_codec()),
+                                      notify.new_width(), notify.new_height());
     }
     // Rebroadcast presence so all viewers' badges update.
     broadcast_stream_presence(notify.channel_id());
@@ -9472,6 +9928,10 @@ private:
                                         if (!session->is_server_muted() && session->can_speak()) {
                                             manager_.broadcast_to_voice_channel(
                                                 udp_buffer_, bytes_recvd, channel, session, udp_socket_);
+                                            if (!session->clip_opt_out()) {
+                                                manager_.dvr_record_voice_audio(
+                                                    channel, session->get_uid(), packet_type, udp_buffer_, bytes_recvd);
+                                            }
                                         }
                                     } else if (is_stream_audio) {
                                         // Stream audio stays on voice path (small, latency-sensitive).
@@ -9480,6 +9940,8 @@ private:
                                         // recv loop only handles VIDEO / FEC.
                                         manager_.broadcast_to_watchers_voice(
                                             udp_buffer_, bytes_recvd, channel, session->get_uid(), udp_socket_);
+                                        manager_.dvr_record_stream_audio(
+                                            channel, session->get_uid(), packet_type, udp_buffer_, bytes_recvd);
                                     }
                                 }
                             }
@@ -9695,6 +10157,9 @@ private:
 
                                     manager_.broadcast_to_watchers(
                                         media_udp_buffer_, bytes_recvd, channel, session->get_uid(), media_udp_socket_);
+                                    const bool is_kf = is_video && packet->is_keyframe;
+                                    manager_.dvr_record_video(
+                                        channel, session->get_uid(), packet_type, is_kf, media_udp_buffer_, bytes_recvd);
                                 }
                             }
                         }
@@ -10011,6 +10476,7 @@ int main() {
         const int attachment_port = 8082 + 3;
         manager.set_attachment_config(attachment_port, max_attachment_bytes);
         manager.set_storage_paths(db_path, attachments_root);
+        manager.init_clip_dvr();
         // Seed the min-free headroom from the env var while it's still at the
         // built-in default; the Storage tab is the source of truth thereafter
         // (same DB-wins pattern as server name).
@@ -10028,6 +10494,10 @@ int main() {
         attachment_server.set_on_soundboard_uploaded(
             [&manager](const chatproj::DbSoundboardSound& sound) {
                 manager.broadcast_soundboard_upsert(sound);
+            });
+        attachment_server.set_on_clip_published(
+            [&manager](const chatproj::DbClip& clip) {
+                manager.broadcast_clip_gallery_upsert(clip);
             });
         std::cout << "Decibell Community Server running on port 8082...\n";
         std::cout << "[Community] Owner uid: " << db.owner_uid()

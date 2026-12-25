@@ -31,6 +31,7 @@
 //! verifier, exact pin); see the hand-off notes for the side-effect-free constructor core
 //! should grow.
 
+pub mod clips;
 pub mod crypto;
 mod error;
 pub mod fetch;

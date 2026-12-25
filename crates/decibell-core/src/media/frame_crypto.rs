@@ -38,7 +38,7 @@
 //! pipeline, the video sender and the video receive thread through an
 //! `ArcSwap`, so the hot paths never lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,6 +47,7 @@ use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use arc_swap::ArcSwap;
 use ring::hkdf;
+use zeroize::Zeroizing;
 
 use super::frame_pool::FrameBuf;
 use super::packet::SENDER_ID_SIZE;
@@ -595,6 +596,140 @@ pub type SharedKeyRing = Arc<ArcSwap<KeyRing>>;
 
 pub fn new_shared(username: &str) -> SharedKeyRing {
     Arc::new(ArcSwap::from_pointee(KeyRing::empty(username)))
+}
+
+// ── Rolling MLS epoch archive for server-side clip self-escrow ──────────────
+// Retains at most 64 recent `(epoch, 32-byte exporter)` pairs from the last
+// 120 seconds (~3 KiB worst case) so when the user clips a server-buffered
+// stream, we can escrow every epoch covering the 60 s DVR window to our own
+// X25519 identity key. Zeroized on drop and cleared on voice leave / logout.
+
+const CLIP_ARCHIVE_RETENTION: Duration = Duration::from_secs(120);
+const CLIP_ARCHIVE_MAX_EPOCHS: usize = 64;
+
+struct ClipEpochArchive {
+    entries: VecDeque<(u32, Zeroizing<[u8; 32]>, Instant)>,
+}
+
+impl ClipEpochArchive {
+    fn new() -> Self {
+        Self { entries: VecDeque::new() }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((_, _, ts)) = self.entries.front() {
+            if self.entries.len() > 1 && now.saturating_duration_since(*ts) > CLIP_ARCHIVE_RETENTION {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.entries.len() > CLIP_ARCHIVE_MAX_EPOCHS {
+            self.entries.pop_front();
+        }
+    }
+}
+
+fn clip_epoch_archive() -> &'static Mutex<ClipEpochArchive> {
+    static ARCHIVE: OnceLock<Mutex<ClipEpochArchive>> = OnceLock::new();
+    ARCHIVE.get_or_init(|| Mutex::new(ClipEpochArchive::new()))
+}
+
+/// Record the current MLS epoch's 32-byte exporter into the rolling clip archive.
+pub fn record_clip_epoch(epoch: u64, exporter: &[u8]) {
+    if exporter.len() != 32 {
+        return;
+    }
+    let mut secret = Zeroizing::new([0u8; 32]);
+    secret.copy_from_slice(exporter);
+    let now = Instant::now();
+    let mut arch = clip_epoch_archive().lock().unwrap_or_else(|e| e.into_inner());
+    let ep = epoch as u32;
+    if let Some(existing) = arch.entries.iter_mut().find(|(e, _, _)| *e == ep) {
+        existing.1 = secret;
+        existing.2 = now;
+    } else {
+        arch.entries.push_back((ep, secret, now));
+    }
+    arch.prune(now);
+}
+
+/// Clear and zeroize all archived MLS clip epochs (called on voice leave / logout).
+pub fn clear_clip_epoch_archive() {
+    let mut arch = clip_epoch_archive().lock().unwrap_or_else(|e| e.into_inner());
+    arch.entries.clear();
+}
+
+/// Snapshot all archived `(epoch, exporter)` pairs from the current voice session.
+pub fn snapshot_clip_epochs() -> Vec<(u32, [u8; 32])> {
+    let now = Instant::now();
+    let mut arch = clip_epoch_archive().lock().unwrap_or_else(|e| e.into_inner());
+    arch.prune(now);
+    arch.entries.iter().map(|(e, s, _)| (*e, **s)).collect()
+}
+
+/// Derive a single `(sender, kind)` 32-byte AES-256-GCM key from an MLS epoch exporter.
+pub fn derive_sender_kind_key(exporter: &[u8; 32], sender: &str, kind: Kind) -> Zeroizing<[u8; 32]> {
+    let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, exporter);
+    let mut info = Vec::with_capacity(KEY_DOMAIN.len() + sender.len() + 16);
+    info.extend_from_slice(KEY_DOMAIN);
+    info.push(0);
+    info.extend_from_slice(sender.as_bytes());
+    info.push(0);
+    info.extend_from_slice(kind.label());
+    let mut out = Zeroizing::new([0u8; 32]);
+    prk.expand(&[&info], Len32)
+        .and_then(|o| o.fill(&mut *out))
+        .expect("HKDF expand of a 32-byte key cannot fail");
+    out
+}
+
+/// Offline stateless decryption of a sealed audio payload (`.dcdvr` replay) using
+/// a historical epoch exporter secret. Returns `None` on wrong key/epoch/AAD/tag.
+pub fn open_audio_with_exporter(
+    exporter: &[u8; 32],
+    kind: Kind,
+    sender: &str,
+    sequence: u16,
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    if sealed.len() < AUDIO_SEAL_OVERHEAD {
+        return None;
+    }
+    let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
+    let key = derive_sender_kind_key(exporter, sender, kind);
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&*key).ok()?;
+    let aad = audio_aad(kind, sender, sequence);
+    cipher
+        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
+        .ok()
+}
+
+/// Offline stateless decryption of a reassembled sealed video frame (`.dcdvr` replay)
+/// using a historical epoch exporter secret.
+pub fn open_video_frame_with_exporter(
+    exporter: &[u8; 32],
+    sender: &str,
+    frame_id: u32,
+    is_keyframe: bool,
+    codec: u8,
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    if sealed.len() < VIDEO_SEAL_OVERHEAD {
+        return None;
+    }
+    let salt = u32::from_le_bytes(sealed[4..8].try_into().ok()?);
+    let key = derive_sender_kind_key(exporter, sender, Kind::Video);
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&salt.to_le_bytes());
+    nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&*key).ok()?;
+    let aad = video_aad(sender, frame_id, is_keyframe, codec);
+    cipher
+        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad })
+        .ok()
 }
 
 fn name_bytes(username: &str) -> [u8; SENDER_ID_SIZE] {

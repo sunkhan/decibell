@@ -20,6 +20,7 @@
 pub mod annotations;
 pub mod calls;
 pub mod clip_trimmer;
+pub mod clips_view;
 pub mod codecs;
 pub mod dock;
 #[cfg(feature = "fixtures")]
@@ -79,6 +80,7 @@ pub fn init(cx: &mut App) {
     video_events::install(cx);
     players::Players::install(cx);
     decibell_shell::register_pane(cx, decibell_shell::Slot::Voice, |_, cx| cx.new(pane::VoicePane::new).into());
+    decibell_shell::register_pane(cx, decibell_shell::Slot::Clips, |_, cx| cx.new(clips_view::ServerClipsPane::new).into());
     decibell_shell::register_pane(cx, decibell_shell::Slot::DmCallStage, |_, cx| cx.new(calls::CallStage::new).into());
     // Each overlay watches everything it draws, so it is drawn cached: the main layout renders
     // for every change on its path (a latency readout's), and they replay instead of rendering.

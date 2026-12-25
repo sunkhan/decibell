@@ -211,6 +211,14 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::StreamAnnotationPolicy(_)
         | E::P2pTransferUpdate(_)
         | E::P2pTransferRemoved(_)
-        | E::P2pTransferSettingsUpdated(_) => {}
+        | E::P2pTransferSettingsUpdated(_)
+        | E::ClipConfigUpdated(_)
+        | E::ClipConfigUpdateResponded(_)
+        | E::ClipCreated(_)
+        | E::ClipListReceived(_)
+        | E::ClipDeleteResponded(_)
+        | E::ClipDeleted(_)
+        | E::ClipGalleryUpserted(_)
+        | E::StreamClipLimitReached(_) => {}
     }
 }

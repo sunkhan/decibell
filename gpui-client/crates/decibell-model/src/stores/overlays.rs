@@ -91,6 +91,16 @@ pub struct MembershipRevocationNotice {
     pub expires_at: i64,
 }
 
+/// Context for the Clip Trimmer modal (which recent clip is open, plus optional community
+/// server context enabling "Publish to Server Clips").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipTrimmerContext {
+    pub clip_id: u64,
+    pub server: Option<ServerId>,
+    pub channel_id: Option<ChannelId>,
+    pub initial_title: Option<SharedString>,
+}
+
 #[derive(Default)]
 pub struct Overlays {
     pub active_modal: Option<SharedString>,
@@ -106,6 +116,8 @@ pub struct Overlays {
     pub membership_revocation: Option<MembershipRevocationNotice>,
     /// The recent clip id open in the Clip Trimmer modal.
     pub clip_trimmer_id: Option<u64>,
+    /// Optional server/channel context for the active Clip Trimmer session.
+    pub clip_trimmer_ctx: Option<ClipTrimmerContext>,
 }
 
 impl Overlays {
@@ -140,13 +152,27 @@ impl Overlays {
     }
 
     pub fn open_clip_trimmer(&mut self, clip_id: u64, cx: &mut Context<Self>) {
+        self.open_clip_trimmer_with_ctx(
+            ClipTrimmerContext {
+                clip_id,
+                server: None,
+                channel_id: None,
+                initial_title: None,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_clip_trimmer_with_ctx(&mut self, ctx: ClipTrimmerContext, cx: &mut Context<Self>) {
         self.active_modal = Some(SharedString::new_static(modal::CLIP_TRIMMER));
-        self.clip_trimmer_id = Some(clip_id);
+        self.clip_trimmer_id = Some(ctx.clip_id);
+        self.clip_trimmer_ctx = Some(ctx);
         cx.notify();
     }
 
     pub fn close_clip_trimmer(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.clip_trimmer_id.take().is_some();
+        changed |= self.clip_trimmer_ctx.take().is_some();
         if self.active_modal.as_deref() == Some(modal::CLIP_TRIMMER) {
             self.active_modal = None;
             changed = true;

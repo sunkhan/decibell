@@ -1845,6 +1845,43 @@ impl Render for ChannelSidebar {
                 this.child(server_menu(server.unwrap(), self.shown.invite, self.header_bounds.clone(), cx))
             });
 
+        let clips_nav_row = server.map(|srv| {
+            let clips_active = view == ActiveView::Clips;
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .border_b_1()
+                .border_color(t.color_border_divider)
+                .child(
+                    div()
+                        .id("sidebar-server-clips")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(t.radius_md)
+                        .px_2()
+                        .py_1p5()
+                        .cursor_pointer()
+                        .when(clips_active, |d| d.bg(t.color_surface_active))
+                        .when(!clips_active, |d| d.hover(|s| s.bg(t.color_surface_hover)))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            actions::clips::open_server_clips_view(srv, cx);
+                        })
+                        .child(
+                            Icon::new(IconName::TransfersKindVideo)
+                                .size(px(15.))
+                                .color(if clips_active { t.color_accent } else { t.color_text_muted }),
+                        )
+                        .child(
+                            Label::new("Clips")
+                                .size(13.)
+                                .weight(if clips_active { 600. } else { 500. })
+                                .color(if clips_active { t.color_text_bright } else { t.color_text_secondary }),
+                        ),
+                )
+        });
+
         let list = div()
             .id("channel-list-area")
             .relative()
@@ -1853,6 +1890,7 @@ impl Render for ChannelSidebar {
             .flex()
             .flex_col()
             .child(self.list_bounds.probe())
+            .children(clips_nav_row)
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if let Some(server) = server
                     && this.shown.manage_channels

@@ -307,7 +307,12 @@ impl Dock {
         let show_audio = show_share && streaming_audio_button_shown(cx);
         let show_stop = self.focused.is_some_and(|u| u != me);
         let watched_clip = actions::clips::watched_clip_target(cx);
-        let show_clip = self.clips_enabled && (streaming || watched_clip.is_some());
+        let server_clip_avail = (streaming
+            && actions::clips::server_clip_target(decibell_core::media::clip::ClipSourceKind::OwnStream, cx).is_some())
+            || (watched_clip.is_some()
+                && actions::clips::server_clip_target(decibell_core::media::clip::ClipSourceKind::WatchedStream, cx)
+                    .is_some());
+        let show_clip = server_clip_avail || (self.clips_enabled && (streaming || watched_clip.is_some()));
         let show_annotate = crate::annotations::can_annotate_focused(self.focused, cx);
         let show_clear_annotations = streaming && actions::annotations::has_own_stream_annotations(cx);
         let show_mid_divider =

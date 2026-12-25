@@ -19,8 +19,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_core::events::{
-    BanInfoPayload, ChannelInfoPayload, ChannelOverwritePayload, ForumTagPayload, InviteInfoPayload,
-    MemberInfoPayload, RoleInfoPayload, SoundboardConfigPayload, SoundboardSoundPayload, ThreadInfoPayload,
+    BanInfoPayload, ChannelInfoPayload, ChannelOverwritePayload, CommunityClipConfigPayload,
+    CommunityClipInfoPayload, ForumTagPayload, InviteInfoPayload, MemberInfoPayload,
+    RoleInfoPayload, SoundboardConfigPayload, SoundboardSoundPayload, ThreadInfoPayload,
 };
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Task};
 
@@ -42,6 +43,7 @@ pub struct Community {
     pub roster: Entity<Roster>,
     pub moderation: Entity<Moderation>,
     pub soundboard: Entity<Soundboard>,
+    pub clips: Entity<CommunityClips>,
 }
 
 pub struct Communities {
@@ -84,6 +86,7 @@ impl Communities {
             }),
             moderation: cx.new(|_| Moderation::default()),
             soundboard: cx.new(|_| Soundboard::default()),
+            clips: cx.new(|_| CommunityClips::default()),
         };
         self.map.insert(id, community.clone());
         cx.notify();
@@ -1371,6 +1374,88 @@ impl Soundboard {
 
     pub fn total_bytes(&self) -> i64 {
         self.sounds.iter().map(|s| s.size_bytes.max(0)).sum()
+    }
+}
+
+/// Community server-side clipping config, caller's private clips, shared gallery clips,
+/// and (for `PERM_MANAGE_CLIPS`) metadata-only unshared private clips of other members.
+pub struct CommunityClips {
+    pub config: CommunityClipConfigPayload,
+    pub config_received: bool,
+    pub my_clips: Vec<CommunityClipInfoPayload>,
+    pub gallery_clips: Vec<CommunityClipInfoPayload>,
+    pub unshared_clips: Vec<CommunityClipInfoPayload>,
+    pub loaded: bool,
+}
+
+impl Default for CommunityClips {
+    fn default() -> Self {
+        Self {
+            config: CommunityClipConfigPayload {
+                dvr_mode: 1, // RAM default
+                max_clippable_streams: 4,
+                max_duration_secs: 60,
+                dvr_buffer_cap_mb: 512,
+                clip_storage_cap_mb: 5120,
+                private_retention_days: 7,
+                gallery_retention_days: 0,
+            },
+            config_received: false,
+            my_clips: Vec::new(),
+            gallery_clips: Vec::new(),
+            unshared_clips: Vec::new(),
+            loaded: false,
+        }
+    }
+}
+
+impl CommunityClips {
+    pub fn set_config(&mut self, config: CommunityClipConfigPayload, cx: &mut Context<Self>) {
+        self.config = config;
+        self.config_received = true;
+        cx.notify();
+    }
+
+    pub fn set_lists(
+        &mut self,
+        my_clips: Vec<CommunityClipInfoPayload>,
+        gallery_clips: Vec<CommunityClipInfoPayload>,
+        unshared_clips: Vec<CommunityClipInfoPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        self.my_clips = my_clips;
+        self.gallery_clips = gallery_clips;
+        self.unshared_clips = unshared_clips;
+        self.loaded = true;
+        cx.notify();
+    }
+
+    pub fn upsert_my_clip(&mut self, clip: CommunityClipInfoPayload, cx: &mut Context<Self>) {
+        if let Some(slot) = self.my_clips.iter_mut().find(|c| c.id == clip.id) {
+            *slot = clip;
+        } else {
+            self.my_clips.insert(0, clip);
+        }
+        cx.notify();
+    }
+
+    pub fn upsert_gallery_clip(&mut self, clip: CommunityClipInfoPayload, cx: &mut Context<Self>) {
+        if let Some(slot) = self.gallery_clips.iter_mut().find(|c| c.id == clip.id) {
+            *slot = clip;
+        } else {
+            self.gallery_clips.insert(0, clip);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_clip(&mut self, clip_id: i64, cx: &mut Context<Self>) {
+        let before = self.my_clips.len() + self.gallery_clips.len() + self.unshared_clips.len();
+        self.my_clips.retain(|c| c.id != clip_id);
+        self.gallery_clips.retain(|c| c.id != clip_id);
+        self.unshared_clips.retain(|c| c.id != clip_id);
+        if self.my_clips.len() + self.gallery_clips.len() + self.unshared_clips.len() != before {
+            cx.notify();
+        }
     }
 }
 

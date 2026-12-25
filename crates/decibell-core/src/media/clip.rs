@@ -125,6 +125,18 @@ pub struct SavedClipInfo {
     pub speakers: Vec<ClipSpeakerInfo>,
 }
 
+/// Metadata for importing a server-frozen `.dcdvr` clip into the local Clip Trimmer.
+#[derive(Debug, Clone)]
+pub struct ServerDvrClipMeta {
+    pub server_clip_id: i64,
+    pub streamer_uid: i64,
+    pub source_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub codec_wire: u8,
+    pub own_uid: i64,
+}
+
 /// Request to trim / re-export an existing recent clip with per-speaker audio toggles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1417,6 +1429,360 @@ impl ClipRecorder {
         Ok(path)
     }
 
+    /// Decrypt and import a server-frozen `.dcdvr` clip using the unsealed MLS epoch
+    /// exporters (`[(epoch_u32, exporter_32B)]`). Reassembles video + FEC, decrypts
+    /// stream audio and per-speaker voice audio (strictly enforcing `FLAG_NO_CLIP`
+    /// with retroactive purge), writes a playable faststart MP4 to the local cache
+    /// directory, and registers the separated tracks in `recent_clips` so the Clip
+    /// Trimmer & Per-Speaker Audio Mixer opens it identically to a local clip.
+    pub fn import_server_dvr_clip(
+        &self,
+        dvr_path: &Path,
+        epochs: &[(u32, [u8; 32])],
+        meta: &ServerDvrClipMeta,
+    ) -> Result<SavedClipInfo, String> {
+        use std::io::Read as _;
+
+        use super::frame_crypto::{
+            open_audio_with_exporter, open_video_frame_with_exporter, Kind,
+            PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_STREAM_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
+        };
+        use super::packet::{UdpAudioPacket, PACKET_TYPE_AUDIO, PACKET_TYPE_STREAM_AUDIO};
+        use super::pipeline::{FLAG_NO_CLIP, FLAG_SILENCE, FLAG_STEREO};
+        use super::video_packet::{
+            FecFragment, VideoFragment, PACKET_TYPE_FEC, PACKET_TYPE_VIDEO, WIRE_DESCRIPTION_MAGIC,
+        };
+        use super::video_receiver::VideoReceiver;
+
+        let mut file = std::fs::File::open(dvr_path)
+            .map_err(|e| format!("Failed to open server clip file: {e}"))?;
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)
+            .map_err(|_| "Server clip file is truncated or invalid.".to_string())?;
+        if &magic != b"DCDVR1\0\0" {
+            return Err("Unsupported server clip file format.".into());
+        }
+
+        let epoch_map: HashMap<u32, [u8; 32]> = epochs.iter().copied().collect();
+        let mut receiver = VideoReceiver::new();
+        let mut ready = Vec::new();
+
+        let mut detected_codec = ClipVideoCodec::from_wire_byte(meta.codec_wire);
+        let mut video_frames: Vec<VideoInputFrame> = Vec::new();
+        let mut stream_audio: Vec<BufferedOpusPacket> = Vec::new();
+        let mut voice_by_uid: BTreeMap<i64, Vec<BufferedOpusPacket>> = BTreeMap::new();
+        let mut opted_out_uids: HashSet<i64> = HashSet::new();
+        let mut silence_break_by_uid: HashMap<i64, Option<u16>> = HashMap::new();
+
+        let mut hdr = [0u8; 19];
+        let mut raw = Vec::with_capacity(1400);
+
+        loop {
+            match file.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(format!("Failed reading server clip file: {e}")),
+            }
+            let ts_us = i64::from_le_bytes(hdr[0..8].try_into().unwrap()).max(0);
+            let pkt_type = hdr[8];
+            let sender_uid = i64::from_le_bytes(hdr[9..17].try_into().unwrap());
+            let len = u16::from_le_bytes([hdr[17], hdr[18]]) as usize;
+            if len == 0 || len > 1600 {
+                continue;
+            }
+            raw.resize(len, 0);
+            if file.read_exact(&mut raw).is_err() {
+                break;
+            }
+
+            match pkt_type {
+                PACKET_TYPE_VIDEO_SEALED | PACKET_TYPE_VIDEO | PACKET_TYPE_FEC => {
+                    if pkt_type == PACKET_TYPE_FEC {
+                        if let Some(fec) = FecFragment::parse(&raw) {
+                            receiver.process_fec(&fec, &mut ready);
+                        }
+                    } else if let Some(frag) = VideoFragment::parse(&raw) {
+                        receiver.process_fragment(&frag, &mut ready);
+                    }
+                    for frame in ready.drain(..) {
+                        let codec_opt = ClipVideoCodec::from_wire_byte(frame.codec);
+                        if detected_codec.is_none() {
+                            detected_codec = codec_opt;
+                        }
+                        let plain_bytes = if pkt_type == PACKET_TYPE_VIDEO {
+                            frame.data.to_vec()
+                        } else {
+                            let bytes: &[u8] = &frame.data;
+                            if bytes.len() < 4 {
+                                continue;
+                            }
+                            let epoch = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                            let Some(exporter) = epoch_map.get(&epoch) else {
+                                continue;
+                            };
+                            let Some(opened) = open_video_frame_with_exporter(
+                                exporter,
+                                &frame.streamer_id,
+                                frame.frame_id,
+                                frame.is_keyframe,
+                                frame.codec,
+                                bytes,
+                            ) else {
+                                continue;
+                            };
+                            opened
+                        };
+
+                        // Strip optional in-band decoder description (`WIRE_DESCRIPTION_MAGIC`).
+                        let (data, description) = if plain_bytes.len() >= 8
+                            && plain_bytes[0..4] == WIRE_DESCRIPTION_MAGIC
+                        {
+                            let desc_len = u32::from_be_bytes(plain_bytes[4..8].try_into().unwrap()) as usize;
+                            if 8 + desc_len <= plain_bytes.len() {
+                                (
+                                    Arc::<[u8]>::from(&plain_bytes[8 + desc_len..]),
+                                    Some(Arc::<[u8]>::from(&plain_bytes[8..8 + desc_len])),
+                                )
+                            } else {
+                                (Arc::<[u8]>::from(plain_bytes.as_slice()), None)
+                            }
+                        } else {
+                            (Arc::<[u8]>::from(plain_bytes.as_slice()), None)
+                        };
+
+                        video_frames.push(VideoInputFrame {
+                            pts_us: ts_us,
+                            is_keyframe: frame.is_keyframe,
+                            data,
+                            description,
+                        });
+                    }
+                }
+                PACKET_TYPE_STREAM_AUDIO_SEALED | PACKET_TYPE_STREAM_AUDIO => {
+                    let Some(pkt) = UdpAudioPacket::from_bytes(&raw) else { continue };
+                    let sender_str = pkt.sender_id_str();
+                    let payload = pkt.payload_data();
+                    let opus = if pkt_type == PACKET_TYPE_STREAM_AUDIO {
+                        payload.to_vec()
+                    } else {
+                        if payload.len() < 4 { continue; }
+                        let epoch = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let Some(exporter) = epoch_map.get(&epoch) else { continue };
+                        let Some(opened) = open_audio_with_exporter(
+                            exporter,
+                            Kind::StreamAudio,
+                            &sender_str,
+                            pkt.sequence,
+                            payload,
+                        ) else { continue };
+                        opened
+                    };
+                    if !opus.is_empty() {
+                        stream_audio.push(BufferedOpusPacket {
+                            pts_us: ts_us,
+                            seq: Some(pkt.sequence),
+                            stereo: true,
+                            talkspurt_break: false,
+                            break_after_seq: None,
+                            opus,
+                        });
+                    }
+                }
+                PACKET_TYPE_AUDIO_SEALED | PACKET_TYPE_AUDIO => {
+                    if sender_uid <= 0 || opted_out_uids.contains(&sender_uid) {
+                        continue;
+                    }
+                    let Some(pkt) = UdpAudioPacket::from_bytes(&raw) else { continue };
+                    let sender_str = pkt.sender_id_str();
+                    let payload = pkt.payload_data();
+                    let opened = if pkt_type == PACKET_TYPE_AUDIO {
+                        payload.to_vec()
+                    } else {
+                        if payload.len() < 4 { continue; }
+                        let epoch = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let Some(exporter) = epoch_map.get(&epoch) else { continue };
+                        let Some(plain) = open_audio_with_exporter(
+                            exporter,
+                            Kind::Voice,
+                            &sender_str,
+                            pkt.sequence,
+                            payload,
+                        ) else { continue };
+                        plain
+                    };
+                    let (flags, opus_data) = if opened.len() > 1 {
+                        (opened[0], &opened[1..])
+                    } else {
+                        (0u8, opened.as_slice())
+                    };
+                    // Cryptographic ground-truth opt-out enforcement (retroactive purge).
+                    if flags & FLAG_NO_CLIP != 0 {
+                        opted_out_uids.insert(sender_uid);
+                        voice_by_uid.remove(&sender_uid);
+                        continue;
+                    }
+                    if flags & FLAG_SILENCE != 0 || opus_data.is_empty() {
+                        silence_break_by_uid.insert(sender_uid, Some(pkt.sequence));
+                        continue;
+                    }
+                    let break_seq = silence_break_by_uid.remove(&sender_uid).flatten();
+                    voice_by_uid.entry(sender_uid).or_default().push(BufferedOpusPacket {
+                        pts_us: ts_us,
+                        seq: Some(pkt.sequence),
+                        stereo: flags & FLAG_STEREO != 0,
+                        talkspurt_break: break_seq.is_some(),
+                        break_after_seq: break_seq,
+                        opus: opus_data.to_vec(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let codec = detected_codec.ok_or_else(|| "Unsupported or missing video codec in server clip.".to_string())?;
+        let first_key = video_frames
+            .iter()
+            .position(|f| f.is_keyframe)
+            .ok_or_else(|| "Server clip could not be decrypted (no decryptable keyframe found).".to_string())?;
+        let frames: Vec<VideoInputFrame> = video_frames[first_key..].to_vec();
+        if frames.is_empty() {
+            return Err("Server clip contains no video frames.".into());
+        }
+
+        // Normalize timestamps so the first keyframe sits at t = 0.
+        let base_us = frames[0].pts_us;
+        let norm_frames: Vec<VideoInputFrame> = frames
+            .into_iter()
+            .map(|mut f| {
+                f.pts_us = (f.pts_us - base_us).max(0);
+                f
+            })
+            .collect();
+        let last_pts_us = norm_frames.last().map_or(0, |f| f.pts_us) as u64;
+        let duration_us = (last_pts_us + 33_333).max(100_000);
+        let duration_ms = duration_us / 1000;
+
+        let norm_stream_audio: Vec<BufferedOpusPacket> = stream_audio
+            .into_iter()
+            .filter(|p| p.pts_us >= base_us - 20_000)
+            .map(|mut p| {
+                p.pts_us -= base_us;
+                p
+            })
+            .collect();
+
+        let mut norm_voice: BTreeMap<i64, Vec<BufferedOpusPacket>> = BTreeMap::new();
+        for (uid, pkts) in voice_by_uid {
+            if opted_out_uids.contains(&uid) {
+                continue;
+            }
+            let kept: Vec<BufferedOpusPacket> = pkts
+                .into_iter()
+                .filter(|p| p.pts_us >= base_us - 20_000)
+                .map(|mut p| {
+                    p.pts_us -= base_us;
+                    p
+                })
+                .collect();
+            if !kept.is_empty() {
+                norm_voice.insert(uid, kept);
+            }
+        }
+
+        let keyframe_ms: Vec<u64> = norm_frames
+            .iter()
+            .filter(|f| f.is_keyframe)
+            .map(|f| (f.pts_us.max(0) as u64) / 1000)
+            .collect();
+
+        let mut speakers: Vec<ClipSpeakerInfo> = Vec::new();
+        for (uid, pkts) in &norm_voice {
+            speakers.push(ClipSpeakerInfo {
+                uid: *uid,
+                is_self: *uid == meta.own_uid,
+                opted_out: false,
+                spans: compute_speech_spans(pkts, duration_ms),
+            });
+        }
+        for uid in &opted_out_uids {
+            speakers.push(ClipSpeakerInfo {
+                uid: *uid,
+                is_self: *uid == meta.own_uid,
+                opted_out: true,
+                spans: Vec::new(),
+            });
+        }
+
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let muted = HashSet::new();
+        let audio_tracks = build_audio_tracks(
+            duration_us,
+            &norm_stream_audio,
+            &norm_voice,
+            true,
+            settings.include_voice,
+            &muted,
+            ClipExportTracks::Single,
+        )?;
+
+        let out_dir = std::env::temp_dir().join("decibell-server-clips");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let temp_seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let filename = format!("server_clip_{}_{temp_seq}.mp4", meta.server_clip_id);
+        let dest_path = out_dir.join(&filename);
+        let tmp_path = out_dir.join(format!(".{filename}.tmp"));
+
+        let file_size_bytes = match mp4_mux::write_mp4(
+            &tmp_path,
+            codec,
+            meta.width.max(16),
+            meta.height.max(16),
+            &norm_frames,
+            &audio_tracks,
+        ) {
+            Ok(sz) => sz,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        replace_file_with_retry(&tmp_path, &dest_path)?;
+
+        let clip_id = NEXT_CLIP_ID.fetch_add(1, Ordering::Relaxed);
+        let info = SavedClipInfo {
+            clip_id,
+            path: dest_path.to_string_lossy().into_owned(),
+            filename,
+            source_kind: if meta.streamer_uid == meta.own_uid {
+                ClipSourceKind::OwnStream
+            } else {
+                ClipSourceKind::WatchedStream
+            },
+            streamer_uid: meta.streamer_uid,
+            source_label: meta.source_label.clone(),
+            duration_ms,
+            file_size_bytes,
+            width: meta.width.max(16),
+            height: meta.height.max(16),
+            has_stream_audio: !norm_stream_audio.is_empty(),
+            include_voice_default: settings.include_voice,
+            export_tracks: settings.export_tracks,
+            keyframe_ms,
+            speakers,
+        };
+
+        let mut recent = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
+        recent.push_back(RecentClipData {
+            info: info.clone(),
+            stream_audio: norm_stream_audio,
+            voice_by_uid: norm_voice,
+        });
+        while recent.len() > MAX_RECENT_CLIPS {
+            recent.pop_front();
+        }
+        Ok(info)
+    }
+
     fn take_snapshot(&self, kind: ClipSourceKind) -> Result<ClipSnapshot, String> {
         // Acquire locks in canonical order: settings -> (own_stream | focused_stream) -> voice_peers.
         let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2492,5 +2858,96 @@ mod tests {
         assert_eq!(energy(9600, 21600), 0.0, "300ms pause must be preserved");
         // Talkspurt 2 at 480ms = frame 23040 must be audible!
         assert!(energy(23040, 24000) > 0.5, "post-pause frame should re-anchor at 480ms");
+    }
+
+    #[test]
+    fn import_server_dvr_clip_decrypts_video_and_enforces_no_clip_flag() {
+        use std::io::Write as _;
+        use super::super::frame_crypto::{
+            AudioSealer, EpochKeys, KeyRing, Kind, seal_video_frame,
+            PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
+        };
+        use super::super::packet::UdpAudioPacket;
+        use super::super::pipeline::FLAG_NO_CLIP;
+        use super::super::video_packet::{UdpVideoPacket, CODEC_H264_HW};
+
+        let exporter = [0x42u8; 32];
+        let epoch_keys = EpochKeys::derive(9, &exporter, &["100".into(), "200".into(), "300".into()]);
+        let streamer_ring = KeyRing::empty("100").rotated(epoch_keys.clone());
+        let speaker_ok_ring = KeyRing::empty("200").rotated(epoch_keys.clone());
+        let speaker_optout_ring = KeyRing::empty("300").rotated(epoch_keys);
+
+        let dir = std::env::temp_dir().join(format!("decibell-dcdvr-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dvr_path = dir.join("sample.dcdvr");
+        let mut f = std::fs::File::create(&dvr_path).unwrap();
+        f.write_all(b"DCDVR1\0\0").unwrap();
+
+        let write_rec = |f: &mut std::fs::File, ts_us: i64, pkt_type: u8, uid: i64, raw: &[u8]| {
+            f.write_all(&ts_us.to_le_bytes()).unwrap();
+            f.write_all(&[pkt_type]).unwrap();
+            f.write_all(&uid.to_le_bytes()).unwrap();
+            f.write_all(&(raw.len() as u16).to_le_bytes()).unwrap();
+            f.write_all(raw).unwrap();
+        };
+
+        // 2 sealed video frames (keyframe + delta) from uid 100.
+        for (idx, (pts, is_kf, payload)) in [
+            (0i64, true, test_h264_key()),
+            (33_333i64, false, test_h264_delta(24)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sealed = seal_video_frame(&streamer_ring, 77, idx as u32, is_kf, CODEC_H264_HW, &payload).unwrap();
+            let mut pkt = UdpVideoPacket::new_with_codec("100", idx as u32, 0, 1, is_kf, CODEC_H264_HW, &sealed);
+            pkt.packet_type = PACKET_TYPE_VIDEO_SEALED;
+            write_rec(&mut f, pts, PACKET_TYPE_VIDEO_SEALED, 100, &pkt.to_bytes());
+        }
+
+        // Voice packet from uid 200 (allowed) and uid 300 (FLAG_NO_CLIP).
+        let enc = OpusEncoder::new(64_000).unwrap();
+        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+        let n = enc.encode(&[1000i16; FRAME_SIZE], &mut opus_out).unwrap();
+        let mut plain_ok = vec![0u8];
+        plain_ok.extend_from_slice(&opus_out[..n]);
+        let sealed_ok = AudioSealer::new(Kind::Voice).seal(&speaker_ok_ring, 1, &plain_ok).unwrap();
+        let udp_ok = UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, "200", 1, &sealed_ok).unwrap();
+        write_rec(&mut f, 10_000, PACKET_TYPE_AUDIO_SEALED, 200, &udp_ok.to_bytes());
+
+        let mut plain_no = vec![FLAG_NO_CLIP];
+        plain_no.extend_from_slice(&opus_out[..n]);
+        let sealed_no = AudioSealer::new(Kind::Voice).seal(&speaker_optout_ring, 1, &plain_no).unwrap();
+        let udp_no = UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, "300", 1, &sealed_no).unwrap();
+        write_rec(&mut f, 15_000, PACKET_TYPE_AUDIO_SEALED, 300, &udp_no.to_bytes());
+        drop(f);
+
+        let rec = ClipRecorder::new_instance();
+        let saved = rec
+            .import_server_dvr_clip(
+                &dvr_path,
+                &[(9u32, exporter)],
+                &ServerDvrClipMeta {
+                    server_clip_id: 42,
+                    streamer_uid: 100,
+                    source_label: "Alice".into(),
+                    width: 1280,
+                    height: 720,
+                    codec_wire: CODEC_H264_HW,
+                    own_uid: 200,
+                },
+            )
+            .unwrap();
+
+        assert!(saved.file_size_bytes > 100);
+        assert!(Path::new(&saved.path).exists());
+        let sp_ok = saved.speakers.iter().find(|s| s.uid == 200).expect("uid 200 present");
+        assert!(!sp_ok.opted_out);
+        let sp_no = saved.speakers.iter().find(|s| s.uid == 300).expect("uid 300 marked opted_out");
+        assert!(sp_no.opted_out);
+        assert!(sp_no.spans.is_empty(), "opted-out speaker must have zero audio spans");
+
+        let _ = std::fs::remove_file(&saved.path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

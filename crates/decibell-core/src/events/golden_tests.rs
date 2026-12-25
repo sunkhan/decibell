@@ -554,6 +554,8 @@ fn emit_samples() {
         }],
         soundboard_bytes: 0,
         soundboard_count: 0,
+        clips_bytes: 0,
+        clips_count: 0,
     });
     emit_voice_force_notify(VoiceForceNotifyPayload {
         server_id: "7".into(),
@@ -688,6 +690,7 @@ fn emit_samples() {
             takeover_friends_only: false,
             annotations_enabled: false,
             annotations_friends_only: false,
+            clippable: false,
         }],
     );
     emit_stream_codec_changed(StreamCodecChangedPayload {
@@ -1146,6 +1149,81 @@ fn emit_samples() {
         }],
         error: None,
     });
+    let sample_clip_cfg = CommunityClipConfigPayload {
+        dvr_mode: 1,
+        max_clippable_streams: 4,
+        max_duration_secs: 60,
+        dvr_buffer_cap_mb: 512,
+        clip_storage_cap_mb: 5120,
+        private_retention_days: 7,
+        gallery_retention_days: 0,
+    };
+    let sample_clip = CommunityClipInfoPayload {
+        id: 1,
+        is_published: false,
+        title: "Clutch play".into(),
+        clipped_by_uid: 1001,
+        clipped_by_name: "alice".into(),
+        streamer_uid: 1002,
+        streamer_name: "bob".into(),
+        channel_id: "13".into(),
+        created_at: 1_764_000_000,
+        expires_at: 1_764_604_800,
+        duration_ms: 30_000,
+        width: 1920,
+        height: 1080,
+        size_bytes: 12_345_678,
+        has_thumbnail: true,
+        sealed_keys: vec![1, 2, 3],
+        codec: 1,
+        stream_id: "1002_screen".into(),
+    };
+    emit_clip_config_updated(ClipConfigUpdatedPayload {
+        server_id: "7".into(),
+        config: sample_clip_cfg.clone(),
+    });
+    emit_clip_config_update_responded(ClipConfigUpdateRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        config: sample_clip_cfg,
+    });
+    emit_clip_created(ClipCreatedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        clip: Some(sample_clip.clone()),
+    });
+    emit_clip_list_received(ClipListReceivedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        my_clips: vec![sample_clip.clone()],
+        gallery_clips: vec![],
+        unshared_clips: vec![],
+    });
+    emit_clip_delete_responded(ClipDeleteRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        clip_id: 1,
+    });
+    emit_clip_deleted(ClipDeletedPayload {
+        server_id: "7".into(),
+        clip_id: 1,
+        was_published: false,
+    });
+    emit_clip_gallery_upserted(ClipGalleryUpsertedPayload {
+        server_id: "7".into(),
+        clip: sample_clip,
+    });
+    emit_stream_clip_limit_reached(StreamClipLimitReachedPayload {
+        server_id: "7".into(),
+        channel_id: "13".into(),
+        max_clippable_streams: 4,
+        active_clippable_streams: 4,
+        message: "Server clippable stream limit reached.".into(),
+    });
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1294,6 +1372,15 @@ const NOT_LISTENED: &[&str] = &[
     "p2p_transfer_update",
     "p2p_transfer_removed",
     "p2p_transfer_settings_updated",
+    // Native client only: Community server-side clipping & Clips Gallery.
+    "clip_config_updated",
+    "clip_config_update_responded",
+    "clip_created",
+    "clip_list_received",
+    "clip_delete_responded",
+    "clip_deleted",
+    "clip_gallery_upserted",
+    "stream_clip_limit_reached",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

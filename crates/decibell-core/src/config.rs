@@ -212,6 +212,9 @@ pub struct AppSettings {
     /// code, and art/design streams. Cleared at runtime when the host GPU
     /// lacks hardware HEVC 4:4:4 encoding.
     pub stream_chroma_444: Option<bool>,
+    /// Allow community server-side clipping when starting a screen share.
+    /// Defaults to true when absent.
+    pub stream_allow_clipping: Option<bool>,
 
     /// Selected UI palette: e.g. `pure-black`, `pure-black-oled`, `nocturne`,
     /// `matinee`, `graphite`, `graphite-light`, `console`, `console-light`,

@@ -1103,6 +1103,163 @@ impl ClipTrimmerOverlay {
         .detach();
     }
 
+    fn publish_target(&self, cx: &App) -> Option<(ServerId, String)> {
+        let model = Model::global(cx);
+        let ctx = model.overlays.read(cx).clip_trimmer_ctx.clone();
+        let server = ctx
+            .as_ref()
+            .and_then(|c| c.server)
+            .or_else(|| model.live.voice.session.read(cx).connected().map(|(s, _)| s))
+            .or_else(|| model.nav.read(cx).active_server)?;
+        let channel = ctx
+            .and_then(|c| c.channel_id)
+            .or_else(|| model.live.voice.session.read(cx).connected().map(|(_, ch)| ch))
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        let comm = model.community(server, cx)?;
+        let uid = model.auth.read(cx).uid;
+        let is_owner = uid > 0 && comm.meta.read(cx).owner == uid;
+        let allowed = if !channel.is_empty() {
+            comm.channels.read(cx).permits(&channel, perm::CREATE_CLIP, is_owner)
+        } else {
+            model.has_permission(server, perm::CREATE_CLIP, cx)
+        };
+        if allowed {
+            Some((server, channel))
+        } else {
+            None
+        }
+    }
+
+    fn run_publish_to_gallery(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(clip) = self.clip.clone() else { return };
+        let Some((server, channel_id)) = self.publish_target(cx) else {
+            self.error_note = Some("You don't have permission to publish to Server Clips here.".into());
+            cx.notify();
+            return;
+        };
+        let title = Model::global(cx)
+            .overlays
+            .read(cx)
+            .clip_trimmer_ctx
+            .as_ref()
+            .and_then(|c| c.initial_title.as_ref())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}'s stream", clip.source_label));
+
+        let expected_clip_id = clip.clip_id;
+        let export_gen = self.export_gen;
+        let req = ExportEditedClipRequest {
+            clip_id: clip.clip_id,
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            include_stream_audio: self.include_stream_audio,
+            include_voice: self.include_voice,
+            muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            export_tracks: ClipExportTracks::Single,
+            dest_path: None,
+            overwrite: false,
+            for_share: true,
+        };
+
+        self.busy = true;
+        self.error_note = None;
+        self.status_note = Some("Preparing single-track MP4 for Server Clips…".into());
+        cx.notify();
+
+        let streamer_uid = if clip.streamer_uid > 0 {
+            clip.streamer_uid
+        } else {
+            Model::global(cx).auth.read(cx).uid
+        };
+        let width = clip.width;
+        let height = clip.height;
+
+        cx.spawn(async move |this, cx| {
+            let exported = match clip_actions::export_edited_clip(req).await {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.active_clip_id == Some(expected_clip_id) && this.export_gen == export_gen {
+                            this.busy = false;
+                            this.status_note = None;
+                            this.error_note = Some(SharedString::from(e.to_string()));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let mp4_path = PathBuf::from(&exported.path);
+            let dur_ms = exported.duration_ms.min(i32::MAX as u64) as i32;
+            let _ = this.update(cx, |this, cx| {
+                if this.active_clip_id != Some(expected_clip_id) || this.export_gen != export_gen {
+                    Self::remove_file_with_retry_bg(mp4_path, cx);
+                    return;
+                }
+                this.status_note = Some("Uploading clip to Server Clips gallery…".into());
+                cx.notify();
+
+                let weak = cx.entity().downgrade();
+                let cleanup_path = mp4_path.clone();
+                clip_actions::publish_clip_to_server_gallery(
+                    server,
+                    channel_id,
+                    streamer_uid,
+                    title,
+                    mp4_path,
+                    dur_ms,
+                    width,
+                    height,
+                    1,
+                    None,
+                    move |res, cx| {
+                        Self::remove_file_with_retry_bg(cleanup_path, cx);
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.active_clip_id != Some(expected_clip_id) || this.export_gen != export_gen {
+                                return;
+                            }
+                            this.busy = false;
+                            match res {
+                                Ok(_) => {
+                                    let toasts = Model::global(cx).toasts.clone();
+                                    let action = decibell_model::stores::toasts::ToastAction {
+                                        label: SharedString::from("Open Clips"),
+                                        run: std::rc::Rc::new(move |cx| {
+                                            clip_actions::open_server_clips_view(server, cx);
+                                        }),
+                                    };
+                                    toasts.update(cx, |t, cx| {
+                                        t.push(
+                                            decibell_model::stores::toasts::Severity::Success,
+                                            "Published to Server Clips",
+                                            Some(SharedString::from("Everyone with gallery access can now watch it.")),
+                                            Some(Duration::from_secs(8)),
+                                            Some(action),
+                                            cx,
+                                        );
+                                    });
+                                    this.close(cx);
+                                }
+                                Err(err) => {
+                                    this.status_note = None;
+                                    this.error_note = Some(SharedString::from(err));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn open_clip_folder(&self) {
         let Some(clip) = self.clip.as_ref() else { return };
         let p = PathBuf::from(&clip.path);
@@ -1914,6 +2071,8 @@ impl Render for ClipTrimmerOverlay {
                 )
             });
 
+            let can_publish_gallery = self.publish_target(cx).is_some();
+
             let footer = div()
                 .flex()
                 .flex_wrap()
@@ -1954,11 +2113,20 @@ impl Render for ClipTrimmerOverlay {
                         .children(share_select)
                         .child(
                             Button::new("trimmer-share-chat", "Share to Chat")
-                                .variant(ButtonVariant::Primary)
+                                .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Sm)
                                 .disabled(self.busy || self.share_channels.is_empty())
                                 .on_click(cx.listener(|this, _, _, cx| this.run_export(false, true, cx))),
-                        ),
+                        )
+                        .when(can_publish_gallery, |d| {
+                            d.child(
+                                Button::new("trimmer-publish-gallery", "Publish to Server Clips")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ButtonSize::Sm)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_publish_to_gallery(cx))),
+                            )
+                        }),
                 );
 
             div()

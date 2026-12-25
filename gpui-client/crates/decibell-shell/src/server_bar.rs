@@ -321,7 +321,7 @@ impl Render for ServerBar {
             crate::probes::text("server-bar-focus", &format!("{what}{}", if ring { " ring" } else { "" }).into());
         }
         if self.reveal_active {
-            match active_server.filter(|_| matches!(view, ActiveView::Server | ActiveView::Voice)) {
+            match active_server.filter(|_| matches!(view, ActiveView::Server | ActiveView::Voice | ActiveView::Clips)) {
                 // Not drawn yet (its membership is on its way): kept until it is.
                 Some(id) => {
                     if let Some(index) = index_of(id) {
@@ -372,7 +372,7 @@ impl Render for ServerBar {
         for (id, name, state, version) in tiles {
             // Active only while the user looks at it (server or voice view): on home / browse /
             // dm the active community is remembered but not shown as active.
-            let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice);
+            let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice | ActiveView::Clips);
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
             let focus = self.tile_focus[&id].clone();
             let (has_unread, mentions, is_muted) = {

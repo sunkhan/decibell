@@ -41,6 +41,8 @@ pub enum Slot {
     HeaderSearch,
     /// The voice view (`VoicePanel`).
     Voice,
+    /// Community Server Clips gallery, My Clips, and zero-knowledge moderation (`ServerClipsPane`).
+    Clips,
     /// Discover (`ServerBrowseView`): the whole workspace, no sidebar.
     Browse,
     /// The rows of the conversation sidebar under "Direct Messages" (`ConversationSidebar`'s
@@ -66,6 +68,7 @@ impl Slot {
             Slot::RightPanel => "Right panel",
             Slot::HeaderSearch => "Search",
             Slot::Voice => "Voice",
+            Slot::Clips => "Clips",
             Slot::Browse => "Discover",
             Slot::DmList => "Conversations",
             Slot::UnreadDms => "Unread DMs",

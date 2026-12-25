@@ -1048,6 +1048,7 @@ mod tests {
             takeover_friends_only: false,
             annotations_enabled: enabled,
             annotations_friends_only: friends_only,
+            clippable: false,
         }
     }
 

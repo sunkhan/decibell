@@ -111,3 +111,178 @@ pub async fn render_preview_audio_wav(
 pub fn cleanup_stale_temp_files() {
     clip::cleanup_stale_temp_files();
 }
+
+// ── Community Server-Side Clipping & Clips Gallery ──────────────────────────
+
+async fn send_community_packet(
+    server_id: &str,
+    pkt_type: crate::net::proto::packet::Type,
+    payload: crate::net::proto::packet::Payload,
+) -> Result<(), CoreError> {
+    let state_arc = crate::state::shared();
+    let (write_tx, data) = {
+        let s = state_arc.lock().await;
+        let client = s.communities.get(server_id).ok_or_else(|| {
+            CoreError::other(format!("Not connected to community {}", server_id))
+        })?;
+        let tx = client
+            .connection_write_tx()
+            .ok_or_else(|| CoreError::other("Community connection lost"))?;
+        let pkt = crate::net::connection::build_packet(pkt_type, payload, None);
+        (tx, pkt)
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(CoreError::other("Connection closed")),
+        Err(_) => Err(CoreError::other("Send timed out")),
+    }
+}
+
+/// Ask the community server to freeze the rolling DVR buffer for `streamer_uid`
+/// in `channel_id` into a private encrypted `.dcdvr` clip owned by us.
+/// Automatically snapshots the rolling MLS `ClipEpochArchive` and seals it to
+/// our own long-term X25519 identity key (zero-knowledge server escrow).
+pub async fn create_server_clip(
+    server_id: String,
+    channel_id: String,
+    streamer_uid: i64,
+    duration_secs: i32,
+    title: String,
+) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let epochs = crate::media::frame_crypto::snapshot_clip_epochs();
+        if epochs.is_empty() {
+            return Err(CoreError::other(
+                "No MLS voice encryption keys available yet. Wait a moment and try again.",
+            ));
+        }
+        let sealed_keys = {
+            let state_arc = crate::state::shared();
+            let s = state_arc.lock().await;
+            let identity = s
+                .e2ee
+                .store
+                .as_ref()
+                .and_then(|st| st.current())
+                .ok_or_else(|| {
+                    CoreError::other("Encryption keys are locked. Unlock E2EE to create server clips.")
+                })?;
+            crate::e2ee::clip_keys::seal_clip_keys(identity, &epochs).map_err(CoreError::other)?
+        };
+        send_community_packet(
+            &server_id,
+            crate::net::proto::packet::Type::ClipCreateReq,
+            crate::net::proto::packet::Payload::ClipCreateReq(
+                crate::net::proto::ClipCreateRequest {
+                    channel_id,
+                    streamer_uid,
+                    duration_secs,
+                    sealed_keys,
+                    title,
+                    thumbnail_jpeg: Vec::new(),
+                },
+            ),
+        )
+        .await
+    })
+    .await
+}
+
+/// Request `my_clips`, `gallery_clips`, and (for `PERM_MANAGE_CLIPS`) metadata-only
+/// `unshared_clips` from a community server.
+pub async fn fetch_server_clips(server_id: String) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_community_packet(
+            &server_id,
+            crate::net::proto::packet::Type::ClipListReq,
+            crate::net::proto::packet::Payload::ClipListReq(crate::net::proto::ClipListRequest {}),
+        )
+        .await
+    })
+    .await
+}
+
+/// Delete a clip (owner or `PERM_MANAGE_CLIPS`) on a community server.
+pub async fn delete_server_clip(server_id: String, clip_id: i64) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_community_packet(
+            &server_id,
+            crate::net::proto::packet::Type::ClipDeleteReq,
+            crate::net::proto::packet::Payload::ClipDeleteReq(
+                crate::net::proto::ClipDeleteRequest { clip_id },
+            ),
+        )
+        .await
+    })
+    .await
+}
+
+/// Update server-side clipping configuration (`MANAGE_SERVER`).
+pub async fn update_server_clip_config(
+    server_id: String,
+    config: crate::events::CommunityClipConfigPayload,
+) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_community_packet(
+            &server_id,
+            crate::net::proto::packet::Type::ClipConfigUpdateReq,
+            crate::net::proto::packet::Payload::ClipConfigUpdateReq(
+                crate::net::proto::ClipConfigUpdateRequest {
+                    config: Some(crate::net::proto::CommunityClipConfig {
+                        dvr_mode: config.dvr_mode,
+                        max_clippable_streams: config.max_clippable_streams,
+                        max_duration_secs: config.max_duration_secs,
+                        dvr_buffer_cap_mb: config.dvr_buffer_cap_mb,
+                        clip_storage_cap_mb: config.clip_storage_cap_mb,
+                        private_retention_days: config.private_retention_days,
+                        gallery_retention_days: config.gallery_retention_days,
+                    }),
+                },
+            ),
+        )
+        .await
+    })
+    .await
+}
+
+/// Unseal `sealed_keys` with our local E2EE `KeyStore`, decrypt the downloaded `.dcdvr`
+/// file on a blocking worker, and import it into the local `RecentClip` cache so the
+/// Clip Trimmer & Per-Speaker Audio Mixer opens it identically to a local clip.
+pub async fn open_server_private_clip(
+    dvr_path: PathBuf,
+    sealed_keys: Vec<u8>,
+    server_clip_id: i64,
+    streamer_uid: i64,
+    source_label: String,
+    width: u32,
+    height: u32,
+    codec_wire: u8,
+) -> Result<SavedClipInfo, CoreError> {
+    crate::rt::run(async move {
+        let (own_uid, epochs) = {
+            let state_arc = crate::state::shared();
+            let s = state_arc.lock().await;
+            let store = s.e2ee.store.as_ref().ok_or_else(|| {
+                CoreError::other("Encryption keys are locked. Unlock E2EE to open private clips.")
+            })?;
+            let opened = crate::e2ee::clip_keys::open_clip_keys(store, &sealed_keys)
+                .map_err(CoreError::other)?;
+            let plain_epochs: Vec<(u32, [u8; 32])> = opened.into_iter().map(|(e, k)| (e, *k)).collect();
+            (s.uid, plain_epochs)
+        };
+        let meta = clip::ServerDvrClipMeta {
+            server_clip_id,
+            streamer_uid,
+            source_label,
+            width,
+            height,
+            codec_wire,
+            own_uid,
+        };
+        crate::rt::spawn_blocking(move || clip::recorder().import_server_dvr_clip(&dvr_path, &epochs, &meta))
+            .await
+            .map_err(|e| CoreError::other(format!("Server clip decrypt worker panicked: {e}")))?
+            .map_err(CoreError::other)
+    })
+    .await
+}

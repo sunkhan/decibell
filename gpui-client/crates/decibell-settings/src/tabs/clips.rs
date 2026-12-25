@@ -822,12 +822,12 @@ impl Render for ClipsTab {
                             .flex()
                             .flex_col()
                             .gap_2p5()
-                            .child(section_label("Instant replay", true, cx))
+                            .child(section_label("Local replay buffer", true, cx))
                             .child(
                                 ToggleRow::new(
                                     "clips-enabled",
-                                    "Enable stream clipping",
-                                    "Keep a rolling in-memory replay buffer for your own stream and the currently focused watched stream (at most 2 streams; zero memory when off or idle).",
+                                    "Enable local clipping",
+                                    "Optional PC-side replay buffer (off by default). Community servers with server-side clipping work automatically with zero local RAM usage — enable this only if you also want local clipping in DM calls or on servers without server DVR.",
                                     cfg.enabled,
                                 )
                                 .on_toggle(|&on, _, cx| clip_actions::set_clips_enabled(on, cx)),
@@ -854,7 +854,7 @@ impl Render for ClipsTab {
                                 ToggleRow::new(
                                     "clips-allow-my-voice",
                                     "Allow my voice in other people's clips",
-                                    "Privacy setting: when off, your voice packets tell other Decibell clients never to buffer your audio and immediately clear any buffered audio of you.",
+                                    "Privacy setting (applies to both server-side and local clips): when off, community servers never store your voice in DVR buffers and other clients immediately purge your audio.",
                                     cfg.allow_my_voice,
                                 )
                                 .on_toggle(|&on, _, cx| clip_actions::set_clip_allow_my_voice(on, cx)),

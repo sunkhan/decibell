@@ -167,6 +167,7 @@ fn stream(owner: Uid) -> StreamInfoPayload {
         takeover_friends_only: false,
         annotations_enabled: true,
         annotations_friends_only: false,
+        clippable: false,
     }
 }
 

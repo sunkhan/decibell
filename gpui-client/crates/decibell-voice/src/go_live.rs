@@ -862,6 +862,7 @@ impl GoLiveDialog {
                             .gap_1p5()
                             .child(quick_sound_button(sound_available, share_audio, starting, cx))
                             .child(quick_cursor_button(s.include_cursor, starting, cx))
+                            .child(quick_clip_button(s.allow_clipping, starting, cx))
                             .child(settings_button(true, starting, open_settings, cx)),
                     ),
             );
@@ -1017,7 +1018,8 @@ impl GoLiveDialog {
                             .items_center()
                             .gap_1p5()
                             .child(quick_sound_button(sound_available, share_audio, starting, cx))
-                            .child(quick_cursor_button(s.include_cursor, starting, cx)),
+                            .child(quick_cursor_button(s.include_cursor, starting, cx))
+                            .child(quick_clip_button(s.allow_clipping, starting, cx)),
                     )
                     .child(
                         div()
@@ -1682,6 +1684,39 @@ fn quick_cursor_button(include_cursor: bool, disabled: bool, cx: &App) -> impl I
         .child(Icon::new(IconName::SettingsPointer).size(px(15.)).color(icon_color))
 }
 
+fn quick_clip_button(allow_clipping: bool, disabled: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let icon_color = if allow_clipping { theme.color_accent } else { theme.color_text_muted };
+    let hover_bg = if allow_clipping { theme.color_accent_mid } else { theme.color_surface_hover };
+    div()
+        .id("go-live-quick-clip")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-quick-clip"))
+        .flex()
+        .flex_none()
+        .size(px(30.))
+        .items_center()
+        .justify_center()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.color_border)
+        .when(allow_clipping, |this| this.bg(theme.color_accent_soft))
+        .when(disabled, |this| this.opacity(0.5))
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .tooltip(title_tooltip(if allow_clipping {
+                    "Allow clipping (on) — click to disable server clipping for this stream"
+                } else {
+                    "Allow clipping (off) — click to enable server clipping for this stream"
+                }))
+                .hover(move |st| st.bg(hover_bg))
+                .on_click(|_: &ClickEvent, _, cx| {
+                    actions::voice::update_stream_settings(|st| st.allow_clipping = !st.allow_clipping, cx)
+                })
+        })
+        .child(Icon::new(IconName::TransfersKindVideo).size(px(15.)).color(icon_color))
+}
+
 fn settings_button(
     chevron: bool,
     disabled: bool,
@@ -2141,9 +2176,24 @@ fn option_rows(
         None,
         cx,
     );
+    let allow_clipping_row = compact_option_row(
+        IconName::TransfersKindVideo,
+        if s.allow_clipping { cx.theme().color_accent } else { cx.theme().color_text_muted },
+        "Allow clipping",
+        Switch::new("go-live-allow-clipping", s.allow_clipping)
+            .disabled(starting)
+            .on_toggle(|on, _, cx| {
+                let on = *on;
+                actions::voice::update_stream_settings(|st| st.allow_clipping = on, cx);
+            })
+            .into_any_element(),
+        None,
+        cx,
+    );
     vec![
         sound.into_any_element(),
         cursor.into_any_element(),
+        allow_clipping_row.into_any_element(),
         annotations.into_any_element(),
         remote_control.into_any_element(),
         remote_control_friends.into_any_element(),

@@ -298,6 +298,9 @@ void CommunityDb::init_schema_() {
 
     // --- v21: community soundboards ---
     migrate_to_v21_soundboard_();
+
+    // --- v22: community server-side clipping & clips gallery ---
+    migrate_to_v22_clips_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -4535,6 +4538,14 @@ StorageUsage CommunityDb::storage_usage(int max_channels, int max_largest) const
     }
     {
         Stmt q(db_,
+            "SELECT COALESCE(SUM(size_bytes),0), COUNT(*) FROM clips WHERE upload_status='ready';");
+        if (q.s && q.step() == SQLITE_ROW) {
+            out.clips_bytes = q.col_int64(0);
+            out.clips_count = q.col_int64(1);
+        }
+    }
+    {
+        Stmt q(db_,
             "SELECT kind, COALESCE(SUM(size_bytes),0), COUNT(*) "
             "FROM attachments WHERE purged_at=0 GROUP BY kind;");
         if (q.s) {
@@ -6491,6 +6502,315 @@ std::optional<DbSoundboardSound> CommunityDb::delete_soundboard_sound(int64_t id
     q.bind_int64(1, id);
     if (q.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
     return existing;
+}
+
+// ── v22: community server-side clipping & Clips Gallery ─────────────────────
+
+void CommunityDb::migrate_to_v22_clips_() {
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS clips ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  is_published INTEGER NOT NULL DEFAULT 0,"
+        "  upload_status TEXT NOT NULL DEFAULT 'ready',"
+        "  title TEXT NOT NULL DEFAULT '',"
+        "  clipped_by_uid INTEGER NOT NULL,"
+        "  streamer_uid INTEGER NOT NULL,"
+        "  channel_id TEXT NOT NULL DEFAULT '',"
+        "  created_at INTEGER NOT NULL,"
+        "  expires_at INTEGER NOT NULL DEFAULT 0,"
+        "  duration_ms INTEGER NOT NULL DEFAULT 0,"
+        "  width INTEGER NOT NULL DEFAULT 0,"
+        "  height INTEGER NOT NULL DEFAULT 0,"
+        "  size_bytes INTEGER NOT NULL DEFAULT 0,"
+        "  expected_size INTEGER NOT NULL DEFAULT 0,"
+        "  storage_path TEXT NOT NULL DEFAULT '',"
+        "  thumbnail_path TEXT NOT NULL DEFAULT '',"
+        "  sealed_keys BLOB,"
+        "  codec INTEGER NOT NULL DEFAULT 1,"
+        "  stream_id TEXT NOT NULL DEFAULT ''"
+        ");");
+    exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_owner ON clips(clipped_by_uid, is_published, created_at DESC);");
+    exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_gallery ON clips(is_published, upload_status, created_at DESC);");
+    exec_sql(db_, "CREATE INDEX IF NOT EXISTS idx_clips_expires ON clips(expires_at);");
+    if (get_meta_("clip_perms_seeded_v22").empty()) {
+        Stmt q(db_, "UPDATE roles SET permissions = permissions | ? WHERE is_default = 1;");
+        if (q.s) {
+            q.bind_int64(1, static_cast<int64_t>(perms::kClipBits));
+            q.step();
+        }
+        set_meta_("clip_perms_seeded_v22", "1");
+    }
+    set_meta_("schema_version", "22");
+}
+
+static DbClipConfig clamp_clip_config(const DbClipConfig& in) {
+    DbClipConfig c = in;
+    c.dvr_mode = std::clamp(c.dvr_mode, 0, 2);
+    c.max_clippable_streams = std::clamp(c.max_clippable_streams, 0, kMaxClipMaxStreams);
+    c.max_duration_secs = std::clamp(c.max_duration_secs, kMinClipMaxDurationSecs, kMaxClipMaxDurationSecs);
+    c.dvr_buffer_cap_mb = std::clamp(c.dvr_buffer_cap_mb, kMinClipDvrCapMb, kMaxClipDvrCapMb);
+    c.clip_storage_cap_mb = std::clamp(c.clip_storage_cap_mb, kMinClipStorageCapMb, kMaxClipStorageCapMb);
+    c.private_retention_days = std::clamp(c.private_retention_days, 1, 365);
+    c.gallery_retention_days = std::clamp(c.gallery_retention_days, 0, 3650);
+    return c;
+}
+
+DbClipConfig CommunityDb::clip_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    DbClipConfig c;
+    auto parse_i32 = [&](const char* key, int32_t fallback) -> int32_t {
+        const std::string v = get_meta_(key);
+        if (v.empty()) return fallback;
+        try { return static_cast<int32_t>(std::stoll(v)); } catch (...) { return fallback; }
+    };
+    c.dvr_mode = parse_i32("clip_dvr_mode", kDefaultClipDvrMode);
+    c.max_clippable_streams = parse_i32("clip_max_streams", kDefaultClipMaxStreams);
+    c.max_duration_secs = parse_i32("clip_max_duration_secs", kDefaultClipMaxDurationSecs);
+    c.dvr_buffer_cap_mb = parse_i32("clip_dvr_cap_mb", kDefaultClipDvrCapMb);
+    c.clip_storage_cap_mb = parse_i32("clip_storage_cap_mb", kDefaultClipStorageCapMb);
+    c.private_retention_days = parse_i32("clip_private_retention_days", kDefaultClipPrivateRetentionDays);
+    c.gallery_retention_days = parse_i32("clip_gallery_retention_days", kDefaultClipGalleryRetentionDays);
+    return clamp_clip_config(c);
+}
+
+DbClipConfig CommunityDb::set_clip_config(const DbClipConfig& cfg) {
+    const DbClipConfig c = clamp_clip_config(cfg);
+    std::lock_guard<std::mutex> lock(mutex_);
+    set_meta_("clip_dvr_mode", std::to_string(c.dvr_mode));
+    set_meta_("clip_max_streams", std::to_string(c.max_clippable_streams));
+    set_meta_("clip_max_duration_secs", std::to_string(c.max_duration_secs));
+    set_meta_("clip_dvr_cap_mb", std::to_string(c.dvr_buffer_cap_mb));
+    set_meta_("clip_storage_cap_mb", std::to_string(c.clip_storage_cap_mb));
+    set_meta_("clip_private_retention_days", std::to_string(c.private_retention_days));
+    set_meta_("clip_gallery_retention_days", std::to_string(c.gallery_retention_days));
+    return c;
+}
+
+int64_t CommunityDb::total_clips_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "SELECT COALESCE(SUM(size_bytes), 0) FROM clips;");
+    if (q.s && q.step() == SQLITE_ROW) return q.col_int64(0);
+    return 0;
+}
+
+static DbClip read_clip_row(Stmt& q) {
+    DbClip c;
+    c.id = q.col_int64(0);
+    c.is_published = q.col_int(1) != 0;
+    c.upload_status = q.col_text(2);
+    c.title = clamp_utf8(q.col_text(3), kMaxClipTitleBytes);
+    c.clipped_by_uid = q.col_int64(4);
+    c.streamer_uid = q.col_int64(5);
+    c.channel_id = q.col_text(6);
+    c.created_at = q.col_int64(7);
+    c.expires_at = q.col_int64(8);
+    c.duration_ms = q.col_int(9);
+    c.width = static_cast<uint32_t>(std::max(0, q.col_int(10)));
+    c.height = static_cast<uint32_t>(std::max(0, q.col_int(11)));
+    c.size_bytes = q.col_int64(12);
+    c.expected_size = q.col_int64(13);
+    c.storage_path = q.col_text(14);
+    c.thumbnail_path = q.col_text(15);
+    c.sealed_keys = q.col_blob(16);
+    c.codec = q.col_int(17);
+    c.stream_id = q.col_text(18);
+    c.clipped_by_name = clamp_utf8(q.col_text(19), kMaxUsernameBytes);
+    c.streamer_name = clamp_utf8(q.col_text(20), kMaxUsernameBytes);
+    return c;
+}
+
+static constexpr const char* kClipSelectPrefix =
+    "SELECT c.id, c.is_published, c.upload_status, c.title, c.clipped_by_uid, c.streamer_uid, "
+    "       c.channel_id, c.created_at, c.expires_at, c.duration_ms, c.width, c.height, "
+    "       c.size_bytes, c.expected_size, c.storage_path, c.thumbnail_path, c.sealed_keys, "
+    "       c.codec, c.stream_id, COALESCE(mc.username, ''), COALESCE(ms.username, '') "
+    "FROM clips c "
+    "LEFT JOIN members mc ON mc.uid = c.clipped_by_uid "
+    "LEFT JOIN members ms ON ms.uid = c.streamer_uid ";
+
+int64_t CommunityDb::insert_clip(const DbClip& clip) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_,
+        "INSERT INTO clips(is_published, upload_status, title, clipped_by_uid, streamer_uid, "
+        "  channel_id, created_at, expires_at, duration_ms, width, height, size_bytes, "
+        "  expected_size, storage_path, thumbnail_path, sealed_keys, codec, stream_id) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
+    if (!q.s) return 0;
+    q.bind_int(1, clip.is_published ? 1 : 0);
+    q.bind_text(2, clip.upload_status.empty() ? "ready" : clip.upload_status);
+    q.bind_text(3, clamp_utf8(clip.title, kMaxClipTitleBytes));
+    q.bind_int64(4, clip.clipped_by_uid);
+    q.bind_int64(5, clip.streamer_uid);
+    q.bind_text(6, clip.channel_id);
+    q.bind_int64(7, clip.created_at > 0 ? clip.created_at : now_seconds());
+    q.bind_int64(8, clip.expires_at);
+    q.bind_int(9, clip.duration_ms);
+    q.bind_int(10, static_cast<int>(clip.width));
+    q.bind_int(11, static_cast<int>(clip.height));
+    q.bind_int64(12, clip.size_bytes);
+    q.bind_int64(13, clip.expected_size);
+    q.bind_text(14, clip.storage_path);
+    q.bind_text(15, clip.thumbnail_path);
+    q.bind_blob_or_null(16, clip.sealed_keys);
+    q.bind_int(17, clip.codec);
+    q.bind_text(18, clip.stream_id);
+    if (q.step() != SQLITE_DONE) return 0;
+    return sqlite3_last_insert_rowid(db_);
+}
+
+bool CommunityDb::set_clip_paths(int64_t id,
+                                 const std::string& storage_path,
+                                 const std::string& thumbnail_path,
+                                 int64_t size_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "UPDATE clips SET storage_path = ?, thumbnail_path = ?, size_bytes = ? WHERE id = ?;");
+    if (!q.s) return false;
+    q.bind_text(1, storage_path);
+    q.bind_text(2, thumbnail_path);
+    q.bind_int64(3, size_bytes);
+    q.bind_int64(4, id);
+    return q.step() == SQLITE_DONE;
+}
+
+bool CommunityDb::update_clip_frozen(int64_t id,
+                                     int32_t duration_ms,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     int64_t size_bytes,
+                                     int32_t codec,
+                                     const std::string& storage_path,
+                                     const std::string& thumbnail_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_,
+        "UPDATE clips SET duration_ms = ?, width = ?, height = ?, size_bytes = ?, "
+        "  codec = ?, storage_path = ?, thumbnail_path = ? WHERE id = ?;");
+    if (!q.s) return false;
+    q.bind_int(1, duration_ms);
+    q.bind_int(2, static_cast<int>(width));
+    q.bind_int(3, static_cast<int>(height));
+    q.bind_int64(4, size_bytes);
+    q.bind_int(5, codec);
+    q.bind_text(6, storage_path);
+    q.bind_text(7, thumbnail_path);
+    q.bind_int64(8, id);
+    return q.step() == SQLITE_DONE;
+}
+
+bool CommunityDb::set_clip_thumbnail_path(int64_t id, const std::string& thumbnail_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "UPDATE clips SET thumbnail_path = ? WHERE id = ?;");
+    if (!q.s) return false;
+    q.bind_text(1, thumbnail_path);
+    q.bind_int64(2, id);
+    return q.step() == SQLITE_DONE;
+}
+
+std::optional<DbClip> CommunityDb::finalize_published_clip(int64_t id, int64_t size_bytes) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Stmt q(db_, "UPDATE clips SET upload_status = 'ready', size_bytes = ? WHERE id = ? AND is_published = 1;");
+        if (!q.s) return std::nullopt;
+        q.bind_int64(1, size_bytes);
+        q.bind_int64(2, id);
+        if (q.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    }
+    return get_clip(id);
+}
+
+std::optional<DbClip> CommunityDb::get_clip(int64_t id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string sql = std::string(kClipSelectPrefix) + "WHERE c.id = ?;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return std::nullopt;
+    q.bind_int64(1, id);
+    if (q.step() != SQLITE_ROW) return std::nullopt;
+    return read_clip_row(q);
+}
+
+std::vector<DbClip> CommunityDb::list_my_private_clips(int64_t owner_uid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbClip> out;
+    const std::string sql = std::string(kClipSelectPrefix) +
+        "WHERE c.is_published = 0 AND c.upload_status = 'ready' AND c.clipped_by_uid = ? "
+        "ORDER BY c.created_at DESC, c.id DESC LIMIT 200;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    q.bind_int64(1, owner_uid);
+    while (q.step() == SQLITE_ROW) out.push_back(read_clip_row(q));
+    return out;
+}
+
+std::vector<DbClip> CommunityDb::list_gallery_clips() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbClip> out;
+    const std::string sql = std::string(kClipSelectPrefix) +
+        "WHERE c.is_published = 1 AND c.upload_status = 'ready' "
+        "ORDER BY c.created_at DESC, c.id DESC LIMIT 500;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    while (q.step() == SQLITE_ROW) {
+        auto c = read_clip_row(q);
+        c.sealed_keys.clear();
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::vector<DbClip> CommunityDb::list_unshared_clips_for_mod(int64_t exclude_uid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbClip> out;
+    const std::string sql = std::string(kClipSelectPrefix) +
+        "WHERE c.is_published = 0 AND c.upload_status = 'ready' AND c.clipped_by_uid != ? "
+        "ORDER BY c.created_at DESC, c.id DESC LIMIT 500;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    q.bind_int64(1, exclude_uid);
+    while (q.step() == SQLITE_ROW) {
+        auto c = read_clip_row(q);
+        // Zero-knowledge moderation invariant: never expose sealed_keys or thumbnails.
+        c.sealed_keys.clear();
+        c.thumbnail_path.clear();
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::optional<DbClip> CommunityDb::delete_clip(int64_t id) {
+    auto existing = get_clip(id);
+    if (!existing) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "DELETE FROM clips WHERE id = ?;");
+    if (!q.s) return std::nullopt;
+    q.bind_int64(1, id);
+    if (q.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    return existing;
+}
+
+std::vector<DbClip> CommunityDb::prune_expired_clips(int64_t now_ts, int64_t uploading_cutoff_ts) {
+    std::vector<DbClip> doomed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string sql = std::string(kClipSelectPrefix) +
+            "WHERE (c.expires_at > 0 AND c.expires_at < ?) "
+            "   OR (c.upload_status = 'uploading' AND c.created_at < ?);";
+        Stmt q(db_, sql.c_str());
+        if (!q.s) return doomed;
+        q.bind_int64(1, now_ts);
+        q.bind_int64(2, uploading_cutoff_ts);
+        while (q.step() == SQLITE_ROW) doomed.push_back(read_clip_row(q));
+        if (!doomed.empty()) {
+            Stmt del(db_,
+                "DELETE FROM clips "
+                "WHERE (expires_at > 0 AND expires_at < ?) "
+                "   OR (upload_status = 'uploading' AND created_at < ?);");
+            if (del.s) {
+                del.bind_int64(1, now_ts);
+                del.bind_int64(2, uploading_cutoff_ts);
+                del.step();
+            }
+        }
+    }
+    return doomed;
 }
 
 } // namespace chatproj

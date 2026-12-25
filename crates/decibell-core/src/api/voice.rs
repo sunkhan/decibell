@@ -79,12 +79,14 @@ fn join_outbox(
         }
     }
     if is_muted || is_deafened {
+        let clip_opt_out = crate::media::clip::suppress_my_voice_in_others_clips();
         for tx in connections {
             let data = build_packet(
                 packet::Type::VoiceStateNotify,
                 packet::Payload::VoiceStateNotify(VoiceStateNotify {
                     is_muted,
                     is_deafened,
+                    clip_opt_out,
                 }),
                 None,
             );
@@ -170,6 +172,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
             packet::Payload::JoinVoiceReq(JoinVoiceRequest {
                 channel_id: channel_id.clone(),
                 capabilities: Some(capabilities),
+                clip_opt_out: crate::media::clip::suppress_my_voice_in_others_clips(),
             }),
             None,
         );
@@ -319,6 +322,7 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
 
             crate::media::watched_streams_clear();
             crate::media::clip::recorder().clear_session();
+            crate::media::frame_crypto::clear_clip_epoch_archive();
             crate::remote_input::set_udp_transport(None);
             crate::api::annotations::set_community_transport(None);
             let old_voice = s.voice_engine.take();
@@ -402,6 +406,7 @@ async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::M
         let mic = change_mic(&mut s, change);
         let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
 
+        let clip_opt_out = crate::media::clip::suppress_my_voice_in_others_clips();
         let mut notify_sends: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = Vec::new();
         for client in s.communities.values() {
             if let Some(tx) = client.connection_write_tx() {
@@ -410,6 +415,7 @@ async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::M
                     packet::Payload::VoiceStateNotify(VoiceStateNotify {
                         is_muted,
                         is_deafened,
+                        clip_opt_out,
                     }),
                     None,
                 );
@@ -422,6 +428,40 @@ async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::M
             let _ = send_raw(&tx, data).await;
         }
         events::emit_voice_state_changed(is_muted, is_deafened);
+        Ok(())
+    })
+    .await
+}
+
+/// Immediately sync the current voice clip opt-out flag (`!allow_my_voice`) to all
+/// connected community servers so opting out mid-session purges server DVR buffers.
+pub async fn sync_clip_opt_out() -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let notify_sends = {
+            let s = state_arc.lock().await;
+            let (is_muted, is_deafened) = (s.voice_mic.muted(), s.voice_mic.deafened());
+            let clip_opt_out = crate::media::clip::suppress_my_voice_in_others_clips();
+            let mut out = Vec::new();
+            for client in s.communities.values() {
+                if let Some(tx) = client.connection_write_tx() {
+                    let data = build_packet(
+                        packet::Type::VoiceStateNotify,
+                        packet::Payload::VoiceStateNotify(VoiceStateNotify {
+                            is_muted,
+                            is_deafened,
+                            clip_opt_out,
+                        }),
+                        None,
+                    );
+                    out.push((tx, data));
+                }
+            }
+            out
+        };
+        for (tx, data) in notify_sends {
+            let _ = send_raw(&tx, data).await;
+        }
         Ok(())
     })
     .await
@@ -923,6 +963,7 @@ pub(crate) fn rebind_voice_group(
     // The server dropped our watches with the old channel.
     crate::media::watched_streams_clear();
     crate::media::clip::recorder().clear_channel_switch(s.video_engine.is_some());
+    crate::media::frame_crypto::clear_clip_epoch_archive();
     if s.uid <= 0 {
         return Err("Not signed in".into());
     }
@@ -983,7 +1024,7 @@ mod tests {
         let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(16);
         let join = build_packet(
             packet::Type::JoinVoiceReq,
-            packet::Payload::JoinVoiceReq(JoinVoiceRequest { channel_id: "lounge".into(), capabilities: None }),
+            packet::Payload::JoinVoiceReq(JoinVoiceRequest { channel_id: "lounge".into(), capabilities: None, clip_opt_out: false }),
             None,
         );
         let connections = vec![old_tx, target_tx.clone()];
@@ -1069,7 +1110,7 @@ mod tests {
         let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(16);
         let join = build_packet(
             packet::Type::JoinVoiceReq,
-            packet::Payload::JoinVoiceReq(JoinVoiceRequest { channel_id: "lounge".into(), capabilities: None }),
+            packet::Payload::JoinVoiceReq(JoinVoiceRequest { channel_id: "lounge".into(), capabilities: None, clip_opt_out: false }),
             None,
         );
         let outbox = join_outbox(&[target_tx.clone()], &target_tx, "lounge", join, false, false, false);

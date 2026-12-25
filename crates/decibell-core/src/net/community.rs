@@ -666,6 +666,7 @@ impl CommunityClient {
                 annotations_enabled: true,
                 annotations_friends_only: false,
                 blocked_annotators: Vec::new(),
+                allow_clipping: true,
             }),
             None,
         );
@@ -1532,6 +1533,8 @@ impl CommunityClient {
                         largest,
                         soundboard_bytes: resp.soundboard_bytes,
                         soundboard_count: resp.soundboard_count,
+                        clips_bytes: resp.clips_bytes,
+                        clips_count: resp.clips_count,
                     });
                 }
                 Some(packet::Payload::VoiceForceNotify(n)) => {
@@ -1818,6 +1821,7 @@ impl CommunityClient {
                             takeover_friends_only: s.takeover_friends_only,
                             annotations_enabled: s.annotations_enabled,
                             annotations_friends_only: s.annotations_friends_only,
+                            clippable: s.clippable,
                         })
                         .collect();
                     events::emit_stream_presence_updated(
@@ -1961,6 +1965,68 @@ impl CommunityClient {
                             config,
                         },
                     );
+                }
+                Some(packet::Payload::ClipConfigUpdated(c)) => {
+                    events::emit_clip_config_updated(events::ClipConfigUpdatedPayload {
+                        server_id: server_id.clone(),
+                        config: map_clip_config(c),
+                    });
+                }
+                Some(packet::Payload::ClipConfigUpdateRes(r)) => {
+                    events::emit_clip_config_update_responded(events::ClipConfigUpdateRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: r.success,
+                        message: r.message,
+                        config: r.config.map(map_clip_config).unwrap_or_default(),
+                    });
+                }
+                Some(packet::Payload::ClipCreateRes(r)) => {
+                    events::emit_clip_created(events::ClipCreatedPayload {
+                        server_id: server_id.clone(),
+                        success: r.success,
+                        message: r.message,
+                        clip: r.clip.map(map_clip_info),
+                    });
+                }
+                Some(packet::Payload::ClipListRes(r)) => {
+                    events::emit_clip_list_received(events::ClipListReceivedPayload {
+                        server_id: server_id.clone(),
+                        success: r.success,
+                        message: r.message,
+                        my_clips: r.my_clips.into_iter().map(map_clip_info).collect(),
+                        gallery_clips: r.gallery_clips.into_iter().map(map_clip_info).collect(),
+                        unshared_clips: r.unshared_clips.into_iter().map(map_clip_info).collect(),
+                    });
+                }
+                Some(packet::Payload::ClipDeleteRes(r)) => {
+                    events::emit_clip_delete_responded(events::ClipDeleteRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: r.success,
+                        message: r.message,
+                        clip_id: r.clip_id,
+                    });
+                }
+                Some(packet::Payload::ClipDeleted(d)) => {
+                    events::emit_clip_deleted(events::ClipDeletedPayload {
+                        server_id: server_id.clone(),
+                        clip_id: d.clip_id,
+                        was_published: d.was_published,
+                    });
+                }
+                Some(packet::Payload::ClipGalleryUpsert(c)) => {
+                    events::emit_clip_gallery_upserted(events::ClipGalleryUpsertedPayload {
+                        server_id: server_id.clone(),
+                        clip: map_clip_info(c),
+                    });
+                }
+                Some(packet::Payload::StreamClipLimitNotify(n)) => {
+                    events::emit_stream_clip_limit_reached(events::StreamClipLimitReachedPayload {
+                        server_id: server_id.clone(),
+                        channel_id: n.channel_id,
+                        max_clippable_streams: n.max_clippable_streams,
+                        active_clippable_streams: n.active_clippable_streams,
+                        message: n.message,
+                    });
                 }
                 Some(packet::Payload::SoundboardPlayEvent(ev)) => {
                     events::emit_soundboard_play_event(events::SoundboardPlayEventPayload {
@@ -2312,6 +2378,41 @@ impl Drop for CommunityClient {
         if let Some(t) = self.ping_task.take() {
             t.abort();
         }
+    }
+}
+
+fn map_clip_config(c: CommunityClipConfig) -> events::CommunityClipConfigPayload {
+    events::CommunityClipConfigPayload {
+        dvr_mode: c.dvr_mode,
+        max_clippable_streams: c.max_clippable_streams,
+        max_duration_secs: c.max_duration_secs,
+        dvr_buffer_cap_mb: c.dvr_buffer_cap_mb,
+        clip_storage_cap_mb: c.clip_storage_cap_mb,
+        private_retention_days: c.private_retention_days,
+        gallery_retention_days: c.gallery_retention_days,
+    }
+}
+
+fn map_clip_info(c: CommunityClipInfo) -> events::CommunityClipInfoPayload {
+    events::CommunityClipInfoPayload {
+        id: c.id,
+        is_published: c.is_published,
+        title: c.title,
+        clipped_by_uid: c.clipped_by_uid,
+        clipped_by_name: c.clipped_by_name,
+        streamer_uid: c.streamer_uid,
+        streamer_name: c.streamer_name,
+        channel_id: c.channel_id,
+        created_at: c.created_at,
+        expires_at: c.expires_at,
+        duration_ms: c.duration_ms,
+        width: c.width,
+        height: c.height,
+        size_bytes: c.size_bytes,
+        has_thumbnail: c.has_thumbnail,
+        sealed_keys: c.sealed_keys,
+        codec: c.codec,
+        stream_id: c.stream_id,
     }
 }
 

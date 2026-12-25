@@ -1467,6 +1467,10 @@ pub struct StorageInfoReceivedPayload {
     pub largest: Vec<StorageLargestItemPayload>,
     pub soundboard_bytes: i64,
     pub soundboard_count: i64,
+    #[serde(default)]
+    pub clips_bytes: i64,
+    #[serde(default)]
+    pub clips_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1929,6 +1933,9 @@ pub struct StreamInfoPayload {
     /// True when only accepted friends may annotate this stream.
     #[serde(default)]
     pub annotations_friends_only: bool,
+    /// True when the community server is DVR-buffering this stream for server-side clips.
+    #[serde(default)]
+    pub clippable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2998,4 +3005,146 @@ pub fn emit_p2p_transfer_removed(transfer_id: String) {
 
 pub fn emit_p2p_transfer_settings_updated(p: crate::p2p_transfer::P2pTransferSettingsPayload) {
     emit(CoreEvent::P2pTransferSettingsUpdated(p));
+}
+
+// --- Community server-side clipping & Clips Gallery ---
+
+pub const CLIP_CONFIG_UPDATED: &str = "clip_config_updated";
+pub const CLIP_CONFIG_UPDATE_RESPONDED: &str = "clip_config_update_responded";
+pub const CLIP_CREATED: &str = "clip_created";
+pub const CLIP_LIST_RECEIVED: &str = "clip_list_received";
+pub const CLIP_DELETE_RESPONDED: &str = "clip_delete_responded";
+pub const CLIP_DELETED: &str = "clip_deleted";
+pub const CLIP_GALLERY_UPSERTED: &str = "clip_gallery_upserted";
+pub const STREAM_CLIP_LIMIT_REACHED: &str = "stream_clip_limit_reached";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommunityClipConfigPayload {
+    /// 0 = Off, 1 = RAM (default), 2 = Disk.
+    pub dvr_mode: i32,
+    pub max_clippable_streams: i32,
+    pub max_duration_secs: i32,
+    pub dvr_buffer_cap_mb: i32,
+    pub clip_storage_cap_mb: i32,
+    pub private_retention_days: i32,
+    pub gallery_retention_days: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommunityClipInfoPayload {
+    pub id: i64,
+    pub is_published: bool,
+    pub title: String,
+    pub clipped_by_uid: i64,
+    pub clipped_by_name: String,
+    pub streamer_uid: i64,
+    pub streamer_name: String,
+    pub channel_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub duration_ms: i32,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: i64,
+    pub has_thumbnail: bool,
+    pub sealed_keys: Vec<u8>,
+    pub codec: i32,
+    pub stream_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipConfigUpdatedPayload {
+    pub server_id: String,
+    pub config: CommunityClipConfigPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipConfigUpdateRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub config: CommunityClipConfigPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipCreatedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub clip: Option<CommunityClipInfoPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipListReceivedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub my_clips: Vec<CommunityClipInfoPayload>,
+    pub gallery_clips: Vec<CommunityClipInfoPayload>,
+    pub unshared_clips: Vec<CommunityClipInfoPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipDeleteRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub clip_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipDeletedPayload {
+    pub server_id: String,
+    pub clip_id: i64,
+    pub was_published: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipGalleryUpsertedPayload {
+    pub server_id: String,
+    pub clip: CommunityClipInfoPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamClipLimitReachedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub max_clippable_streams: i32,
+    pub active_clippable_streams: i32,
+    pub message: String,
+}
+
+pub fn emit_clip_config_updated(p: ClipConfigUpdatedPayload) {
+    emit(CoreEvent::ClipConfigUpdated(p));
+}
+pub fn emit_clip_config_update_responded(p: ClipConfigUpdateRespondedPayload) {
+    emit(CoreEvent::ClipConfigUpdateResponded(p));
+}
+pub fn emit_clip_created(p: ClipCreatedPayload) {
+    emit(CoreEvent::ClipCreated(p));
+}
+pub fn emit_clip_list_received(p: ClipListReceivedPayload) {
+    emit(CoreEvent::ClipListReceived(p));
+}
+pub fn emit_clip_delete_responded(p: ClipDeleteRespondedPayload) {
+    emit(CoreEvent::ClipDeleteResponded(p));
+}
+pub fn emit_clip_deleted(p: ClipDeletedPayload) {
+    emit(CoreEvent::ClipDeleted(p));
+}
+pub fn emit_clip_gallery_upserted(p: ClipGalleryUpsertedPayload) {
+    emit(CoreEvent::ClipGalleryUpserted(p));
+}
+pub fn emit_stream_clip_limit_reached(p: StreamClipLimitReachedPayload) {
+    emit(CoreEvent::StreamClipLimitReached(p));
 }

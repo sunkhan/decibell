@@ -2,19 +2,26 @@
 //! smart hotkey target resolution, saving clips to disk with toast + "Edit / Share", and
 //! opening the Clip Trimmer modal.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use decibell_attachments::clips::{PublishClipMeta, PublishedClipResponse};
 use decibell_core::api::clips as core_clips;
 use decibell_core::config::{ClipExportTracks, ClipSettings};
+use decibell_core::events::{CommunityClipConfigPayload, CommunityClipInfoPayload};
 use decibell_core::media::clip::{
     ClipSourceKind, ExportEditedClipRequest, ExportEditedClipResult, SavedClipInfo,
 };
 use gpui::{App, SharedString};
 
+use crate::chat::composer::CoreAttachmentService;
 use crate::live::voice::streams::OwnStreamPhase;
+use crate::stores::navigation::ActiveView;
+use crate::stores::overlays::ClipTrimmerContext;
+use crate::stores::permissions::perm;
 use crate::stores::toasts::{Severity, ToastAction};
-use crate::{Model, Uid};
+use crate::{ChannelId, Model, ServerId, Uid};
 
 fn model(cx: &App) -> Option<Model> {
     cx.try_global::<Model>().cloned()
@@ -176,19 +183,57 @@ pub(crate) fn install(m: &Model, cx: &mut App) {
     .detach();
 }
 
+/// Check whether server-side clipping is currently available for `kind` in our
+/// connected community voice channel. Returns `Some((server, channel, streamer_uid))`
+/// when the server has DVR enabled, the target stream is `clippable`, and we hold
+/// `PERM_CREATE_CLIP` in that voice channel.
+pub fn server_clip_target(kind: ClipSourceKind, cx: &App) -> Option<(ServerId, ChannelId, Uid)> {
+    let m = model(cx)?;
+    let (server, channel) = m.live.voice.session.read(cx).connected()?;
+    let comm = m.community(server, cx)?;
+    let cfg = &comm.clips.read(cx).config;
+    if cfg.dvr_mode == 0 {
+        return None;
+    }
+    let is_owner = comm.meta.read(cx).owner == m.auth.read(cx).uid && m.auth.read(cx).uid > 0;
+    if !comm.channels.read(cx).permits(&channel, perm::CREATE_CLIP, is_owner) {
+        return None;
+    }
+    let own_uid = m.auth.read(cx).uid;
+    let streamer_uid = match kind {
+        ClipSourceKind::OwnStream => {
+            if matches!(m.live.voice.own_stream.read(cx).phase, OwnStreamPhase::Live(_)) && own_uid > 0 {
+                own_uid
+            } else {
+                return None;
+            }
+        }
+        ClipSourceKind::WatchedStream => {
+            let w = m.live.voice.watching.read(cx);
+            effective_watched_stream(w.focused, w.pip, w.list(), own_uid)?
+        }
+    };
+    let sp = m.live.voice.streams.read(cx);
+    let loc = sp.of_user(streamer_uid)?;
+    if loc.server == server && loc.channel == channel && loc.info.clippable {
+        Some((server, channel, streamer_uid))
+    } else {
+        None
+    }
+}
+
+/// True when either server-side clipping (for any active clippable stream in the
+/// connected voice channel) OR local clipping is available.
+pub fn can_clip_stream(kind: ClipSourceKind, cx: &App) -> bool {
+    if server_clip_target(kind, cx).is_some() {
+        return true;
+    }
+    model(cx).is_some_and(|m| m.settings.read(cx).get().clips.enabled) && core_clips::has_buffer(kind)
+}
+
 /// Invoked when the global `Action::SaveClip` hotkey fires.
 pub fn trigger_hotkey_clip(cx: &mut App) {
     let Some(m) = model(cx) else { return };
-    if !m.settings.read(cx).get().clips.enabled {
-        m.toasts.update(cx, |t, cx| {
-            t.info(
-                "Stream clipping is off",
-                Some(SharedString::from("Enable Instant Replay Clips in Settings → Clips.")),
-                cx,
-            );
-        });
-        return;
-    }
 
     let own_uid = m.auth.read(cx).uid;
     let is_streaming = matches!(m.live.voice.own_stream.read(cx).phase, OwnStreamPhase::Live(_));
@@ -221,21 +266,51 @@ pub fn trigger_hotkey_clip(cx: &mut App) {
     save_clip_for(target, cx);
 }
 
-/// Save a clip from the explicit stream source (`OwnStream` or `WatchedStream`) to disk, then
-/// show a non-intrusive toast with an "Edit / Share" button that opens the Clip Trimmer.
+/// Save a clip from `kind` (`OwnStream` or `WatchedStream`).
+/// Automatically uses **Server Clipping** when in a community voice channel whose
+/// target stream is `clippable` (zero client RAM, zero gameplay upload), falling
+/// back to **Local Clipping** (if enabled) for DM calls or non-DVR servers.
 pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
     let Some(m) = model(cx) else { return };
+
+    if let Some((server, channel, streamer_uid)) = server_clip_target(kind, cx) {
+        let dur_secs = m.settings.read(cx).get().clips.duration_secs as i32;
+        let toasts = m.toasts.clone();
+        cx.spawn(async move |cx| {
+            let res = core_clips::create_server_clip(
+                server.wire(),
+                channel.to_string(),
+                streamer_uid,
+                dur_secs,
+                String::new(),
+            )
+            .await;
+            if let Err(e) = res {
+                let _ = cx.update(|cx| {
+                    toasts.update(cx, |t, cx| {
+                        t.error("Couldn't create server clip", Some(SharedString::from(e.to_string())), cx);
+                    });
+                });
+            }
+        })
+        .detach();
+        return;
+    }
+
     if !m.settings.read(cx).get().clips.enabled {
         m.toasts.update(cx, |t, cx| {
             t.info(
-                "Stream clipping is off",
-                Some(SharedString::from("Enable Instant Replay Clips in Settings → Clips.")),
+                "Clipping unavailable for this stream",
+                Some(SharedString::from(
+                    "Server clipping isn't active on this stream, and Local Clipping is off in Settings → Local Clipping.",
+                )),
                 cx,
             );
         });
         return;
     }
 
+    let voice_ctx = m.live.voice.session.read(cx).connected();
     let toasts = m.toasts.clone();
     let overlays = m.overlays.clone();
     cx.spawn(async move |cx| {
@@ -247,10 +322,21 @@ pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
                 let size = format_clip_size(info.file_size_bytes);
                 let body = SharedString::from(format!("{} · {} · {}", info.source_label, dur, size));
                 let overlays_for_action = overlays.clone();
+                let ctx_voice = voice_ctx.clone();
                 let action = ToastAction {
                     label: SharedString::from("Edit / Share"),
                     run: Rc::new(move |cx| {
-                        overlays_for_action.update(cx, |o, cx| o.open_clip_trimmer(clip_id, cx));
+                        overlays_for_action.update(cx, |o, cx| {
+                            o.open_clip_trimmer_with_ctx(
+                                ClipTrimmerContext {
+                                    clip_id,
+                                    server: ctx_voice.as_ref().map(|(s, _)| *s),
+                                    channel_id: ctx_voice.as_ref().map(|(_, c)| c.clone()),
+                                    initial_title: None,
+                                },
+                                cx,
+                            );
+                        });
                     }),
                 };
                 toasts.update(cx, |t, cx| {
@@ -270,6 +356,244 @@ pub fn save_clip_for(kind: ClipSourceKind, cx: &mut App) {
                 });
             }
         });
+    })
+    .detach();
+}
+
+// ── Community Server Clips Gallery & Management Actions ──────────────────────────────────────
+
+pub fn open_server_clips_view(server: ServerId, cx: &mut App) {
+    let Some(m) = model(cx) else { return };
+    m.nav.update(cx, |n, cx| {
+        n.set_active_server(Some(server), cx);
+        n.set_active_view(ActiveView::Clips, cx);
+    });
+    fetch_server_clips(server, cx);
+}
+
+pub fn fetch_server_clips(server: ServerId, cx: &mut App) {
+    crate::call::call(cx, core_clips::fetch_server_clips(server.wire()), |res, _| {
+        if let Err(e) = res {
+            log::warn!("fetch_server_clips: {e}");
+        }
+    });
+}
+
+pub fn delete_server_clip(server: ServerId, clip_id: i64, cx: &mut App) {
+    crate::call::call(cx, core_clips::delete_server_clip(server.wire(), clip_id), |res, _| {
+        if let Err(e) = res {
+            log::warn!("delete_server_clip: {e}");
+        }
+    });
+}
+
+pub fn update_server_clip_config(server: ServerId, config: CommunityClipConfigPayload, cx: &mut App) {
+    crate::call::call(cx, core_clips::update_server_clip_config(server.wire(), config), |res, _| {
+        if let Err(e) = res {
+            log::warn!("update_server_clip_config: {e}");
+        }
+    });
+}
+
+/// Fetch a clip's JPEG thumbnail (`GET /clips/<id>/thumbnail`) via the pinned attachment client.
+pub fn fetch_server_clip_thumbnail(
+    server: ServerId,
+    clip_id: i64,
+    on_done: impl FnOnce(Result<Vec<u8>, String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let Some(svc) = CoreAttachmentService::attachments() else {
+        on_done(Err("Attachment service not ready.".into()), cx);
+        return;
+    };
+    let server_wire = server.wire();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::core::spawn_detached(async move {
+        let res = svc
+            .fetch_clip_thumbnail(&server_wire, clip_id)
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    cx.spawn(async move |cx| {
+        let res = rx.await.unwrap_or_else(|_| Err("Thumbnail fetch cancelled.".into()));
+        let _ = cx.update(move |cx| on_done(res, cx));
+    })
+    .detach();
+}
+
+/// Lazy-download a private encrypted `.dcdvr` clip from the server, unseal its
+/// `sealed_keys` using our local E2EE `KeyStore`, decrypt & mux locally into a playable
+/// MP4 + separated per-speaker tracks, and open the Clip Trimmer & Audio Mixer.
+pub fn download_and_open_server_private_clip(
+    server: ServerId,
+    clip: CommunityClipInfoPayload,
+    on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let Some(m) = model(cx) else {
+        on_finished(Err("Model unavailable.".into()), cx);
+        return;
+    };
+    let Some(svc) = CoreAttachmentService::attachments() else {
+        on_finished(Err("Attachment service not ready.".into()), cx);
+        return;
+    };
+    let server_wire = server.wire();
+    let fallback: SharedString = if clip.streamer_name.is_empty() {
+        format!("user_{}", clip.streamer_uid).into()
+    } else {
+        clip.streamer_name.clone().into()
+    };
+    let source_label = m.users.read(cx).name_of(clip.streamer_uid, &fallback).to_string();
+    let dvr_dir = std::env::temp_dir().join("decibell-server-clips");
+    let dvr_path = dvr_dir.join(format!("priv_{}_{}.dcdvr", server_wire, clip.id));
+    let clip_id = clip.id;
+    let sealed_keys = clip.sealed_keys.clone();
+    let streamer_uid = clip.streamer_uid;
+    let width = clip.width;
+    let height = clip.height;
+    let codec_wire = (clip.codec as u8).max(1);
+    let channel_id: Option<ChannelId> = if clip.channel_id.is_empty() {
+        None
+    } else {
+        Some(clip.channel_id.clone().into())
+    };
+    let initial_title: Option<SharedString> = if clip.title.is_empty() {
+        None
+    } else {
+        Some(clip.title.clone().into())
+    };
+
+    let (tx, rx) = futures::channel::oneshot::channel::<Result<SavedClipInfo, String>>();
+    crate::core::spawn_detached(async move {
+        if !dvr_path.exists() {
+            if let Err(e) = svc.download_clip_to_file(&server_wire, clip_id, &dvr_path).await {
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+        }
+        let res = core_clips::open_server_private_clip(
+            dvr_path,
+            sealed_keys,
+            clip_id,
+            streamer_uid,
+            source_label,
+            width,
+            height,
+            codec_wire,
+        )
+        .await
+        .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+
+    let overlays = m.overlays.clone();
+    let toasts = m.toasts.clone();
+    cx.spawn(async move |cx| {
+        let res = rx.await.unwrap_or_else(|_| Err("Download cancelled.".into()));
+        let _ = cx.update(move |cx| match res {
+            Ok(saved) => {
+                overlays.update(cx, |o, cx| {
+                    o.open_clip_trimmer_with_ctx(
+                        ClipTrimmerContext {
+                            clip_id: saved.clip_id,
+                            server: Some(server),
+                            channel_id,
+                            initial_title,
+                        },
+                        cx,
+                    );
+                });
+                on_finished(Ok(()), cx);
+            }
+            Err(err) => {
+                toasts.update(cx, |t, cx| {
+                    t.error("Couldn't open server clip", Some(SharedString::from(err.clone())), cx);
+                });
+                on_finished(Err(err), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Download a published gallery MP4 clip to `dest_path` (either cache for inline playback
+/// or user's chosen download path on disk).
+pub fn download_server_gallery_clip(
+    server: ServerId,
+    clip_id: i64,
+    dest_path: PathBuf,
+    on_done: impl FnOnce(Result<PathBuf, String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let Some(svc) = CoreAttachmentService::attachments() else {
+        on_done(Err("Attachment service not ready.".into()), cx);
+        return;
+    };
+    let server_wire = server.wire();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::core::spawn_detached(async move {
+        let res = if dest_path.exists() {
+            Ok(dest_path)
+        } else {
+            svc.download_clip_to_file(&server_wire, clip_id, &dest_path)
+                .await
+                .map(|_| dest_path)
+                .map_err(|e| e.to_string())
+        };
+        let _ = tx.send(res);
+    });
+    cx.spawn(async move |cx| {
+        let res = rx.await.unwrap_or_else(|_| Err("Download cancelled.".into()));
+        let _ = cx.update(move |cx| on_done(res, cx));
+    })
+    .detach();
+}
+
+/// Publish a finalized single-track MP4 clip to the community's Server Clips gallery.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_clip_to_server_gallery(
+    server: ServerId,
+    channel_id: String,
+    streamer_uid: i64,
+    title: String,
+    mp4_path: PathBuf,
+    duration_ms: i32,
+    width: u32,
+    height: u32,
+    codec: i32,
+    thumbnail_jpeg: Option<Vec<u8>>,
+    on_done: impl FnOnce(Result<PublishedClipResponse, String>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let Some(svc) = CoreAttachmentService::attachments() else {
+        on_done(Err("Attachment service not ready.".into()), cx);
+        return;
+    };
+    let server_wire = server.wire();
+    let meta = PublishClipMeta {
+        title,
+        channel_id,
+        stream_id: format!("{streamer_uid}_screen"),
+        streamer_uid,
+        duration_ms,
+        width,
+        height,
+        codec,
+    };
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::core::spawn_detached(async move {
+        let res = svc
+            .publish_clip(&server_wire, meta, &mp4_path, thumbnail_jpeg)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    cx.spawn(async move |cx| {
+        let res = rx.await.unwrap_or_else(|_| Err("Publish cancelled.".into()));
+        let _ = cx.update(move |cx| on_done(res, cx));
     })
     .detach();
 }
@@ -328,6 +652,13 @@ pub fn set_clip_include_voice(include_voice: bool, cx: &mut App) {
 
 pub fn set_clip_allow_my_voice(allow_my_voice: bool, cx: &mut App) {
     update_clip_settings(|c| c.allow_my_voice = allow_my_voice, cx);
+    // Sync immediately to connected communities so toggling opt-out mid-session purges
+    // this user's voice from active server DVR buffers without waiting for a mute click.
+    crate::call::call(cx, decibell_core::api::voice::sync_clip_opt_out(), |res, _| {
+        if let Err(e) = res {
+            log::warn!("sync_clip_opt_out: {e}");
+        }
+    });
 }
 
 pub fn set_clip_export_tracks(tracks: ClipExportTracks, cx: &mut App) {

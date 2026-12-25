@@ -820,6 +820,8 @@
           "kind": 1
         }
       ],
+      "clipsBytes": 0,
+      "clipsCount": 0,
       "databaseBytes": 1048576,
       "largest": [
         {
@@ -1230,6 +1232,7 @@
         {
           "annotationsEnabled": false,
           "annotationsFriendsOnly": false,
+          "clippable": false,
           "currentCodec": 3,
           "enforcedCodec": 0,
           "fps": 60,
@@ -2140,6 +2143,163 @@
           "username": "alice"
         }
       ]
+    }
+  },
+  {
+    "name": "clip_config_updated",
+    "payload": {
+      "config": {
+        "clipStorageCapMb": 5120,
+        "dvrBufferCapMb": 512,
+        "dvrMode": 1,
+        "galleryRetentionDays": 0,
+        "maxClippableStreams": 4,
+        "maxDurationSecs": 60,
+        "privateRetentionDays": 7
+      },
+      "serverId": "7"
+    }
+  },
+  {
+    "name": "clip_config_update_responded",
+    "payload": {
+      "config": {
+        "clipStorageCapMb": 5120,
+        "dvrBufferCapMb": 512,
+        "dvrMode": 1,
+        "galleryRetentionDays": 0,
+        "maxClippableStreams": 4,
+        "maxDurationSecs": 60,
+        "privateRetentionDays": 7
+      },
+      "message": "",
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "clip_created",
+    "payload": {
+      "clip": {
+        "channelId": "13",
+        "clippedByName": "alice",
+        "clippedByUid": 1001,
+        "codec": 1,
+        "createdAt": 1764000000,
+        "durationMs": 30000,
+        "expiresAt": 1764604800,
+        "hasThumbnail": true,
+        "height": 1080,
+        "id": 1,
+        "isPublished": false,
+        "sealedKeys": [
+          1,
+          2,
+          3
+        ],
+        "sizeBytes": 12345678,
+        "streamId": "1002_screen",
+        "streamerName": "bob",
+        "streamerUid": 1002,
+        "title": "Clutch play",
+        "width": 1920
+      },
+      "message": "",
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "clip_list_received",
+    "payload": {
+      "galleryClips": [],
+      "message": "",
+      "myClips": [
+        {
+          "channelId": "13",
+          "clippedByName": "alice",
+          "clippedByUid": 1001,
+          "codec": 1,
+          "createdAt": 1764000000,
+          "durationMs": 30000,
+          "expiresAt": 1764604800,
+          "hasThumbnail": true,
+          "height": 1080,
+          "id": 1,
+          "isPublished": false,
+          "sealedKeys": [
+            1,
+            2,
+            3
+          ],
+          "sizeBytes": 12345678,
+          "streamId": "1002_screen",
+          "streamerName": "bob",
+          "streamerUid": 1002,
+          "title": "Clutch play",
+          "width": 1920
+        }
+      ],
+      "serverId": "7",
+      "success": true,
+      "unsharedClips": []
+    }
+  },
+  {
+    "name": "clip_delete_responded",
+    "payload": {
+      "clipId": 1,
+      "message": "",
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "clip_deleted",
+    "payload": {
+      "clipId": 1,
+      "serverId": "7",
+      "wasPublished": false
+    }
+  },
+  {
+    "name": "clip_gallery_upserted",
+    "payload": {
+      "clip": {
+        "channelId": "13",
+        "clippedByName": "alice",
+        "clippedByUid": 1001,
+        "codec": 1,
+        "createdAt": 1764000000,
+        "durationMs": 30000,
+        "expiresAt": 1764604800,
+        "hasThumbnail": true,
+        "height": 1080,
+        "id": 1,
+        "isPublished": false,
+        "sealedKeys": [
+          1,
+          2,
+          3
+        ],
+        "sizeBytes": 12345678,
+        "streamId": "1002_screen",
+        "streamerName": "bob",
+        "streamerUid": 1002,
+        "title": "Clutch play",
+        "width": 1920
+      },
+      "serverId": "7"
+    }
+  },
+  {
+    "name": "stream_clip_limit_reached",
+    "payload": {
+      "activeClippableStreams": 4,
+      "channelId": "13",
+      "maxClippableStreams": 4,
+      "message": "Server clippable stream limit reached.",
+      "serverId": "7"
     }
   }
 ]

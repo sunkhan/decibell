@@ -71,6 +71,10 @@ enum class Action {
     // Soundboards.
     UseSoundboard,      // USE_SOUNDBOARD in the voice channel
     ManageSoundboard,   // MANAGE_SOUNDBOARD server-wide (upload/edit/delete)
+    // Server-side Clips & Gallery.
+    CreateClip,         // CREATE_CLIP in the voice channel
+    ViewClipsGallery,   // VIEW_CLIPS_GALLERY server-wide
+    ManageClips,        // MANAGE_CLIPS server-wide (delete any published or unshared clip)
 };
 
 // Users by uid (docs/superpowers/specs/2026-10-15-uid-identity-design.md).
@@ -157,6 +161,7 @@ public:
             case Action::ViewBans:
             case Action::ViewAuditLog:
             case Action::ViewOverwrites:
+            case Action::ViewClipsGallery:
                 return true;
             default:
                 return false;
@@ -272,6 +277,12 @@ public:
                 return channel(ctx, perms::kUseSoundboard, "You don't have permission to use the soundboard here.");
             case Action::ManageSoundboard:
                 return base(ctx, perms::kManageSoundboard, "You don't have permission to manage soundboards.");
+            case Action::CreateClip:
+                return channel(ctx, perms::kCreateClip, "You don't have permission to create clips here.");
+            case Action::ViewClipsGallery:
+                return base(ctx, perms::kViewClipsGallery, "You don't have permission to view the server clips gallery.");
+            case Action::ManageClips:
+                return base(ctx, perms::kManageClips, "You don't have permission to manage server clips.");
         }
         return deny("Not allowed.");
     }

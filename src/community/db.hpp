@@ -288,6 +288,8 @@ struct StorageUsage {
     int64_t attachment_count = 0;    // COUNT(*) where purged_at=0
     int64_t soundboard_bytes = 0;    // SUM(size_bytes) of live soundboard sounds
     int64_t soundboard_count = 0;    // COUNT(*) of live soundboard sounds
+    int64_t clips_bytes = 0;         // SUM(size_bytes) of stored private + published clips
+    int64_t clips_count = 0;         // COUNT(*) of stored clips
     struct Kind    { int32_t kind = 0; int64_t bytes = 0; int64_t count = 0; };
     struct Channel { std::string channel_id; int64_t bytes = 0; int64_t count = 0; };
     struct Largest { int64_t id = 0; std::string filename; int64_t size_bytes = 0;
@@ -332,6 +334,58 @@ struct DbSoundboardSound {
     int32_t volume_percent = 100;
     std::string sha256;
     std::string storage_path;
+};
+
+// Community server-side clipping & Clips Gallery (migration v22).
+constexpr int32_t kDefaultClipDvrMode              = 1;     // RAM (default)
+constexpr int32_t kDefaultClipMaxStreams           = 4;     // 0 = unlimited
+constexpr int32_t kMaxClipMaxStreams               = 64;
+constexpr int32_t kDefaultClipMaxDurationSecs      = 60;
+constexpr int32_t kMinClipMaxDurationSecs          = 15;
+constexpr int32_t kMaxClipMaxDurationSecs          = 60;
+constexpr int32_t kDefaultClipDvrCapMb             = 512;
+constexpr int32_t kMinClipDvrCapMb                 = 64;
+constexpr int32_t kMaxClipDvrCapMb                 = 16384;
+constexpr int32_t kDefaultClipStorageCapMb         = 5120;  // 5 GiB
+constexpr int32_t kMinClipStorageCapMb             = 128;
+constexpr int32_t kMaxClipStorageCapMb             = 1048576; // 1 TiB
+constexpr int32_t kDefaultClipPrivateRetentionDays = 7;
+constexpr int32_t kDefaultClipGalleryRetentionDays = 0;     // 0 = keep forever
+constexpr size_t  kMaxClipTitleBytes               = 128;
+constexpr size_t  kMaxClipSealedKeysBytes          = 16384;
+
+struct DbClipConfig {
+    int32_t dvr_mode = kDefaultClipDvrMode;
+    int32_t max_clippable_streams = kDefaultClipMaxStreams;
+    int32_t max_duration_secs = kDefaultClipMaxDurationSecs;
+    int32_t dvr_buffer_cap_mb = kDefaultClipDvrCapMb;
+    int32_t clip_storage_cap_mb = kDefaultClipStorageCapMb;
+    int32_t private_retention_days = kDefaultClipPrivateRetentionDays;
+    int32_t gallery_retention_days = kDefaultClipGalleryRetentionDays;
+};
+
+struct DbClip {
+    int64_t id = 0;
+    bool is_published = false;
+    std::string upload_status = "ready"; // 'ready' | 'uploading'
+    std::string title;
+    int64_t clipped_by_uid = 0;
+    std::string clipped_by_name;
+    int64_t streamer_uid = 0;
+    std::string streamer_name;
+    std::string channel_id;
+    int64_t created_at = 0;
+    int64_t expires_at = 0;
+    int32_t duration_ms = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int64_t size_bytes = 0;
+    int64_t expected_size = 0;
+    std::string storage_path;
+    std::string thumbnail_path;
+    std::string sealed_keys;
+    int32_t codec = 1;
+    std::string stream_id;
 };
 
 struct DbAuditEntry {
@@ -405,6 +459,10 @@ constexpr uint64_t kManageReactions       = 1ull << 30;
 // soundboards
 constexpr uint64_t kUseSoundboard         = 1ull << 31;
 constexpr uint64_t kManageSoundboard      = 1ull << 32;
+// server-side clips & gallery
+constexpr uint64_t kCreateClip            = 1ull << 33;
+constexpr uint64_t kViewClipsGallery      = 1ull << 34;
+constexpr uint64_t kManageClips           = 1ull << 35;
 constexpr uint64_t kAll                   = ~0ull;
 // Every currently-defined permission bit. Role create/update mask
 // client-supplied bitfields with this so undefined bits never reach the
@@ -422,18 +480,20 @@ constexpr uint64_t kKnownMask =
     kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak |
     kCreatePublicThreads | kSendMessagesInThreads | kManageThreads |
     kMentionEveryone | kAddReactions | kManageReactions |
-    kUseSoundboard | kManageSoundboard;
+    kUseSoundboard | kManageSoundboard |
+    kCreateClip | kViewClipsGallery | kManageClips;
 // What the seeded `everyone` role starts with: every "ordinary member"
 // bit on, so a fresh server behaves like one without permissions until
-// an operator tightens something. Migrations v6 / v11 / v18 / v20 / v21 OR the bits that
+// an operator tightens something. Migrations v6 / v11 / v18 / v20 / v21 / v22 OR the bits that
 // arrived later into an existing `everyone` once.
 constexpr uint64_t kV2Bits = kViewChannel | kReadHistory | kAttachFiles;
 constexpr uint64_t kV3Bits = kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak;
 constexpr uint64_t kThreadBits = kCreatePublicThreads | kSendMessagesInThreads;
 constexpr uint64_t kReactionBits = kAddReactions;
 constexpr uint64_t kSoundboardBits = kUseSoundboard;
+constexpr uint64_t kClipBits = kCreateClip | kViewClipsGallery;
 constexpr uint64_t kDefaultEveryone =
-    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits | kReactionBits | kSoundboardBits;
+    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits | kReactionBits | kSoundboardBits | kClipBits;
 } // namespace perms
 
 // Bounds a user-supplied display string (role/channel name, nickname) to
@@ -1296,6 +1356,34 @@ public:
                                                              int32_t volume_percent);
     std::optional<DbSoundboardSound> delete_soundboard_sound(int64_t id);
 
+    // --- Server-side Clips & Gallery (migration v22) ---
+    DbClipConfig clip_config() const;
+    DbClipConfig set_clip_config(const DbClipConfig& cfg);
+    int64_t total_clips_bytes() const;
+    int64_t insert_clip(const DbClip& clip);
+    bool set_clip_paths(int64_t id,
+                        const std::string& storage_path,
+                        const std::string& thumbnail_path,
+                        int64_t size_bytes);
+    bool update_clip_frozen(int64_t id,
+                            int32_t duration_ms,
+                            uint32_t width,
+                            uint32_t height,
+                            int64_t size_bytes,
+                            int32_t codec,
+                            const std::string& storage_path,
+                            const std::string& thumbnail_path);
+    bool set_clip_thumbnail_path(int64_t id, const std::string& thumbnail_path);
+    std::optional<DbClip> finalize_published_clip(int64_t id, int64_t size_bytes);
+    std::optional<DbClip> get_clip(int64_t id) const;
+    std::vector<DbClip> list_my_private_clips(int64_t owner_uid) const;
+    std::vector<DbClip> list_gallery_clips() const;
+    // Metadata-only list of other members' unshared private clips for PERM_MANAGE_CLIPS.
+    // Guarantees sealed_keys and thumbnail_path are empty.
+    std::vector<DbClip> list_unshared_clips_for_mod(int64_t exclude_uid) const;
+    std::optional<DbClip> delete_clip(int64_t id);
+    std::vector<DbClip> prune_expired_clips(int64_t now_ts, int64_t uploading_cutoff_ts);
+
 private:
     void init_schema_();
     void migrate_to_v2_();
@@ -1366,6 +1454,7 @@ private:
     void migrate_to_v19_notifications_();
     void migrate_to_v20_reactions_();
     void migrate_to_v21_soundboard_();
+    void migrate_to_v22_clips_();
     void hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const;
     void hydrate_reactions_unlocked_(std::vector<DbMessage>& msgs, int64_t viewer_uid) const;
     int32_t count_unread_mentions_unlocked_(int64_t uid,

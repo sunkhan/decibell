@@ -18,6 +18,7 @@ pub mod backup;
 pub mod call_auth;
 pub mod channel_envelope;
 pub mod channel_keys;
+pub mod clip_keys;
 pub mod envelope;
 pub mod group;
 pub mod identity;

@@ -363,4 +363,14 @@ core_events! {
     P2pTransferRemoved(P2pTransferRemovedPayload) => P2P_TRANSFER_REMOVED;
     /// Account-wide P2P file transfer privacy settings & UID-keyed whitelist synced from central.
     P2pTransferSettingsUpdated(crate::p2p_transfer::P2pTransferSettingsPayload) => P2P_TRANSFER_SETTINGS_UPDATED;
+
+    // ── Community server-side clipping & Clips Gallery ──
+    ClipConfigUpdated(ClipConfigUpdatedPayload) => CLIP_CONFIG_UPDATED;
+    ClipConfigUpdateResponded(ClipConfigUpdateRespondedPayload) => CLIP_CONFIG_UPDATE_RESPONDED;
+    ClipCreated(ClipCreatedPayload) => CLIP_CREATED;
+    ClipListReceived(ClipListReceivedPayload) => CLIP_LIST_RECEIVED;
+    ClipDeleteResponded(ClipDeleteRespondedPayload) => CLIP_DELETE_RESPONDED;
+    ClipDeleted(ClipDeletedPayload) => CLIP_DELETED;
+    ClipGalleryUpserted(ClipGalleryUpsertedPayload) => CLIP_GALLERY_UPSERTED;
+    StreamClipLimitReached(StreamClipLimitReachedPayload) => STREAM_CLIP_LIMIT_REACHED;
 }

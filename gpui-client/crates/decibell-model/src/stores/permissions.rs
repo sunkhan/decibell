@@ -50,6 +50,10 @@ pub mod perm {
     // soundboards (64-bit bits beyond protobuf int32 enum range)
     pub const USE_SOUNDBOARD: u64 = 2147483648;
     pub const MANAGE_SOUNDBOARD: u64 = 4294967296;
+    // server-side clips & gallery
+    pub const CREATE_CLIP: u64 = 8589934592;
+    pub const VIEW_CLIPS_GALLERY: u64 = 17179869184;
+    pub const MANAGE_CLIPS: u64 = 34359738368;
 
     /// "Every permission": what owners and ADMINISTRATOR holders resolve to. The
     /// renderer's `Number.MAX_SAFE_INTEGER` (all 53 bits a JS number keeps exact).
@@ -95,7 +99,7 @@ const fn editable(bit: u64, label: &'static str, description: &'static str, grou
 
 /// The permission bits surfaced in role editors and the per-channel overwrite editor, in
 /// display order (grouped). Every bit here is enforced server-side.
-pub const EDITABLE_PERMISSIONS: [EditablePermission; 32] = {
+pub const EDITABLE_PERMISSIONS: [EditablePermission; 35] = {
     use PermissionGroup::*;
     [
         editable(perm::ADMINISTRATOR, "Administrator", "Grants every permission. Hierarchy still applies.", General),
@@ -104,6 +108,8 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 32] = {
         editable(perm::MANAGE_ROLES, "Manage Roles", "Create, edit and assign roles below their own; edit channel permissions.", General),
         editable(perm::MANAGE_CHANNELS, "Manage Channels", "Create, edit, reorder and delete channels; retention, slowmode and wipes.", General),
         editable(perm::MANAGE_SOUNDBOARD, "Manage Soundboard", "Upload, edit and delete server soundboard clips.", General),
+        editable(perm::VIEW_CLIPS_GALLERY, "View Clips Gallery", "Browse, watch and download published clips in Server Clips.", General),
+        editable(perm::MANAGE_CLIPS, "Manage Clips", "Delete any published gallery clip or unshared private clip (metadata only).", General),
         editable(perm::VIEW_AUDIT_LOG, "View Audit Log", "See who did what in server settings.", General),
         editable(perm::CREATE_INVITE, "Create Invite", "Invite people, and see or revoke their own invites.", Members),
         editable(perm::MANAGE_INVITES, "Manage Invites", "See and revoke everyone's invites.", Members),
@@ -127,6 +133,7 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 32] = {
         editable(perm::SPEAK, "Speak", "Talk in voice channels. Without it, others don't hear them.", Voice),
         editable(perm::USE_SOUNDBOARD, "Use Soundboard", "Play server soundboard clips in voice channels.", Voice),
         editable(perm::STREAM, "Stream", "Share the screen in voice channels.", Voice),
+        editable(perm::CREATE_CLIP, "Create Clip", "Save server-side clips from clippable streams in voice channels.", Voice),
         editable(perm::MUTE_MEMBERS, "Mute Members", "Server-mute lower-ranked members in voice.", Voice),
         editable(perm::DEAFEN_MEMBERS, "Deafen Members", "Server-deafen lower-ranked members in voice.", Voice),
         editable(perm::MOVE_MEMBERS, "Move Members", "Move lower-ranked members to any voice channel they can see, or disconnect them.", Voice),
@@ -150,6 +157,7 @@ pub const CHANNEL_OVERWRITE_BITS: u64 = perm::VIEW_CHANNEL
     | perm::SPEAK
     | perm::USE_SOUNDBOARD
     | perm::STREAM
+    | perm::CREATE_CLIP
     | perm::MUTE_MEMBERS
     | perm::DEAFEN_MEMBERS
     | perm::MOVE_MEMBERS
@@ -560,7 +568,7 @@ mod tests {
                 value.parse::<u64>().ok().map(|v| (name, v))
             })
             .collect();
-        assert_eq!(consts.len(), 32, "the model's bits: {consts:?}");
+        assert_eq!(consts.len(), 35, "the model's bits: {consts:?}");
         let mut wire_consts = 0usize;
         for (name, value) in &consts {
             if *value <= (1u64 << 30) {
@@ -589,7 +597,7 @@ mod tests {
             [
                 "View Channel", "Manage Roles", "Manage Channels", "Read Message History", "Send Messages",
                 "Attach Files", "Embed Links", "Mention @everyone, @here & All Roles", "Add Reactions", "Manage Reactions", "Manage Messages", "Create Threads & Posts", "Send Messages in Threads",
-                "Manage Threads", "Connect", "Speak", "Use Soundboard", "Stream", "Mute Members", "Deafen Members", "Move Members"
+                "Manage Threads", "Connect", "Speak", "Use Soundboard", "Stream", "Create Clip", "Mute Members", "Deafen Members", "Move Members"
             ]
         );
         // Every editable bit is distinct.

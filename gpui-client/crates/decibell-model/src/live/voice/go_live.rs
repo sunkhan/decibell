@@ -151,6 +151,8 @@ pub struct StreamSettings {
     pub enforced_codec: VideoCodec,
     /// Unsubsampled 4:4:4 chroma mode (`Crisp 4:4:4`, HEVC RExt).
     pub chroma_444: bool,
+    /// Allow the community server to buffer this stream for server-side clipping (default ON).
+    pub allow_clipping: bool,
 }
 
 impl Default for StreamSettings {
@@ -169,6 +171,7 @@ impl Default for StreamSettings {
             audio_apps: Vec::new(),
             enforced_codec: VideoCodec::Unknown,
             chroma_444: false,
+            allow_clipping: true,
         }
     }
 }
@@ -209,6 +212,7 @@ impl StreamSettings {
                 .map(|c| VideoCodec::from_wire(c as i32))
                 .unwrap_or(d.enforced_codec),
             chroma_444: s.stream_chroma_444.unwrap_or(d.chroma_444),
+            allow_clipping: s.stream_allow_clipping.unwrap_or(d.allow_clipping),
         }
     }
 
@@ -227,6 +231,7 @@ impl StreamSettings {
         s.stream_audio_apps = Some(self.audio_apps.clone());
         s.stream_enforced_codec = Some(self.enforced_codec.wire());
         s.stream_chroma_444 = Some(self.chroma_444);
+        s.stream_allow_clipping = Some(self.allow_clipping);
     }
 
     /// The codec asked of the encoder: H.265 for 4:4:4, else the enforced one, else H.264.
