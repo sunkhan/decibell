@@ -107,6 +107,10 @@ struct PendingAck {
     tx: oneshot::Sender<()>,
     has_policy: bool,
     has_perm: bool,
+    /// True when the packet carries a reliable body other than `PermissionState`
+    /// (e.g., `ClearUser` piggybacked with `p2p_policy`) so subsequent policy toggles
+    /// never supersede and cancel its retries.
+    has_other_body: bool,
 }
 
 #[derive(Default)]
@@ -364,6 +368,7 @@ fn try_send_p2p_udp(
 
     let is_policy = policy.is_some();
     let is_perm = !body.is_empty() && annotations::body_permission_state(body).is_some();
+    let has_other_body = !body.is_empty() && !is_perm;
     let (ack_tx, mut ack_rx) = oneshot::channel();
     {
         let mut st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -375,8 +380,8 @@ fn try_send_p2p_udp(
             return Some(Ok(()));
         }
         // Supersede any in-flight retry ONLY when every half (policy / permission) it
-        // carried has been replaced by a newer packet, so a policy-only toggle never
-        // cancels retries of an un-ACKed combined `PermissionState + policy` packet.
+        // carried has been replaced by a newer packet AND it carries no other reliable
+        // body (such as `ClearUser` piggybacked with `p2p_policy`).
         let mut candidates = [None, None];
         if is_policy {
             candidates[0] = st.latest_outbound_policy_msg_id.replace(msg_id);
@@ -388,7 +393,8 @@ fn try_send_p2p_udp(
         let latest_perm = st.latest_outbound_perm_msg_id;
         for old_id in candidates.into_iter().flatten() {
             let fully_superseded = st.pending_acks.get(&old_id).is_some_and(|p| {
-                (!p.has_policy || latest_policy != Some(old_id))
+                !p.has_other_body
+                    && (!p.has_policy || latest_policy != Some(old_id))
                     && (!p.has_perm || latest_perm != Some(old_id))
             });
             if fully_superseded {
@@ -403,6 +409,7 @@ fn try_send_p2p_udp(
                 tx: ack_tx,
                 has_policy: is_policy,
                 has_perm: is_perm,
+                has_other_body,
             },
         );
     }
@@ -419,7 +426,8 @@ fn try_send_p2p_udp(
                 _ = tokio::time::sleep(P2P_RETRY_INTERVAL) => {
                     let still_active = {
                         let st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
-                        let keep_for_state = (!is_policy && !is_perm)
+                        let keep_for_state = has_other_body
+                            || (!is_policy && !is_perm)
                             || (is_policy && st.latest_outbound_policy_msg_id == Some(msg_id))
                             || (is_perm && st.latest_outbound_perm_msg_id == Some(msg_id));
                         st.transport

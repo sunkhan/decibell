@@ -1175,14 +1175,15 @@ pub async fn remove_transfer(
                 return;
             }
         }
-        if let Some(entry) = s.p2p_transfers.entries.remove(&transfer_id) {
-            if entry.snapshot.resumable {
-                let part = current_part_path(&entry);
-                let wl = part.as_ref().map(|_| entry.worker_lock.clone());
-                (true, Some(entry.snapshot.peer_uid), part, wl)
+        if let Some(mut entry) = s.p2p_transfers.entries.remove(&transfer_id) {
+            let part = if entry.snapshot.resumable {
+                current_part_path(&entry).or_else(|| entry.pending_delete_part.take())
             } else {
-                (true, None, None, None)
-            }
+                entry.pending_delete_part.take()
+            };
+            let wl = part.as_ref().map(|_| entry.worker_lock.clone());
+            let cancel_peer = entry.snapshot.resumable.then_some(entry.snapshot.peer_uid);
+            (true, cancel_peer, part, wl)
         } else {
             (false, None, None, None)
         }
@@ -2382,10 +2383,10 @@ async fn spawn_sender_worker(
 
         match outcome {
             Ok((res, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(res), None, latest_pos, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(res), None, latest_pos, None, worker_guard).await
             }
             Err(j) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, None, worker_guard).await
             }
         }
     });
@@ -2437,6 +2438,7 @@ async fn spawn_receiver_worker(
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
     let stop_finish = stop.clone();
+    let dest_info = Some((spec.dest_root.clone(), spec.is_folder));
     crate::rt::spawn(async move {
         let worker_guard = worker_lock.lock_owned().await;
         if stop.load(Ordering::Relaxed) {
@@ -2449,6 +2451,7 @@ async fn spawn_receiver_worker(
                 Ok(Err(TransportError::Stopped)),
                 None,
                 None,
+                dest_info,
                 worker_guard,
             )
             .await;
@@ -2600,13 +2603,13 @@ async fn spawn_receiver_worker(
 
         match outcome {
             Ok((Ok(manifest), _, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), Some(manifest), latest_pos, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), Some(manifest), latest_pos, dest_info, worker_guard).await
             }
             Ok((Err(e), captured_manifest, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), captured_manifest, latest_pos, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), captured_manifest, latest_pos, dest_info, worker_guard).await
             }
             Err(j) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, dest_info, worker_guard).await
             }
         }
     });
@@ -2622,6 +2625,7 @@ async fn finish_worker(
     outcome: Result<Result<(), TransportError>, tokio::task::JoinError>,
     received_manifest: Option<BatchManifest>,
     final_pos: Option<(u32, u64, u64)>,
+    dest_info: Option<(PathBuf, bool)>,
     worker_guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     let mut send_complete = false;
@@ -2634,6 +2638,29 @@ async fn finish_worker(
         // has already exited.
         let worker_guard = worker_guard;
         let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
+            // Entry was already removed (e.g., Cancel -> immediate Remove/Clear or logout)
+            // while the receiver worker was exiting: clean up any leftover `.part` file.
+            if !matches!(outcome, Ok(Ok(()))) {
+                if let Some((dest_root, is_folder)) = dest_info {
+                    let idx = final_pos.map_or(0, |(i, _, _)| i);
+                    let orphaned = part_path_for(
+                        TransferDirection::Receive,
+                        Some(&dest_root),
+                        is_folder,
+                        received_manifest.as_ref(),
+                        idx,
+                    );
+                    drop(worker_guard);
+                    drop(s);
+                    if let Some(p) = orphaned {
+                        let _ = crate::rt::spawn_blocking(move || {
+                            let _ = std::fs::remove_file(p);
+                        })
+                        .await;
+                    }
+                    return;
+                }
+            }
             return;
         };
         // 1. If the transfer was already cancelled (local Cancel or Central Kind::Cancel
@@ -2819,6 +2846,7 @@ async fn finish_worker(
                     entry.snapshot.finished_at = Some(now_ms());
                     entry.snapshot.resumable = entry.accepted && !is_integrity;
                     if !entry.snapshot.resumable {
+                        part_to_delete = current_part_path(entry);
                         clear_entry_payloads(entry);
                     }
                     entry.snapshot.error = Some(if entry.snapshot.resumable && entry.snapshot.transferred_bytes > 0 {
@@ -2831,6 +2859,7 @@ async fn finish_worker(
             }
             Err(join_err) => {
                 if !entry.snapshot.state.is_terminal() {
+                    part_to_delete = current_part_path(entry);
                     entry.snapshot.state = TransferState::Failed;
                     entry.snapshot.resumable = false;
                     clear_entry_payloads(entry);
