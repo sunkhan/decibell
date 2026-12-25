@@ -4,7 +4,7 @@
 //!   About, the user panel's chip), with the mode and this build's version.
 //! - **When**: once, [`decibell_release::update::FIRST_CHECK_DELAY`] after the main window's
 //!   first frame (`kickoffInitialCheck`), then every [`decibell_release::update::RECHECK_EVERY`]
-//!   (4 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
+//!   (30 minutes) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
 //!   timer (re-arming cancels the previous one); on system wake (`App::on_system_wake`), re-armed
 //!   from the wall-clock time the last check ended (after [`decibell_release::update::WAKE_CHECK_DELAY`]
 //!   if the interval has passed); never while a check runs; a check that fails and that a wake

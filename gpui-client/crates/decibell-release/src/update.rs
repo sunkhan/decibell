@@ -37,7 +37,7 @@ pub const HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "re
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// After each check ends, arm the single one-shot timer for the next automatic check (decision
 /// a24 (9), 2026-12-05).
-pub const RECHECK_EVERY: Option<Duration> = Some(Duration::from_secs(4 * 60 * 60));
+pub const RECHECK_EVERY: Option<Duration> = Some(Duration::from_secs(30 * 60));
 /// After a system wake when the re-check interval has already passed: wait this long so the
 /// network can come back first.
 pub const WAKE_CHECK_DELAY: Duration = Duration::from_secs(30);
@@ -1097,17 +1097,17 @@ mod tests {
 
     #[test]
     fn next_check_in_counts_from_the_last_check() {
-        let four_hours = Duration::from_secs(4 * 60 * 60);
-        let one_hour = Duration::from_secs(60 * 60);
+        let thirty_mins = Duration::from_secs(30 * 60);
+        let ten_mins = Duration::from_secs(10 * 60);
         let wake = WAKE_CHECK_DELAY;
-        assert_eq!(RECHECK_EVERY, Some(four_hours));
+        assert_eq!(RECHECK_EVERY, Some(thirty_mins));
         assert_eq!(wake, Duration::from_secs(30));
-        assert_eq!(next_check_in(None, four_hours, wake), wake);
-        assert_eq!(next_check_in(Some(Duration::ZERO), four_hours, wake), four_hours);
-        assert_eq!(next_check_in(Some(one_hour), four_hours, wake), Duration::from_secs(3 * 60 * 60));
-        assert_eq!(next_check_in(Some(four_hours), four_hours, wake), wake);
-        assert_eq!(next_check_in(Some(Duration::from_secs(9 * 60 * 60)), four_hours, wake), wake);
-        assert_eq!(next_check_in(Some(four_hours - Duration::from_secs(10)), four_hours, wake), wake);
+        assert_eq!(next_check_in(None, thirty_mins, wake), wake);
+        assert_eq!(next_check_in(Some(Duration::ZERO), thirty_mins, wake), thirty_mins);
+        assert_eq!(next_check_in(Some(ten_mins), thirty_mins, wake), Duration::from_secs(20 * 60));
+        assert_eq!(next_check_in(Some(thirty_mins), thirty_mins, wake), wake);
+        assert_eq!(next_check_in(Some(Duration::from_secs(60 * 60)), thirty_mins, wake), wake);
+        assert_eq!(next_check_in(Some(thirty_mins - Duration::from_secs(10)), thirty_mins, wake), wake);
     }
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
