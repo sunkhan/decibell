@@ -51,13 +51,23 @@ pub fn send_files(peer_uid: Uid, peer_name: SharedString, paths: Vec<PathBuf>, c
     );
 }
 
-/// Accept an incoming P2P offer. `chosen_path` is `Some` for "Save as…", else auto-saves into `download_dir`.
+/// Accept an incoming P2P offer. `chosen_path` is `Some` for single-file "Save as…", else auto-saves into `download_dir`.
 pub fn accept(transfer_id: String, chosen_path: Option<PathBuf>, cx: &mut App) {
     let dest_dir = download_dir(cx);
     call_or_toast(
         cx,
         "Couldn't accept transfer",
         core_p2p::accept(P2pAcceptArgs { transfer_id, dest_dir, chosen_path }),
+    );
+}
+
+/// Accept an incoming P2P folder offer into a user-chosen parent directory, letting core
+/// deduplicate against existing disk folders and active/resumable `reserved_dests`.
+pub fn accept_in_dir(transfer_id: String, dest_dir: PathBuf, cx: &mut App) {
+    call_or_toast(
+        cx,
+        "Couldn't accept transfer",
+        core_p2p::accept(P2pAcceptArgs { transfer_id, dest_dir, chosen_path: None }),
     );
 }
 
@@ -105,7 +115,7 @@ pub fn clear_finished(direction: P2pTransferDirection, cx: &mut App) {
         .read(cx)
         .p2p()
         .iter()
-        .filter(|p| p.direction == direction && p.state.is_terminal())
+        .filter(|p| p.direction == direction && p.state.is_terminal() && !p.resumable)
         .map(|p| p.transfer_id.clone())
         .collect();
     for id in ids {

@@ -13,7 +13,7 @@ pub use decibell_core::annotations::{
     SYNC_CHUNK_P2P_BYTES, SYNC_CHUNK_TARGET_BYTES, StrokeKind, SyncSnapshotItem, SyncSnapshotShape,
     pack_sync_snapshots,
 };
-use gpui::{Context, Task};
+use gpui::{App, Context, Task};
 
 use super::streams::StreamInfo;
 use crate::ids::Uid;
@@ -264,6 +264,12 @@ pub struct Annotations {
     /// Per-(stream_owner, watcher) denial reply cooldown timestamps so blocked/unauthorized
     /// watchers cannot trigger reply amplification on the host.
     deny_cooldowns: HashMap<(Uid, Uid), Instant>,
+    /// Coalesced trailing-edge `ClearUser` timers for community `Friends Only` denials that
+    /// arrive during `deny_cooldowns`, ensuring non-friend pinned marks never linger on other watchers.
+    trailing_deny_clears: HashMap<(Uid, Uid), Task<()>>,
+    /// Single one-shot viewer `RequestSync` retry timers per watched stream (cancelled immediately
+    /// when `PermissionState` or `SyncSnapshot` arrives, or on unwatch/stream end).
+    sync_retry_tasks: HashMap<Uid, Task<()>>,
     /// Single one-shot wakeup timer for the earliest fade-start or expiry across all boards.
     expiry_deadline: Option<Instant>,
     _expiry_timer: Option<Task<()>>,
@@ -280,6 +286,8 @@ impl Default for Annotations {
             next_item_id: 1,
             sync_cooldowns: HashMap::new(),
             deny_cooldowns: HashMap::new(),
+            trailing_deny_clears: HashMap::new(),
+            sync_retry_tasks: HashMap::new(),
             expiry_deadline: None,
             _expiry_timer: None,
         }
@@ -573,6 +581,7 @@ impl Annotations {
                 if !is_owner {
                     return;
                 }
+                self.sync_retry_tasks.remove(&stream_owner);
                 self.set_blocked_by_host(stream_owner, !*allowed, focused, cx);
             }
             AnnotationMsg::RequestSync => {}
@@ -602,6 +611,7 @@ impl Annotations {
                 if !is_owner || items.is_empty() {
                     return;
                 }
+                self.sync_retry_tasks.remove(&stream_owner);
                 let total_life = FADE_HOLD + FADE_OUT;
                 let board = self.board_mut(stream_owner);
                 let mut changed = false;
@@ -792,6 +802,74 @@ impl Annotations {
         true
     }
 
+    /// Remaining cooldown duration for `(owner, requester)` inside `deny_cooldowns`.
+    pub fn deny_cooldown_remaining(
+        &self,
+        owner: Uid,
+        requester: Uid,
+        now: Instant,
+    ) -> Option<Duration> {
+        let &last = self.deny_cooldowns.get(&(owner, requester))?;
+        SYNC_COOLDOWN.checked_sub(now.saturating_duration_since(last))
+    }
+
+    /// Arm a single coalesced trailing-edge timer for `(owner, requester)` to emit one final
+    /// `ClearUser` after `deny_cooldowns` expires, closing the leading-edge cooldown bypass
+    /// on community `Friends Only` streams without exceeding the rate limit.
+    pub fn arm_trailing_deny_clear(
+        &mut self,
+        owner: Uid,
+        requester: Uid,
+        delay: Duration,
+        on_fire: impl FnOnce(&mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (owner, requester);
+        if self.trailing_deny_clears.contains_key(&key) || self.trailing_deny_clears.len() >= 64 {
+            return;
+        }
+        let wait = delay.max(Duration::from_millis(50));
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let still_present = this
+                .update(cx, |a, _| {
+                    if a.trailing_deny_clears.remove(&key).is_some() {
+                        a.deny_cooldowns.insert(key, Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if still_present {
+                let _ = cx.update(|cx| on_fire(cx));
+            }
+        });
+        self.trailing_deny_clears.insert(key, task);
+    }
+
+    /// Arm a single one-shot viewer `RequestSync` retry for `owner` in case the initial
+    /// sync request hit the host's `SYNC_COOLDOWN` on rapid unwatch+re-watch or dropped on UDP.
+    /// Automatically cancelled as soon as `PermissionState` or `SyncSnapshot` arrives.
+    pub fn arm_sync_retry(
+        &mut self,
+        owner: Uid,
+        delay: Duration,
+        on_fire: impl FnOnce(&mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let still_pending = this
+                .update(cx, |a, _| a.sync_retry_tasks.remove(&owner).is_some())
+                .unwrap_or(false);
+            if still_pending {
+                let _ = cx.update(|cx| on_fire(cx));
+            }
+        });
+        self.sync_retry_tasks.insert(owner, task);
+    }
+
     /// Pack all currently visible finished items on `owner`'s board (authored by
     /// the host or any viewer, both pinned and still-visible non-pinned) into
     /// [`AnnotationMsg::SyncSnapshot`] chunks sized for the active transport
@@ -847,10 +925,38 @@ impl Annotations {
         pack_sync_snapshots(items, max_body_bytes)
     }
 
+    /// Clear a watched stream's rendered marks and lasers on local unwatch while preserving
+    /// `blocked_by_host` / `hidden_locally` flags in case the user quickly re-watches the
+    /// same live stream within the host's `SYNC_COOLDOWN`.
+    pub fn clear_stream_content(&mut self, owner: Uid, focused: Option<Uid>, cx: &mut Context<Self>) {
+        self.sync_retry_tasks.remove(&owner);
+        let mut had = false;
+        if let Some(board) = self.boards.get_mut(&owner) {
+            had = !board.items.is_empty() || !board.lasers.is_empty();
+            board.items.clear();
+            board.lasers.clear();
+            if !board.blocked_by_host && !board.hidden_locally {
+                self.boards.remove(&owner);
+            }
+        }
+        let deactivated = focused == Some(owner) && self.active;
+        if deactivated {
+            self.active = false;
+        }
+        if had {
+            self.arm_expiry_timer(Instant::now(), cx);
+        }
+        if had || deactivated {
+            cx.notify();
+        }
+    }
+
     pub fn clear_stream(&mut self, owner: Uid, focused: Option<Uid>, cx: &mut Context<Self>) {
         let had = self.boards.remove(&owner).is_some();
         self.sync_cooldowns.retain(|&(o, _), _| o != owner);
         self.deny_cooldowns.retain(|&(o, _), _| o != owner);
+        self.trailing_deny_clears.retain(|&(o, _), _| o != owner);
+        self.sync_retry_tasks.remove(&owner);
         let deactivated = focused == Some(owner) && self.active;
         if deactivated {
             self.active = false;
@@ -870,6 +976,8 @@ impl Annotations {
         self.boards.retain(|&o, _| o == keep_owner);
         self.sync_cooldowns.retain(|&(o, _), _| o == keep_owner);
         self.deny_cooldowns.retain(|&(o, _), _| o == keep_owner);
+        self.trailing_deny_clears.retain(|&(o, _), _| o == keep_owner);
+        self.sync_retry_tasks.retain(|&o, _| o == keep_owner);
         let deactivated = std::mem::replace(&mut self.active, false);
         let changed = self.boards.len() != before_boards || deactivated;
         if changed {
@@ -883,10 +991,14 @@ impl Annotations {
             || self.active
             || !self.sync_cooldowns.is_empty()
             || !self.deny_cooldowns.is_empty()
+            || !self.trailing_deny_clears.is_empty()
+            || !self.sync_retry_tasks.is_empty()
         {
             self.boards.clear();
             self.sync_cooldowns.clear();
             self.deny_cooldowns.clear();
+            self.trailing_deny_clears.clear();
+            self.sync_retry_tasks.clear();
             self.active = false;
             self.expiry_deadline = None;
             self._expiry_timer = None;

@@ -243,12 +243,10 @@ pub(crate) fn save_p2p_as(transfer_id: String, suggested_name: String, is_folder
             prompt: Some("Choose destination folder".into()),
             filters: Vec::new(),
         });
-        let folder_name = decibell_attachments::names::sanitize_filename(&suggested_name);
         cx.spawn(async move |cx| {
             let Ok(Ok(Some(mut paths))) = picked.await else { return };
             let Some(base) = paths.pop() else { return };
-            let target = base.join(folder_name);
-            let _ = cx.update(|cx| actions::p2p_transfer::accept(transfer_id, Some(target), cx));
+            let _ = cx.update(|cx| actions::p2p_transfer::accept_in_dir(transfer_id, base, cx));
         })
         .detach();
     } else {

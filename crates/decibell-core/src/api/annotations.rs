@@ -313,14 +313,18 @@ pub(crate) fn on_p2p_udp_annotation(
 /// or `None` if no P2P DM call transport is currently active.
 fn try_send_p2p_udp(
     stream_owner_uid: i64,
+    target_uid: i64,
     body: &[u8],
     policy: Option<(bool, bool)>,
 ) -> Option<Result<(), CoreError>> {
-    let (socket, self_uid) = {
+    let (socket, self_uid, peer_uid) = {
         let st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
         let tr = st.transport.as_ref()?;
-        (tr.socket.clone(), tr.self_uid)
+        (tr.socket.clone(), tr.self_uid, tr.peer_uid)
     };
+    if target_uid > 0 && target_uid != peer_uid {
+        return Some(Ok(()));
+    }
     if self_uid <= 0 {
         return Some(Err(CoreError::other("Not signed in")));
     }
@@ -575,7 +579,7 @@ pub fn enqueue_stream_annotation(
         annotations::set_host_policy(e, f);
     }
     // Direct P2P UDP path for DM calls.
-    if let Some(res) = try_send_p2p_udp(stream_owner_uid, &body, policy) {
+    if let Some(res) = try_send_p2p_udp(stream_owner_uid, target_uid, &body, policy) {
         if let Err(e) = res {
             log::debug!("[annotations] p2p udp send: {e}");
         }
@@ -613,7 +617,7 @@ pub async fn send_stream_annotation(
     if let Some((e, f)) = policy {
         annotations::set_host_policy(e, f);
     }
-    if let Some(res) = try_send_p2p_udp(stream_owner_uid, &body, policy) {
+    if let Some(res) = try_send_p2p_udp(stream_owner_uid, target_uid, &body, policy) {
         return res;
     }
     let reliable = policy.is_some() || (!body.is_empty() && body_is_reliable(&body));

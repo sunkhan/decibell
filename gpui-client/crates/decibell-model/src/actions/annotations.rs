@@ -1,7 +1,7 @@
 //! Live stream annotation actions: policy updates, global per-user blocking,
 //! E2EE outbound transmission, and host/viewer inbound validation.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use decibell_core::annotations::AnnotationMsg;
 use decibell_core::api;
@@ -11,6 +11,7 @@ use gpui::App;
 
 use crate::Model;
 use crate::ids::Uid;
+use crate::live::voice::annotations::SYNC_COOLDOWN;
 
 fn model(cx: &App) -> Option<Model> {
     cx.try_global::<Model>().cloned()
@@ -75,6 +76,9 @@ pub fn clear_own_stream_annotations(cx: &mut App) {
 }
 
 /// Request pinned snapshot + permission sync when starting to watch `stream_owner`.
+/// Arms a single one-shot retry just past `SYNC_COOLDOWN` in case a rapid unwatch+re-watch
+/// hit the host's sync cooldown (cancelled immediately once `PermissionState` or
+/// `SyncSnapshot` arrives, or on unwatch/stream end).
 pub fn request_sync(stream_owner: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     let me = model.auth.read(cx).uid;
@@ -82,6 +86,27 @@ pub fn request_sync(stream_owner: Uid, cx: &mut App) {
         return;
     }
     dispatch(stream_owner, 0, AnnotationMsg::RequestSync.encode(), None, cx);
+    let model_retry = model.clone();
+    model.live.voice.annotations.update(cx, |a, cx| {
+        a.arm_sync_retry(
+            stream_owner,
+            SYNC_COOLDOWN + Duration::from_millis(250),
+            move |cx| {
+                let still_watching = model_retry.live.voice.watching.read(cx).is_watching(stream_owner)
+                    || (model_retry.live.voice.session.read(cx).call_peer == Some(stream_owner)
+                        && model_retry
+                            .live
+                            .voice
+                            .streams
+                            .read(cx)
+                            .is_live_in_call(stream_owner));
+                if still_watching {
+                    dispatch(stream_owner, 0, AnnotationMsg::RequestSync.encode(), None, cx);
+                }
+            },
+            cx,
+        );
+    });
 }
 
 /// Toggle Go Live's "Allow annotations" setting; applies immediately if currently streaming.
@@ -143,7 +168,11 @@ pub fn toggle_block_annotations(target_uid: Uid, cx: &mut App) {
         cx,
     );
 
-    if model.live.voice.own_stream.read(cx).is_live() && me > 0 {
+    let call_peer = model.live.voice.session.read(cx).call_peer;
+    if model.live.voice.own_stream.read(cx).is_live()
+        && me > 0
+        && call_peer.is_none_or(|peer| peer == target_uid)
+    {
         if now_blocked {
             let clear = AnnotationMsg::ClearUser { target_uid };
             let focused = model.live.voice.watching.read(cx).focused;
@@ -270,11 +299,12 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
             //   permanent `blocked_by_host`.
             // - Globally paused (`!allow`): drop silently without erasing earlier legitimate
             //   marks on 20 ms in-flight packets; self-heal P2P policy if in a DM call.
+            let now = Instant::now();
             let should_enforce = model
                 .live
                 .voice
                 .annotations
-                .update(cx, |a, _| a.allow_deny_reply(me, p.from_uid, Instant::now()));
+                .update(cx, |a, _| a.allow_deny_reply(me, p.from_uid, now));
             if should_enforce {
                 if blocked {
                     dispatch(
@@ -306,6 +336,40 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                         dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
                     }
                 }
+            } else if !blocked && allow && friends_only && !is_friend {
+                // Coalesced trailing-edge `ClearUser` so non-friend pinned marks sent during
+                // `SYNC_COOLDOWN` after a throwaway packet are still wiped on other watchers.
+                let offender = p.from_uid;
+                let model_cb = model.clone();
+                model.live.voice.annotations.update(cx, |a, cx| {
+                    let delay = a
+                        .deny_cooldown_remaining(me, offender, now)
+                        .unwrap_or(SYNC_COOLDOWN);
+                    a.arm_trailing_deny_clear(
+                        me,
+                        offender,
+                        delay,
+                        move |cx| {
+                            if !model_cb.live.voice.own_stream.read(cx).is_live() {
+                                return;
+                            }
+                            let s = model_cb.settings.read(cx).get();
+                            let still_violating = s.allow_stream_annotations
+                                && s.stream_annotations_friends_only
+                                && !model_cb.live.friends.read(cx).is_friend(offender);
+                            if still_violating {
+                                dispatch(
+                                    me,
+                                    0,
+                                    AnnotationMsg::ClearUser { target_uid: offender }.encode(),
+                                    None,
+                                    cx,
+                                );
+                            }
+                        },
+                        cx,
+                    );
+                });
             }
             return;
         }

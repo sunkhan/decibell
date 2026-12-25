@@ -618,6 +618,6 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
             .live
             .voice
             .annotations
-            .update(cx, |a, cx| a.clear_stream(owner, focused, cx));
+            .update(cx, |a, cx| a.clear_stream_content(owner, focused, cx));
     }
 }

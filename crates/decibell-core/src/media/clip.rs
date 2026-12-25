@@ -372,12 +372,21 @@ impl StreamBuffer {
     }
 }
 
+const SILENCE_REORDER_WINDOW_US: i64 = 500_000;
+const OPTOUT_REORDER_WINDOW_US: i64 = 2_000_000;
+const VOICE_PRUNE_INTERVAL_US: i64 = 30_000_000;
+
 struct VoicePeerBuffer {
     opted_out: bool,
+    /// `(seq, pts_us)` of the newest `FLAG_NO_CLIP` packet while `opted_out == true`, so
+    /// UDP-reordered pre-opt-out packets arriving right behind it cannot clear `opted_out`.
+    opt_out_seq: Option<(u16, i64)>,
     is_self: bool,
-    /// Sequence number of the newest `FLAG_SILENCE` frame seen from this peer, so out-of-order
-    /// voiced frames arriving *behind* a tail silence frame don't consume the break.
-    last_silence_seq: Option<u16>,
+    /// `(seq, pts_us)` of the newest `FLAG_SILENCE` frame seen from this peer, so out-of-order
+    /// voiced frames arriving *behind* a tail silence frame don't consume the break, while
+    /// silences older than `SILENCE_REORDER_WINDOW_US` (e.g. after a peer rejoins at `seq = 0`)
+    /// still count as strictly preceding `sequence`.
+    last_silence_seq: Option<(u16, i64)>,
     /// Unconditional talkspurt break (e.g. after `no_clip` purge or local mic/studio switch).
     force_break: bool,
     last_seen_us: i64,
@@ -435,6 +444,9 @@ pub struct ClipRecorder {
     /// Lock-free oldest video PTS per stream (`i64::MAX` when empty/inactive) for voice cutoff.
     own_oldest_pts_us: AtomicI64,
     focused_oldest_pts_us: AtomicI64,
+    /// Last periodic voice-peer pruning timestamp so departed peers don't retain stale Opus
+    /// buffers in long sessions where the user rarely presses Save Clip.
+    last_voice_prune_us: AtomicI64,
     // Lock order (whenever acquiring more than one):
     // settings -> own_stream -> focused_stream -> voice_peers -> recent_clips
     settings: Mutex<ClipSettings>,
@@ -484,6 +496,7 @@ impl ClipRecorder {
             own_height: AtomicU32::new(0),
             own_oldest_pts_us: AtomicI64::new(i64::MAX),
             focused_oldest_pts_us: AtomicI64::new(i64::MAX),
+            last_voice_prune_us: AtomicI64::new(0),
             settings: Mutex::new(default_settings),
             focused_meta: Mutex::new(None),
             own_stream: Mutex::new(None),
@@ -513,6 +526,31 @@ impl ClipRecorder {
         } else {
             min
         }
+    }
+
+    fn maybe_prune_stale_voice_peers(
+        &self,
+        peers: &mut HashMap<i64, VoicePeerBuffer>,
+        pts: i64,
+        cutoff: i64,
+    ) {
+        let last = self.last_voice_prune_us.load(Ordering::Relaxed);
+        if pts.saturating_sub(last) < VOICE_PRUNE_INTERVAL_US {
+            return;
+        }
+        if self
+            .last_voice_prune_us
+            .compare_exchange(last, pts, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        peers.retain(|_, buf| {
+            while buf.packets.front().is_some_and(|p| p.pts_us < cutoff) {
+                buf.packets.pop_front();
+            }
+            !buf.packets.is_empty() || pts.saturating_sub(buf.last_seen_us) < 60_000_000
+        });
     }
 
     /// Apply updated clip settings from `AppSettings`. Disabling immediately drops all rolling
@@ -898,6 +936,7 @@ impl ClipRecorder {
         }
         let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
             opted_out: false,
+            opt_out_seq: None,
             is_self: true,
             last_silence_seq: None,
             force_break: false,
@@ -906,6 +945,7 @@ impl ClipRecorder {
         });
         peer.is_self = true;
         peer.opted_out = false;
+        peer.opt_out_seq = None;
         peer.last_seen_us = pts;
         let talkspurt_break = std::mem::take(&mut peer.force_break);
         peer.packets.push_back(BufferedOpusPacket {
@@ -918,6 +958,7 @@ impl ClipRecorder {
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
             peer.packets.pop_front();
         }
+        self.maybe_prune_stale_voice_peers(&mut peers, pts, cutoff);
     }
 
     /// Tap an incoming peer voice Opus packet from `pipeline.rs`.
@@ -944,37 +985,60 @@ impl ClipRecorder {
         if no_clip {
             let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
                 opted_out: true,
+                opt_out_seq: Some((sequence, pts)),
                 is_self: false,
-                last_silence_seq: Some(sequence),
+                last_silence_seq: Some((sequence, pts)),
                 force_break: true,
                 last_seen_us: pts,
                 packets: VecDeque::new(),
             });
             peer.opted_out = true;
-            peer.last_silence_seq = Some(sequence);
+            if peer.opt_out_seq.is_none_or(|(prev_seq, prev_pts)| {
+                pts.saturating_sub(prev_pts) > OPTOUT_REORDER_WINDOW_US
+                    || (sequence.wrapping_sub(prev_seq) as i16) > 0
+            }) {
+                peer.opt_out_seq = Some((sequence, pts));
+            }
+            peer.last_silence_seq = Some((sequence, pts));
             peer.force_break = true;
             peer.last_seen_us = pts;
             peer.packets.clear();
+            self.maybe_prune_stale_voice_peers(&mut peers, pts, cutoff);
             return;
+        }
+        // Ignore UDP-reordered pre-opt-out packets arriving right behind `FLAG_NO_CLIP`.
+        if let Some(peer) = peers.get(&uid) {
+            if peer.opted_out
+                && peer.opt_out_seq.is_some_and(|(opt_seq, opt_pts)| {
+                    let diff = sequence.wrapping_sub(opt_seq) as i16;
+                    pts.saturating_sub(opt_pts) <= OPTOUT_REORDER_WINDOW_US
+                        && (-64..=0).contains(&diff)
+                })
+            {
+                return;
+            }
         }
         if is_silence || opus.is_empty() {
             // If they previously opted out and now send a packet without FLAG_NO_CLIP, clear opt-out.
-            // Track the newest silence sequence so only voiced packets strictly ahead of it
-            // start a new talkspurt (preventing out-of-order tail frames from falsely resetting).
+            // Track the newest silence `(seq, pts_us)` so out-of-order tail frames don't consume
+            // the break while a peer rejoining at `seq = 0` after >500 ms still resets cleanly.
             if let Some(peer) = peers.get_mut(&uid) {
                 peer.opted_out = false;
-                if peer
-                    .last_silence_seq
-                    .is_none_or(|prev| (sequence.wrapping_sub(prev) as i16) > 0)
-                {
-                    peer.last_silence_seq = Some(sequence);
+                peer.opt_out_seq = None;
+                if peer.last_silence_seq.is_none_or(|(prev_seq, prev_pts)| {
+                    pts.saturating_sub(prev_pts) > SILENCE_REORDER_WINDOW_US
+                        || (sequence.wrapping_sub(prev_seq) as i16) > 0
+                }) {
+                    peer.last_silence_seq = Some((sequence, pts));
                 }
                 peer.last_seen_us = pts;
             }
+            self.maybe_prune_stale_voice_peers(&mut peers, pts, cutoff);
             return;
         }
         let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
             opted_out: false,
+            opt_out_seq: None,
             is_self: false,
             last_silence_seq: None,
             force_break: false,
@@ -982,10 +1046,12 @@ impl ClipRecorder {
             packets: VecDeque::new(),
         });
         peer.opted_out = false;
+        peer.opt_out_seq = None;
         peer.last_seen_us = pts;
-        let after_silence = peer
-            .last_silence_seq
-            .is_some_and(|ls| (sequence.wrapping_sub(ls) as i16) > 0);
+        let after_silence = peer.last_silence_seq.is_some_and(|(ls, ls_pts)| {
+            pts.saturating_sub(ls_pts) > SILENCE_REORDER_WINDOW_US
+                || (sequence.wrapping_sub(ls) as i16) > 0
+        });
         let talkspurt_break = std::mem::take(&mut peer.force_break) || after_silence;
         if after_silence {
             peer.last_silence_seq = None;
@@ -1000,6 +1066,7 @@ impl ClipRecorder {
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
             peer.packets.pop_front();
         }
+        self.maybe_prune_stale_voice_peers(&mut peers, pts, cutoff);
     }
 
     /// Whether a given source currently has at least one buffered keyframe ready to clip.
@@ -1593,18 +1660,30 @@ fn accumulate_opus_stream(
         while j > max_back {
             let prev = &packets[order[j - 1]];
             let curr = &packets[order[j]];
-            let should_swap = match (prev.seq, curr.seq) {
+            let swap_diff = match (prev.seq, curr.seq) {
                 (Some(ps), Some(cs)) if (curr.pts_us - prev.pts_us).abs() <= 250_000 => {
                     let diff = cs.wrapping_sub(ps) as i16;
-                    diff < 0 && diff > -64
+                    if diff < 0 && diff > -64 {
+                        Some(diff)
+                    } else {
+                        None
+                    }
                 }
-                _ => false,
+                _ => None,
             };
-            if should_swap {
+            if let Some(diff) = swap_diff {
                 order.swap(j - 1, j);
-                let combined = breaks[j - 1] || breaks[j];
-                breaks[j - 1] = combined;
-                breaks[j] = false;
+                if breaks[j - 1] && (diff == -1 || breaks[j]) {
+                    // Contiguous reordered pre-roll frame (`diff == -1`) or both marked:
+                    // keep the talkspurt boundary on the earliest packet.
+                    breaks[j - 1] = true;
+                    breaks[j] = false;
+                } else {
+                    // Non-contiguous late pre-silence frame swapping across a silence gap:
+                    // preserve each packet's own break flag so the post-silence packet still
+                    // resets the decoder cleanly.
+                    breaks.swap(j - 1, j);
+                }
                 j -= 1;
             } else {
                 break;
@@ -1650,13 +1729,15 @@ fn accumulate_opus_stream(
         }
     };
 
+    let mut pending_break = false;
     for (pos, idx) in order.into_iter().enumerate() {
         let pkt = &packets[idx];
-        let is_break = breaks[pos];
+        let format_changed = prev_stereo.is_some_and(|ps| ps != pkt.stereo);
+        let is_break = breaks[pos] || pending_break || format_changed;
         let wall_offset = (pkt.pts_us * SAMPLE_RATE as i64) / 1_000_000;
         // (start_sample, missing_slots_before_pkt): earlier slots use PLC, last slot uses FEC.
         let mut recovery_span: Option<(i64, usize)> = None;
-        let mut reset_decoder = prev_stereo.is_some_and(|ps| ps != pkt.stereo);
+        let mut reset_decoder = format_changed;
         let signed_start = match prev_end_signed {
             None => wall_offset,
             Some(prev_end) => {
@@ -1667,13 +1748,14 @@ fn accumulate_opus_stream(
                     if seq_diff <= 0
                         && prev_pts_us.is_some_and(|pp| (pkt.pts_us - pp).abs() <= 250_000)
                     {
+                        pending_break |= breaks[pos];
                         continue;
                     }
                 }
                 if is_break {
-                    // One or more `FLAG_SILENCE` fade-out/keepalive frames preceded this
-                    // packet: anchor cleanly to wall clock and reset decoder state instead
-                    // of synthesizing PLC/FEC across deliberate silence.
+                    // One or more `FLAG_SILENCE` fade-out/keepalive frames or a mono<->stereo
+                    // format switch preceded this packet: anchor cleanly to wall clock and
+                    // reset decoder state instead of synthesizing PLC/FEC across silence.
                     reset_decoder = true;
                     wall_offset.max(prev_end)
                 } else {
@@ -1746,7 +1828,10 @@ fn accumulate_opus_stream(
                     mix_stereo(out_stereo, &stereo_pcm, samples_per_ch, signed_start);
                     samples_per_ch
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    pending_break |= is_break;
+                    continue;
+                }
             }
         } else {
             let dec = match mono_dec.as_mut() {
@@ -1775,10 +1860,14 @@ fn accumulate_opus_stream(
                     mix_mono(out_stereo, &mono_pcm, samples, signed_start);
                     samples
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    pending_break |= is_break;
+                    continue;
+                }
             }
         };
 
+        pending_break = false;
         prev_end_signed = Some(signed_start + decoded_frames as i64);
         prev_seq = pkt.seq;
         prev_pts_us = Some(pkt.pts_us);
@@ -2226,6 +2315,7 @@ mod tests {
             for uid in [20i64, 30i64] {
                 let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
                     opted_out: false,
+                    opt_out_seq: None,
                     is_self: false,
                     last_silence_seq: None,
                     force_break: false,

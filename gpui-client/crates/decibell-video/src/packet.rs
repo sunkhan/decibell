@@ -436,9 +436,37 @@ pub(crate) fn is_annex_b_stream(codec: crate::Codec, data: &[u8]) -> bool {
     }
     match codec {
         crate::Codec::Hevc => !looks_like_exact_hvcc(data),
-        crate::Codec::H264 => true,
+        crate::Codec::H264 => !looks_like_exact_avcc(data),
         _ => false,
     }
+}
+
+/// True iff `data` partitions cleanly into one or more 4-byte BE length-prefixed H.264
+/// NAL units with valid H.264 header bits (`forbidden_zero_bit == 0` and
+/// `nal_unit_type != 0`).
+fn looks_like_exact_avcc(data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return false;
+    }
+    let mut i = 0;
+    let mut count = 0usize;
+    while i < data.len() {
+        if i + 4 > data.len() {
+            return false;
+        }
+        let nal_len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        i += 4;
+        if nal_len < 1 || i.checked_add(nal_len).is_none_or(|end| end > data.len()) {
+            return false;
+        }
+        let hdr = data[i];
+        if (hdr & 0x80) != 0 || (hdr & 0x1F) == 0 {
+            return false;
+        }
+        i += nal_len;
+        count += 1;
+    }
+    count > 0
 }
 
 /// True iff `data` partitions cleanly into one or more 4-byte BE length-prefixed HEVC

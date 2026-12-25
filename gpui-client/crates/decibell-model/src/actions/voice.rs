@@ -1302,7 +1302,7 @@ pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
     }
     model.live.voice.watching.update(cx, |w, cx| w.remove(uid, cx));
     let focused = model.live.voice.watching.read(cx).focused;
-    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(uid, focused, cx));
+    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream_content(uid, focused, cx));
 }
 
 /// A view started drawing `uid`'s stream: the first one switches the core's frame sink
