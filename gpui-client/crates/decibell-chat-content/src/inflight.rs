@@ -105,7 +105,9 @@ impl InflightSlot {
                         for x in p2p {
                             shapes.insert(x.transfer_id.clone(), crate::p2p_card::CardShape::of(x));
                         }
-                        p2p_expanded.borrow_mut().retain(|id| shapes.contains_key(id));
+                        p2p_expanded
+                            .borrow_mut()
+                            .retain(|id| id.starts_with("rcpt:") || shapes.contains_key(id));
                         drop(shapes);
                         decibell_chat::invalidate_slots(cx);
                         return;
@@ -132,6 +134,11 @@ impl InflightSlot {
 
 impl RowSlot for InflightSlot {
     fn height(&self, message: &Message, _: Option<ServerId>, space: SlotSpace, cx: &App) -> f32 {
+        if let Some(receipt) = message.p2p_receipt() {
+            let style = ContentStyle::get(cx, space.scale);
+            let expanded = self.p2p_expanded.borrow().contains(&format!("rcpt:{}", receipt.id));
+            return MARGIN + crate::p2p_card::receipt_card_height(&receipt, expanded, &style);
+        }
         if let Some(tid) = message.p2p_transfer_id.as_deref() {
             let Some(model) = cx.try_global::<Model>() else { return 0. };
             let transfers = model.live.transfers.read(cx);
@@ -158,6 +165,20 @@ impl RowSlot for InflightSlot {
     fn element(&self, message: &Arc<Message>, _: Option<ServerId>, space: SlotSpace, _: &mut Window, cx: &mut App) -> AnyElement {
         let Some(model) = cx.try_global::<Model>().cloned() else { return div().into_any_element() };
         let style = ContentStyle::get(cx, space.scale);
+        if let Some(receipt) = message.p2p_receipt() {
+            return div()
+                .w(px(space.width))
+                .pt(px(MARGIN))
+                .child(crate::p2p_card::render_receipt_card(
+                    &receipt,
+                    message.timestamp,
+                    space,
+                    &style,
+                    &self.p2p_expanded,
+                    cx,
+                ))
+                .into_any_element();
+        }
         if let Some(tid) = message.p2p_transfer_id.as_deref() {
             let snap = model.live.transfers.read(cx).p2p().iter().find(|t| t.transfer_id == tid).cloned();
             let Some(snap) = snap else { return div().into_any_element() };

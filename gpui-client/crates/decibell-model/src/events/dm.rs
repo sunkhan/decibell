@@ -55,10 +55,18 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
         log::info!("[test seam] our echo of DM {} withheld", p.id);
         return;
     }
-    let message = Arc::new(Message::from_received(p));
-    // Clear peer's typing indicator immediately on message arrival.
-    if !from_self {
+    let message = Arc::new(Message::from_received(p).with_dm_peer(other));
+    let p2p_receipt = message.p2p_receipt();
+    // Clear peer's typing indicator immediately on message arrival (skip on automated P2P receipts).
+    if !from_self && p2p_receipt.is_none() {
         model.typing.update(cx, |t, cx| t.clear_user(&TypingTarget::Dm(other), other, cx));
+    }
+    // When a persisted P2P transfer receipt arrives from central, seamlessly replace the
+    // session-live synthetic card for the same transfer so there is never a duplicate card.
+    if let Some(ref receipt) = p2p_receipt
+        && let Some(slice) = model.dm.list.read(cx).slice(other).cloned()
+    {
+        slice.update(cx, |s, cx| s.remove_p2p_transfer(&receipt.id, cx));
     }
     // Being read: this conversation open in the DM view on screen, the window focused and its
     // list at the live bottom (the view keeps `DmList::reading`; owner, 2026-11-26). The
@@ -75,7 +83,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
     let overlay_notif_enabled = app_settings.overlay.enabled && app_settings.overlay.notifications.enabled;
     let hide_preview = app_settings.hide_notification_preview;
 
-    let decision = if message.id > 0 {
+    let decision = if message.id > 0 && p2p_receipt.is_none() {
         evaluate_notification(NotifyInput {
             is_dm: true,
             from_self,
@@ -92,7 +100,9 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
         Default::default()
     };
 
-    model.dm.list.update(cx, |l, cx| l.add_message(other, message.clone(), from_self, other_name.clone(), viewing, cx));
+    model.dm.list.update(cx, |l, cx| {
+        l.add_message(other, message.clone(), from_self, other_name.clone(), viewing || p2p_receipt.is_some(), cx)
+    });
     if let Some(sound) = decision.play_sound {
         model.live.cues.update(cx, |c, cx| c.play(sound, cx));
     }
@@ -136,15 +146,18 @@ pub fn dm_conversations_received(model: &Model, p: DmConversationsReceivedPayloa
         .map(|c| PreviewInput {
             peer: c.peer_uid,
             username: c.peer.into(),
-            row: Arc::new(Message::dm_preview(
-                c.last_message_id,
-                c.last_message_sender.into(),
-                c.last_message_sender_uid,
-                c.last_message_content.into(),
-                c.last_timestamp,
-                c.encrypted,
-                DecryptError::from_wire(&c.decrypt_error),
-            )),
+            row: Arc::new(
+                Message::dm_preview(
+                    c.last_message_id,
+                    c.last_message_sender.into(),
+                    c.last_message_sender_uid,
+                    c.last_message_content.into(),
+                    c.last_timestamp,
+                    c.encrypted,
+                    DecryptError::from_wire(&c.decrypt_error),
+                )
+                .with_dm_peer(c.peer_uid),
+            ),
             last_timestamp: c.last_timestamp,
             unread: c.unread_count,
         })
@@ -160,7 +173,19 @@ pub fn dm_history_received(model: &Model, p: DmHistoryReceivedPayload, cx: &mut 
     }
     let (around, after, before) = (p.around_id, p.after_id, p.before_id);
     let (has_more, has_more_after) = (p.has_more, p.has_more_after);
-    let page: Vec<Arc<Message>> = p.messages.into_iter().map(|m| Arc::new(Message::from_dm_history(m))).collect();
+    let page: Vec<Arc<Message>> =
+        p.messages.into_iter().map(|m| Arc::new(Message::from_dm_history(m).with_dm_peer(peer))).collect();
+    // Dedupe any session-live P2P synthetic rows that now have a persisted receipt on this page.
+    let receipt_ids: Vec<String> = page.iter().filter_map(|m| m.p2p_receipt().map(|r| r.id)).collect();
+    if !receipt_ids.is_empty()
+        && let Some(slice) = model.dm.list.read(cx).slice(peer).cloned()
+    {
+        slice.update(cx, |s, cx| {
+            for id in &receipt_ids {
+                s.remove_p2p_transfer(id, cx);
+            }
+        });
+    }
     // See `events::chat::channel_history_received`: an older page whose cursor an older
     // central didn't echo is never read as the newest.
     let latest = before <= 0 && model.chat.history.read(cx).waiting_before_cursor(&WaitKey::Dm(peer)).is_none_or(|b| b <= 0);

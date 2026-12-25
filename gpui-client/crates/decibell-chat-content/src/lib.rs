@@ -124,7 +124,9 @@ pub fn install(fetcher: Rc<dyn Fetcher>, fixture: bool, cx: &mut App) {
     slots.attachments = Some(attachments);
     slots.inflight = Some(inflight);
     slots.embeds = Some(embeds.clone());
-    slots.text_hidden = Some(Rc::new(move |message, _, cx| embeds.text_hidden(message, cx)));
+    slots.text_hidden = Some(Rc::new(move |message, _, cx| {
+        message.is_p2p_receipt() || embeds.text_hidden(message, cx)
+    }));
     decibell_shell::register_overlay(cx, |_, cx| cx.new(menu::MediaMenu::new).into());
     decibell_shell::register_overlay(cx, |_, cx| cx.new(playback::FullscreenLayer::new).into());
     viewer::init(cx);

@@ -275,6 +275,9 @@ pub struct Message {
     pub mentioned_role_ids: Arc<[i64]>,
     /// Aggregated emoji reactions on this message (ordered by first reaction time).
     pub reactions: Arc<[Reaction]>,
+    /// DM conversation peer uid (> 0 for DM rows, 0 for channel messages).
+    /// Used for fail-closed Dual Self-HMAC verification of persisted P2P transfer receipts.
+    pub dm_peer_uid: Uid,
     /// Session-live Direct P2P file transfer rendered inline in a DM timeline (`None` for regular messages).
     pub p2p_transfer_id: Option<SharedString>,
 }
@@ -323,6 +326,7 @@ impl Message {
             mentioned_uids: NO_UIDS.clone(),
             mentioned_role_ids: NO_ROLES.clone(),
             reactions: NO_REACTIONS.clone(),
+            dm_peer_uid: 0,
             p2p_transfer_id: None,
         }
     }
@@ -565,6 +569,47 @@ impl Message {
         m
     }
 
+    /// Attach the DM peer uid to this row and upgrade any replied-to P2P receipt preview
+    /// only when its Dual Self-HMAC verifies against our own unlocked E2EE identity.
+    pub fn with_dm_peer(mut self, peer_uid: Uid) -> Message {
+        self.dm_peer_uid = peer_uid;
+        if peer_uid > 0
+            && let Some(ref existing) = self.reply
+            && existing.content.starts_with(decibell_core::p2p_transfer::P2P_RECEIPT_PREFIX)
+            && let Some(receipt) = decibell_core::p2p_transfer::P2pTransferReceipt::parse(&existing.content)
+            && decibell_core::p2p_transfer::verify_own_receipt(&receipt, existing.sender_uid, peer_uid)
+        {
+            let mut updated = (**existing).clone();
+            updated.content = receipt.summary_line().into();
+            self.reply = Some(Arc::new(updated));
+        }
+        self
+    }
+
+    /// True only when this DM row carries a cryptographically verified P2P transfer log receipt.
+    pub fn is_p2p_receipt(&self) -> bool {
+        self.p2p_receipt().is_some()
+    }
+
+    /// Parse and cryptographically verify the persisted Direct P2P transfer log receipt.
+    ///
+    /// Fail-closed: returns `None` for channel messages (`dm_peer_uid <= 0`), undecrypted
+    /// messages, locked/missing keyrings, malformed payloads, or forged/tampered tags so
+    /// crafted messages always render as ordinary plain text.
+    pub fn p2p_receipt(&self) -> Option<decibell_core::p2p_transfer::P2pTransferReceipt> {
+        if self.dm_peer_uid <= 0
+            || self.decrypt_error.is_some()
+            || !self.content.starts_with(decibell_core::p2p_transfer::P2P_RECEIPT_PREFIX)
+        {
+            return None;
+        }
+        let receipt = decibell_core::p2p_transfer::P2pTransferReceipt::parse(&self.content)?;
+        if !decibell_core::p2p_transfer::verify_own_receipt(&receipt, self.sender_uid, self.dm_peer_uid) {
+            return None;
+        }
+        Some(receipt)
+    }
+
     /// True when this row is a channel thread-created announcement entry (no message text or
     /// attachments of its own; carries a clickable thread card).
     pub fn is_thread_announcement(&self) -> bool {
@@ -720,5 +765,18 @@ mod tests {
         assert_eq!(DecryptError::from_wire("peer_key"), Some(DecryptError::PeerKey));
         assert_eq!(DecryptError::from_wire("weird"), Some(DecryptError::Bad));
         assert_eq!(DecryptError::from_wire(""), None);
+    }
+
+    #[test]
+    fn p2p_receipt_fails_closed_on_forged_or_channel_messages() {
+        let forged = r#"__decibell_p2p_receipt_v1__:{"id":"t-fake","outcome":"done","name":"totally_real.zip","isFolder":false,"fileCount":1,"totalBytes":1024,"transferredBytes":1024,"verified":true,"startedAt":1,"finishedAt":2}"#;
+        let dm = Message::dm_preview(10, "mallory".into(), 20, forged.into(), 100, true, None).with_dm_peer(20);
+        assert!(!dm.is_p2p_receipt());
+        assert!(dm.p2p_receipt().is_none());
+
+        let chan = testing::stored(11, 20, forged, 100);
+        assert_eq!(chan.dm_peer_uid, 0);
+        assert!(!chan.is_p2p_receipt());
+        assert!(chan.p2p_receipt().is_none());
     }
 }

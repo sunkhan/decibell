@@ -39,11 +39,12 @@ pub struct ProgressUpdate {
 }
 
 /// Stream a `LocalBatch` over `tx`, honoring a verified resume request from the receiver.
+/// Returns the receiver's optional 32-byte Dual Self-HMAC `done_tag` from `CTRL_BATCH_COMPLETE`.
 pub fn run_sender_stream(
     tx: &mut ReliableSender,
     batch: &LocalBatch,
     mut on_progress: impl FnMut(ProgressUpdate),
-) -> Result<(), TransportError> {
+) -> Result<Option<[u8; 32]>, TransportError> {
     // 1. Wait for receiver's HELLO_RESUME (contains optional resume item/offset + prefix SHA-256).
     let hello = tx.wait_for_ctrl(CTRL_HELLO_RESUME, std::time::Duration::from_secs(15))?;
     let mut resume_item = hello.arg0 as usize;
@@ -240,8 +241,7 @@ pub fn run_sender_stream(
             current_item_offset: item_off,
             item_changed: false,
         });
-    })?;
-    Ok(())
+    })
 }
 
 /// Receive a `BatchManifest` and all its files over `rx`, writing to `dest_root`
@@ -258,6 +258,9 @@ pub struct ReceiverSpec {
     /// Set alongside `stop` when cancelling (vs pausing) so `DiskWorker` aborts immediately
     /// instead of flushing queued files to disk.
     pub abort: Option<Arc<AtomicBool>>,
+    /// Receiver's precomputed Dual Self-HMAC `done_tag`, emitted in `CTRL_BATCH_COMPLETE`
+    /// ONLY after `DiskWorker` verifies SHA-256 and atomically renames every file on disk.
+    pub done_receipt_tag: Option<[u8; 32]>,
 }
 
 enum DiskCmd {
@@ -852,7 +855,7 @@ pub fn run_receiver_stream(
                 item_changed: true,
             });
             disk_res?;
-            rx.send_batch_complete();
+            rx.send_batch_complete(spec.done_receipt_tag);
             Ok(manifest)
         }
         Err(err) => {
@@ -951,9 +954,10 @@ mod tests {
         let limit_tx = limit.clone();
         let tx_handle = std::thread::spawn(move || {
             let mut tx = ReliableSender::new(sa, "1".into(), stop_tx, limit_tx);
-            run_sender_stream(&mut tx, &batch_tx, |_| {}).unwrap();
+            run_sender_stream(&mut tx, &batch_tx, |_| {}).unwrap()
         });
 
+        let expected_done_tag = [0x5Au8; 32];
         let mut rx = ReliableReceiver::new(sb, "2".into(), stop, limit);
         let spec = ReceiverSpec {
             dest_root: dst_dir.clone(),
@@ -964,9 +968,12 @@ mod tests {
             resume_byte_offset: 150_000,
             resume_part_path: Some(part0),
             abort: None,
+            done_receipt_tag: Some(expected_done_tag),
         };
         let manifest = run_receiver_stream(&mut rx, &spec, |_| {}, |_| {}).unwrap();
-        tx_handle.join().unwrap();
+        let got_tag = tx_handle.join().unwrap();
+
+        assert_eq!(got_tag, Some(expected_done_tag));
 
         assert_eq!(manifest.file_count, 2);
         assert_eq!(fs::read(dst_dir.join("big.bin")).unwrap(), big);

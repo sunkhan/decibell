@@ -100,6 +100,7 @@ impl Default for E2ee {
 impl E2ee {
     pub fn reset(&mut self) {
         *self = E2ee::default();
+        crate::p2p_transfer::receipt::clear_keyring();
     }
 
     pub fn status_payload(&self, uid: i64) -> events::E2eeStatusPayload {
@@ -138,6 +139,19 @@ fn arr32(v: &[u8]) -> Option<[u8; KEY_LEN]> {
 }
 
 pub fn emit_status(s: &AppState) {
+    if s.e2ee.status == Status::Ready {
+        if let Some(store) = s.e2ee.store.as_ref() {
+            crate::p2p_transfer::receipt::sync_keyring(
+                s.uid,
+                store.current_key_id,
+                Some(&store.keys),
+            );
+        } else {
+            crate::p2p_transfer::receipt::clear_keyring();
+        }
+    } else {
+        crate::p2p_transfer::receipt::clear_keyring();
+    }
     events::emit_e2ee_status_changed(s.e2ee.status_payload(s.uid));
 }
 

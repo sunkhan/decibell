@@ -695,7 +695,9 @@ impl ReliableSender {
     }
 
     /// Wait until all queued packets are ACKed and receiver sends `CTRL_BATCH_COMPLETE`.
-    pub fn finish(&mut self, mut on_progress: impl FnMut(u64)) -> Result<(), TransportError> {
+    /// Returns the optional 32-byte Dual Self-HMAC `done_tag` attached by the receiver
+    /// after SHA-256 verification and atomic rename on disk.
+    pub fn finish(&mut self, mut on_progress: impl FnMut(u64)) -> Result<Option<[u8; 32]>, TransportError> {
         while !self.unacked.is_empty() {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(TransportError::Stopped);
@@ -721,8 +723,9 @@ impl ReliableSender {
         // Wait for receiver's BATCH_COMPLETE confirmation (SHA-256 verified + renamed).
         let wall_deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if self.pending_ctrl.iter().any(|c| c.kind == CTRL_BATCH_COMPLETE) {
-                return Ok(());
+            if let Some(ctrl) = self.pending_ctrl.iter().find(|c| c.kind == CTRL_BATCH_COMPLETE) {
+                let tag: Option<[u8; 32]> = ctrl.extra.as_slice().try_into().ok();
+                return Ok(tag);
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Err(TransportError::Stopped);
@@ -1501,12 +1504,13 @@ impl ReliableReceiver {
 
     /// Send final `BATCH_COMPLETE` confirmation bursts spread across ~300 ms so
     /// burst packet loss on WAN links doesn't drop every copy.
-    pub fn send_batch_complete(&mut self) {
+    /// Carries the receiver's optional 32-byte Dual Self-HMAC `done_tag` in `extra`.
+    pub fn send_batch_complete(&mut self, receipt_tag: Option<[u8; 32]>) {
         let msg = CtrlMessage {
             kind: CTRL_BATCH_COMPLETE,
             arg0: self.next_expected,
             arg1: 0,
-            extra: Vec::new(),
+            extra: receipt_tag.map(|t| t.to_vec()).unwrap_or_default(),
         };
         for &wait_ms in &[0u64, 20, 60, 100, 120] {
             if wait_ms > 0 {
@@ -1852,7 +1856,7 @@ mod tests {
             .unwrap();
         let mut received = vec![0u8; expected.len()];
         rx.read_exact(&mut received).unwrap();
-        rx.send_batch_complete();
+        rx.send_batch_complete(None);
         tx_thread.join().unwrap();
 
         assert_eq!(received, expected);
@@ -1890,7 +1894,7 @@ mod tests {
             .unwrap();
         let mut received = vec![0u8; expected.len()];
         rx.read_exact(&mut received).unwrap();
-        rx.send_batch_complete();
+        rx.send_batch_complete(None);
         let final_srtt = tx_thread.join().unwrap();
         let elapsed = started.elapsed();
 
@@ -1935,7 +1939,7 @@ mod tests {
             .unwrap();
         let mut received = vec![0u8; expected.len()];
         rx.read_exact(&mut received).unwrap();
-        rx.send_batch_complete();
+        rx.send_batch_complete(None);
         let final_srtt = tx_thread.join().unwrap();
         let elapsed = started.elapsed();
 
@@ -2069,7 +2073,7 @@ mod tests {
         let mut received = vec![0u8; expected.len()];
         rx.read_exact(&mut received).unwrap();
         let max_ready = rx.ready_bytes.len();
-        rx.send_batch_complete();
+        rx.send_batch_complete(None);
         tx_thread.join().unwrap();
 
         assert_eq!(received, expected);

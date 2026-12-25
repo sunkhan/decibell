@@ -77,6 +77,7 @@ impl PreviewCache {
             mentioned_uids: Arc::from([]),
             mentioned_role_ids: Arc::from([]),
             reactions: decibell_model::chat::message::NO_REACTIONS.clone(),
+            dm_peer_uid: 0,
             p2p_transfer_id: None,
         });
         // A grouped row: no header, no avatar; only the body (and its code / math blocks).

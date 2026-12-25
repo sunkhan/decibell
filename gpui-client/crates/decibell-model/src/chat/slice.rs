@@ -415,8 +415,8 @@ impl MessageSlice {
                 new_day,
                 own,
                 edited: row.edited_at > 0,
-                // Can't edit a body this device couldn't open.
-                can_edit: stored && own && row.decrypt_error.is_none(),
+                // Can't edit a body this device couldn't open or a structured P2P receipt log.
+                can_edit: stored && own && row.decrypt_error.is_none() && !row.is_p2p_receipt(),
                 can_reply: stored,
                 can_delete_own: stored && own,
                 others_may_delete: false,

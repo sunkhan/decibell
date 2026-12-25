@@ -34,8 +34,8 @@ pub use decibell_attachments::manager::{
     Destination, DownloadContext, DownloadEvent, DownloadManager, DownloadState, DownloadView, StartArgs,
 };
 pub use decibell_core::p2p_transfer::{
-    P2pTransferPolicy, P2pTransferSettingsPayload, P2pWhitelistEntry,
-    TransferDirection as P2pTransferDirection, TransferItemSummary as P2pTransferItemSummary,
+    P2pReceiptItem, P2pReceiptOutcome, P2pTransferPolicy, P2pTransferReceipt, P2pTransferSettingsPayload,
+    P2pWhitelistEntry, TransferDirection as P2pTransferDirection, TransferItemSummary as P2pTransferItemSummary,
     TransferSnapshot as P2pTransferSnapshot, TransferState as P2pTransferState,
 };
 use futures::StreamExt as _;

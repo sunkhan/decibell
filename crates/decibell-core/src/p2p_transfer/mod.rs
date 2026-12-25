@@ -5,7 +5,14 @@
 pub mod crypto;
 pub mod framing;
 pub mod manifest;
+pub mod receipt;
 pub mod transport;
+
+pub use receipt::{
+    clear_keyring, compute_own_tag_for_snapshot, decode_accept_tags, encode_accept_tags,
+    sync_keyring, verify_own_receipt, P2P_RECEIPT_PREFIX, P2pReceiptItem, P2pReceiptOutcome,
+    P2pTransferReceipt, ReceiptRole,
+};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -231,6 +238,14 @@ struct TransferEntry {
     /// Cooldown for counter-resumes triggered by a peer whose `resume_epoch` lagged behind
     /// after receiver auto-retries.
     last_counter_resume: Option<Instant>,
+    /// True once a persisted E2EE DM receipt has been dispatched for this transfer.
+    receipt_persisted: bool,
+    /// Receiver-authenticated Dual Self-HMAC tags received over Central / sealed UDP
+    /// (co-signing specific terminal outcomes so neither peer can forge receipt cards).
+    receiver_done_tag: Option<[u8; 32]>,
+    receiver_cancel_tag: Option<[u8; 32]>,
+    receiver_fail_tag: Option<[u8; 32]>,
+    receiver_declined_tag: Option<[u8; 32]>,
 }
 
 /// Process-global manager stored on `AppState`. Zero threads/sockets at rest.
@@ -559,6 +574,11 @@ pub async fn start_send(
                 pending_delete_part: None,
                 worker_lock: Arc::new(tokio::sync::Mutex::new(())),
                 last_counter_resume: None,
+                receipt_persisted: false,
+                receiver_done_tag: None,
+                receiver_cancel_tag: None,
+                receiver_fail_tag: None,
+                receiver_declined_tag: None,
             },
         );
     }
@@ -703,7 +723,7 @@ pub async fn accept_offer(
     dest_dir: PathBuf,
     chosen_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let (self_uid, peer_uid, peer_name, remote_pub, remote_cands, dest_root, is_folder, file_count, total_bytes, stun_servers) = {
+    let (self_uid, peer_uid, peer_name, remote_pub, remote_cands, dest_root, is_folder, file_count, total_bytes, offer_snap, stun_servers) = {
         let mut s = state_arc.lock().await;
         let self_uid = s.uid;
         if self_uid <= 0 {
@@ -756,7 +776,8 @@ pub async fn accept_offer(
         entry.dest_root = Some(dest_root.clone());
         entry.snapshot.dest_path = Some(dest_root.to_string_lossy().into_owned());
         entry.snapshot.state = TransferState::Connecting;
-        events::emit_p2p_transfer_update(entry.snapshot.clone());
+        let offer_snap = entry.snapshot.clone();
+        events::emit_p2p_transfer_update(offer_snap.clone());
         (
             self_uid,
             entry.snapshot.peer_uid,
@@ -767,6 +788,7 @@ pub async fn accept_offer(
             entry.snapshot.is_folder,
             entry.snapshot.file_count,
             entry.snapshot.total_bytes,
+            offer_snap,
             stun_servers,
         )
     };
@@ -821,6 +843,24 @@ pub async fn accept_offer(
             }
         }
 
+        let accept_reason = compute_own_tag_for_snapshot(
+            ReceiptRole::Receiver,
+            peer_uid,
+            self_uid,
+            &offer_snap,
+            P2pReceiptOutcome::Cancelled,
+        )
+        .zip(compute_own_tag_for_snapshot(
+            ReceiptRole::Receiver,
+            peer_uid,
+            self_uid,
+            &offer_snap,
+            P2pReceiptOutcome::Failed,
+        ))
+        .map(|(ct, ft)| encode_accept_tags(&ct, &ft))
+        .unwrap_or_default();
+        let done_receipt_tag = receiver_done_tag_for(self_uid, &offer_snap);
+
         let sig = P2pTransferSignal {
             kind: p2p_transfer_signal::Kind::Accept as i32,
             transfer_id: transfer_id.clone(),
@@ -841,7 +881,7 @@ pub async fn accept_offer(
             resume_epoch: 0,
             resume_item_index: 0,
             resume_byte_offset: 0,
-            reason: String::new(),
+            reason: accept_reason,
         };
         if let Err(e) = send_central_signal(&state_arc, sig).await {
             fail_transfer_for_epoch(&state_arc, &transfer_id, 0, e).await;
@@ -872,6 +912,7 @@ pub async fn accept_offer(
             resume_byte_offset: 0,
             resume_part_path: None,
             abort: None,
+            done_receipt_tag,
         };
         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, 0, sock, keys, remote_cands, spec).await;
     });
@@ -883,8 +924,9 @@ pub async fn decline_offer(
     state_arc: Arc<tokio::sync::Mutex<AppState>>,
     transfer_id: String,
 ) -> Result<(), String> {
-    let peer_uid = {
+    let (peer_uid, declined_tag) = {
         let mut s = state_arc.lock().await;
+        let own_uid = s.uid;
         let entry = s
             .p2p_transfers
             .entries
@@ -893,17 +935,28 @@ pub async fn decline_offer(
         if entry.snapshot.state != TransferState::Offered {
             return Ok(());
         }
+        let declined_tag = if entry.snapshot.direction == TransferDirection::Receive {
+            compute_own_tag_for_snapshot(
+                ReceiptRole::Receiver,
+                entry.snapshot.peer_uid,
+                own_uid,
+                &entry.snapshot,
+                P2pReceiptOutcome::Declined,
+            )
+        } else {
+            None
+        };
         entry.snapshot.state = TransferState::Declined;
         entry.snapshot.finished_at = Some(now_ms());
         clear_entry_payloads(entry);
         events::emit_p2p_transfer_update(entry.snapshot.clone());
-        entry.snapshot.peer_uid
+        (entry.snapshot.peer_uid, declined_tag)
     };
-    let _ = send_central_signal(
-        &state_arc,
-        empty_signal(p2p_transfer_signal::Kind::Decline, transfer_id, peer_uid),
-    )
-    .await;
+    let mut reply = empty_signal(p2p_transfer_signal::Kind::Decline, transfer_id, peer_uid);
+    if let Some(tag) = declined_tag {
+        reply.pub_key_sig = tag.to_vec();
+    }
+    let _ = send_central_signal(&state_arc, reply).await;
     Ok(())
 }
 
@@ -1119,8 +1172,9 @@ pub async fn cancel_transfer(
     state_arc: Arc<tokio::sync::Mutex<AppState>>,
     transfer_id: String,
 ) -> Result<(), String> {
-    let (peer_uid, part_to_delete_now, deferred_worker_lock) = {
+    let (peer_uid, cancel_tag, part_to_delete_now, deferred_worker_lock) = {
         let mut s = state_arc.lock().await;
+        let own_uid = s.uid;
         let entry = s
             .p2p_transfers
             .entries
@@ -1157,13 +1211,24 @@ pub async fn cancel_transfer(
         } else {
             (part, None)
         };
+        let cancel_tag = if entry.snapshot.direction == TransferDirection::Receive {
+            compute_own_tag_for_snapshot(
+                ReceiptRole::Receiver,
+                entry.snapshot.peer_uid,
+                own_uid,
+                &entry.snapshot,
+                P2pReceiptOutcome::Cancelled,
+            )
+        } else {
+            None
+        };
         entry.snapshot.state = TransferState::Cancelled;
         entry.snapshot.resumable = false;
         entry.snapshot.speed_bps = 0.0;
         entry.snapshot.eta_s = -1;
         entry.snapshot.finished_at = Some(now_ms());
-        events::emit_p2p_transfer_update(entry.snapshot.clone());
-        (entry.snapshot.peer_uid, delete_now, deferred_wl)
+        emit_and_maybe_persist_receipt(entry, own_uid, false);
+        (entry.snapshot.peer_uid, cancel_tag, delete_now, deferred_wl)
     };
     if let Some(p) = part_to_delete_now {
         let _ = crate::rt::spawn_blocking(move || {
@@ -1192,11 +1257,11 @@ pub async fn cancel_transfer(
             }
         });
     }
-    let _ = send_central_signal(
-        &state_arc,
-        empty_signal(p2p_transfer_signal::Kind::Cancel, transfer_id, peer_uid),
-    )
-    .await;
+    let mut sig = empty_signal(p2p_transfer_signal::Kind::Cancel, transfer_id, peer_uid);
+    if let Some(tag) = cancel_tag {
+        sig.pub_key_sig = tag.to_vec();
+    }
+    let _ = send_central_signal(&state_arc, sig).await;
     Ok(())
 }
 
@@ -1211,7 +1276,17 @@ pub async fn remove_transfer(
                 return;
             }
         }
+        let own_uid = s.uid;
         if let Some(mut entry) = s.p2p_transfers.entries.remove(&transfer_id) {
+            // If the sender clears an interrupted (resumable) transfer without resuming,
+            // persist a final Failed receipt so the chat log still records the attempt.
+            if entry.snapshot.state == TransferState::Failed
+                && entry.snapshot.resumable
+                && !entry.receipt_persisted
+            {
+                entry.snapshot.resumable = false;
+                persist_receipt_if_needed(&mut entry, own_uid, true);
+            }
             let part = if entry.snapshot.resumable {
                 current_part_path(&entry).or_else(|| entry.pending_delete_part.take())
             } else {
@@ -1358,6 +1433,11 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                         last_counter_resume: None,
                         dest_root: None,
                         pending_delete_part: None,
+                        receipt_persisted: false,
+                        receiver_done_tag: None,
+                        receiver_cancel_tag: None,
+                        receiver_fail_tag: None,
+                        receiver_declined_tag: None,
                     },
                 );
             }
@@ -1465,6 +1545,10 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                         return;
                     }
                 };
+                if let Some((ct, ft)) = decode_accept_tags(&sig.reason) {
+                    entry.receiver_cancel_tag = Some(ct);
+                    entry.receiver_fail_tag = Some(ft);
+                }
                 entry.accepted = true;
                 entry.snapshot.resumable = true;
                 entry.snapshot.verified = verified;
@@ -1478,6 +1562,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
 
         Kind::Decline => {
             let mut s = state_arc.lock().await;
+            let own_uid = s.uid;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
                 if entry.snapshot.peer_uid != sig.from_uid
                     || entry.snapshot.direction != TransferDirection::Send
@@ -1489,6 +1574,9 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 {
                     return;
                 }
+                if sig.pub_key_sig.len() == 32 {
+                    entry.receiver_declined_tag = sig.pub_key_sig.as_slice().try_into().ok();
+                }
                 clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Declined;
                 entry.snapshot.resumable = false;
@@ -1496,7 +1584,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 if !sig.reason.is_empty() {
                     entry.snapshot.error = Some(sig.reason);
                 }
-                events::emit_p2p_transfer_update(entry.snapshot.clone());
+                emit_and_maybe_persist_receipt(entry, own_uid, false);
             }
         }
 
@@ -1542,6 +1630,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
         Kind::Cancel => {
             let (part_to_delete, deferred_worker_lock) = {
                 let mut s = state_arc.lock().await;
+                let own_uid = s.uid;
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
@@ -1549,6 +1638,11 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     || (entry.snapshot.state.is_terminal() && !entry.snapshot.resumable)
                 {
                     return;
+                }
+                if entry.snapshot.direction == TransferDirection::Send
+                    && sig.pub_key_sig.len() == 32
+                {
+                    entry.receiver_cancel_tag = sig.pub_key_sig.as_slice().try_into().ok();
                 }
                 let had_active = if let Some(active) = entry.active.take() {
                     active.abort.store(true, Ordering::Release);
@@ -1577,7 +1671,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 } else {
                     sig.reason
                 });
-                events::emit_p2p_transfer_update(entry.snapshot.clone());
+                emit_and_maybe_persist_receipt(entry, own_uid, false);
                 (delete_now, deferred_wl)
             };
             if let Some(p) = part_to_delete {
@@ -1881,10 +1975,13 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             e.current_item_index,
                             e.current_item_offset,
                             current_part_path(e),
+                            (dir == TransferDirection::Receive)
+                                .then(|| receiver_done_tag_for(self_uid, &e.snapshot))
+                                .flatten(),
                         )
                     })
             };
-            let Some((batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path)) =
+            let Some((batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path, done_receipt_tag)) =
                 resume_data
             else {
                 return;
@@ -1916,6 +2013,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
                             abort: None,
+                            done_receipt_tag,
                         };
                         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, sock, keys, remote_cands, spec).await;
                     }
@@ -1998,6 +2096,9 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 };
                 entry.outbound_resume_epoch = None;
                 let part = current_part_path(entry);
+                let done_receipt_tag = (entry.snapshot.direction == TransferDirection::Receive)
+                    .then(|| receiver_done_tag_for(self_uid, &entry.snapshot))
+                    .flatten();
                 (
                     self_uid,
                     entry.snapshot.peer_uid,
@@ -2011,9 +2112,10 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     entry.current_item_index,
                     entry.current_item_offset,
                     part,
+                    done_receipt_tag,
                 )
             };
-            let (self_uid, peer_uid, dir, hs, batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path) = setup;
+            let (self_uid, peer_uid, dir, hs, batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path, done_receipt_tag) = setup;
             let keys = match crypto::derive_socket_keys(hs.local, &sig.pub_key, &transfer_id, epoch, self_uid, peer_uid) {
                 Ok(k) => k,
                 Err(e) => {
@@ -2038,6 +2140,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
                             abort: None,
+                            done_receipt_tag,
                         };
                         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, hs.sock, keys, remote_cands, spec).await;
                     }
@@ -2229,6 +2332,7 @@ async fn fail_transfer(
     reason: String,
 ) {
     let mut s = state_arc.lock().await;
+    let own_uid = s.uid;
     if let Some(entry) = s.p2p_transfers.entries.get_mut(transfer_id) {
         if entry.snapshot.state.is_terminal() {
             return;
@@ -2246,8 +2350,99 @@ async fn fail_transfer(
         entry.snapshot.eta_s = -1;
         entry.snapshot.error = Some(reason);
         entry.snapshot.finished_at = Some(now_ms());
-        events::emit_p2p_transfer_update(entry.snapshot.clone());
+        emit_and_maybe_persist_receipt(entry, own_uid, false);
     }
+}
+
+fn receiver_done_tag_for(self_uid: i64, snap: &TransferSnapshot) -> Option<[u8; 32]> {
+    compute_own_tag_for_snapshot(
+        ReceiptRole::Receiver,
+        snap.peer_uid,
+        self_uid,
+        snap,
+        P2pReceiptOutcome::Done,
+    )
+}
+
+/// Emit a live transfer snapshot and, if the sender reached a final non-resumable
+/// state with both sender and receiver Dual Self-HMAC tags present, persist an E2EE
+/// DM receipt to central so the transfer log lives in chat history.
+fn emit_and_maybe_persist_receipt(
+    entry: &mut TransferEntry,
+    own_uid: i64,
+    force_on_fail: bool,
+) {
+    events::emit_p2p_transfer_update(entry.snapshot.clone());
+    persist_receipt_if_needed(entry, own_uid, force_on_fail);
+}
+
+fn persist_receipt_if_needed(entry: &mut TransferEntry, own_uid: i64, force_on_fail: bool) {
+    if entry.receipt_persisted || entry.snapshot.direction != TransferDirection::Send {
+        return;
+    }
+    let snap = &entry.snapshot;
+    let should_persist = match snap.state {
+        TransferState::Done | TransferState::Declined | TransferState::Cancelled => true,
+        TransferState::Failed => {
+            !snap.resumable
+                && (force_on_fail
+                    || entry.accepted
+                    || snap.error.as_deref().is_some_and(|e| {
+                        e.contains("NAT")
+                            || e.contains("Key verification")
+                            || e.contains("worker crashed")
+                            || e.contains("SHA-256")
+                    }))
+        }
+        _ => false,
+    };
+    if !should_persist {
+        return;
+    }
+    // Fail-closed: only persist a receipt card when BOTH parties have cryptographically
+    // authenticated this exact transfer & terminal outcome with their own E2EE identity.
+    let (outcome, receiver_tag) = match snap.state {
+        TransferState::Done => (P2pReceiptOutcome::Done, entry.receiver_done_tag),
+        TransferState::Declined => (P2pReceiptOutcome::Declined, entry.receiver_declined_tag),
+        TransferState::Cancelled => (P2pReceiptOutcome::Cancelled, entry.receiver_cancel_tag),
+        TransferState::Failed => (P2pReceiptOutcome::Failed, entry.receiver_fail_tag),
+        _ => return,
+    };
+    let Some(receiver_tag) = receiver_tag else {
+        return;
+    };
+    let Some(sender_tag) = compute_own_tag_for_snapshot(
+        ReceiptRole::Sender,
+        own_uid,
+        snap.peer_uid,
+        snap,
+        outcome,
+    ) else {
+        return;
+    };
+    let Some(receipt) = P2pTransferReceipt::from_snapshot(snap, sender_tag, receiver_tag) else {
+        return;
+    };
+    entry.receipt_persisted = true;
+    let peer_uid = snap.peer_uid;
+    let peer_name = snap.peer_name.clone();
+    let nonce = format!("p2p-receipt:{}", snap.transfer_id);
+    let encoded = receipt.encode();
+    crate::rt::spawn(async move {
+        let res = crate::api::messaging::send_private_message(
+            crate::api::messaging::SendPrivateMessageArgs {
+                recipient: peer_name,
+                recipient_uid: Some(peer_uid),
+                message: encoded,
+                reply_to: None,
+                nonce: Some(nonce),
+            },
+        )
+        .await;
+        if let Err(e) = res {
+            log::warn!("[p2p_xfer] failed to persist transfer receipt DM: {e}");
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2306,7 +2501,7 @@ async fn spawn_sender_worker(
         let tid_prog = tid.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
-        let outcome = crate::rt::spawn_blocking(move || -> (Result<(), TransportError>, Option<(u32, u64, u64)>) {
+        let outcome = crate::rt::spawn_blocking(move || -> (Result<Option<[u8; 32]>, TransportError>, Option<(u32, u64, u64)>) {
             let punched = match punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2418,11 +2613,14 @@ async fn spawn_sender_worker(
         .await;
 
         match outcome {
-            Ok((res, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(res), None, latest_pos, None, worker_guard).await
+            Ok((Ok(done_tag), latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), done_tag, None, latest_pos, None, worker_guard).await
+            }
+            Ok((Err(e), latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), None, None, latest_pos, None, worker_guard).await
             }
             Err(j) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, None, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, None, None, worker_guard).await
             }
         }
     });
@@ -2489,6 +2687,7 @@ async fn spawn_receiver_worker(
                 epoch,
                 stop_finish,
                 Ok(Err(TransportError::Stopped)),
+                None,
                 None,
                 None,
                 dest_info,
@@ -2643,13 +2842,13 @@ async fn spawn_receiver_worker(
 
         match outcome {
             Ok((Ok(manifest), _, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), Some(manifest), latest_pos, dest_info, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), None, Some(manifest), latest_pos, dest_info, worker_guard).await
             }
             Ok((Err(e), captured_manifest, latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), captured_manifest, latest_pos, dest_info, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), None, captured_manifest, latest_pos, dest_info, worker_guard).await
             }
             Err(j) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, dest_info, worker_guard).await
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None, None, dest_info, worker_guard).await
             }
         }
     });
@@ -2663,6 +2862,7 @@ async fn finish_worker(
     epoch: u32,
     worker_stop: Arc<AtomicBool>,
     outcome: Result<Result<(), TransportError>, tokio::task::JoinError>,
+    receiver_done_tag: Option<[u8; 32]>,
     received_manifest: Option<BatchManifest>,
     final_pos: Option<(u32, u64, u64)>,
     dest_info: Option<(PathBuf, bool, Option<PathBuf>)>,
@@ -2672,6 +2872,7 @@ async fn finish_worker(
     let mut part_to_delete: Option<PathBuf> = None;
     {
         let mut s = state_arc.lock().await;
+        let own_uid = s.uid;
         // Bind `worker_guard` after `s` so Rust's LIFO drop order guarantees the worker lock
         // is always released BEFORE `state_arc` on every exit path, closing the micro-window
         // where a concurrent Cancel sees `worker_lock.try_lock().is_err()` after `finish_worker`
@@ -2777,6 +2978,9 @@ async fn finish_worker(
         entry.active = None;
         match outcome {
             Ok(Ok(())) => {
+                if let Some(tag) = receiver_done_tag {
+                    entry.receiver_done_tag = Some(tag);
+                }
                 clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Done;
                 entry.snapshot.resumable = false;
@@ -2786,7 +2990,7 @@ async fn finish_worker(
                 entry.snapshot.eta_s = 0;
                 entry.snapshot.finished_at = Some(now_ms());
                 entry.snapshot.error = None;
-                events::emit_p2p_transfer_update(entry.snapshot.clone());
+                emit_and_maybe_persist_receipt(entry, own_uid, false);
                 send_complete = true;
             }
             Ok(Err(TransportError::Stopped)) => {
@@ -2815,7 +3019,7 @@ async fn finish_worker(
                     } else {
                         reason
                     });
-                    events::emit_p2p_transfer_update(entry.snapshot.clone());
+                    emit_and_maybe_persist_receipt(entry, own_uid, false);
                 }
             }
             Ok(Err(err)) => {
@@ -2901,7 +3105,7 @@ async fn finish_worker(
                     } else {
                         msg
                     });
-                    events::emit_p2p_transfer_update(entry.snapshot.clone());
+                    emit_and_maybe_persist_receipt(entry, own_uid, true);
                 }
             }
             Err(join_err) => {
@@ -2914,7 +3118,7 @@ async fn finish_worker(
                     entry.snapshot.eta_s = -1;
                     entry.snapshot.finished_at = Some(now_ms());
                     entry.snapshot.error = Some(format!("Transfer worker crashed: {join_err}"));
-                    events::emit_p2p_transfer_update(entry.snapshot.clone());
+                    emit_and_maybe_persist_receipt(entry, own_uid, true);
                 }
             }
         }

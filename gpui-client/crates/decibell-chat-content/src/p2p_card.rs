@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use decibell_chat::SlotSpace;
 use decibell_model::live::transfers::{
-    P2pTransferDirection, P2pTransferSnapshot, P2pTransferState, format_eta, format_progress, format_size,
-    format_speed,
+    P2pReceiptOutcome, P2pTransferDirection, P2pTransferReceipt, P2pTransferSnapshot, P2pTransferState, format_eta,
+    format_progress, format_size, format_speed,
 };
+use decibell_model::stores::settings::TimeFormat;
 use decibell_model::{Model, actions};
 use decibell_text::Wrapping;
 use decibell_ui::{ActiveTheme as _, Icon, IconName, Label as UiLabel, title_tooltip};
@@ -883,6 +884,400 @@ pub(crate) fn render_card(
         .children(drawer)
         .children(footer)
         .children(rail)
+        .into_any_element()
+}
+
+fn show_receipt_drawer(r: &P2pTransferReceipt) -> bool {
+    (r.is_folder || r.file_count > 1) && !r.items.is_empty()
+}
+
+fn receipt_drawer_height(r: &P2pTransferReceipt, expanded: bool) -> f32 {
+    if !show_receipt_drawer(r) {
+        return 0.;
+    }
+    let cap = if expanded { EXPANDED_PREVIEW } else { COLLAPSED_PREVIEW };
+    let shown = r.items.len().min(cap);
+    let has_toggle = r.items.len() > COLLAPSED_PREVIEW || r.file_count as usize > shown;
+    let rows = shown + usize::from(has_toggle);
+    if rows == 0 {
+        return 0.;
+    }
+    1. + FOLDER_PAD_Y + rows as f32 * FOLDER_ROW_H + (rows.saturating_sub(1)) as f32 * FOLDER_ROW_GAP
+}
+
+/// Exact pixel height of a persisted P2P transfer receipt card in DM history.
+pub(crate) fn receipt_card_height(r: &P2pTransferReceipt, expanded: bool, style: &ContentStyle) -> f32 {
+    let text_h = style.line(&style.file_name) + style.line(&style.upload_status);
+    let top_row = 20. + text_h.max(36.);
+    let drawer = receipt_drawer_height(r, expanded);
+    2. + top_row + drawer
+}
+
+fn receipt_subtitle(
+    r: &P2pTransferReceipt,
+    fallback_ts_secs: Option<i64>,
+    time_format: TimeFormat,
+    cx: &App,
+) -> (String, Hsla, bool) {
+    let theme = cx.theme();
+    let muted = theme.color_text_muted;
+    let error = theme.color_error;
+    let size = format_size(r.total_bytes);
+    // Prefer central's authoritative message timestamp so neither peer can spoof the date/time.
+    let stamp_secs = fallback_ts_secs.filter(|&t| t > 0).or_else(|| {
+        if r.finished_at > 0 {
+            Some(r.finished_at / 1000)
+        } else if r.started_at > 0 {
+            Some(r.started_at / 1000)
+        } else {
+            None
+        }
+    });
+    let when = crate::fmt::posted_at(stamp_secs, time_format);
+    let path_label = match r.path.as_deref() {
+        Some("LAN") => "P2P LAN",
+        _ => "Direct P2P",
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    match r.outcome {
+        P2pReceiptOutcome::Done => {
+            parts.push("Completed".to_string());
+            if r.is_folder && r.file_count > 1 {
+                parts.push(format!("{} files", r.file_count));
+            }
+            parts.push(size);
+            if !when.is_empty() {
+                parts.push(when);
+            }
+            parts.push(path_label.to_string());
+            (parts.join(" · "), muted, r.verified)
+        }
+        P2pReceiptOutcome::Declined => {
+            parts.push("Declined".to_string());
+            if r.is_folder && r.file_count > 1 {
+                parts.push(format!("{} files", r.file_count));
+            }
+            parts.push(size);
+            if !when.is_empty() {
+                parts.push(when);
+            }
+            (parts.join(" · "), muted, false)
+        }
+        P2pReceiptOutcome::Cancelled => {
+            parts.push("Cancelled".to_string());
+            if r.transferred_bytes > 0 && r.transferred_bytes < r.total_bytes {
+                parts.push(format_progress(r.transferred_bytes, r.total_bytes));
+            } else {
+                if r.is_folder && r.file_count > 1 {
+                    parts.push(format!("{} files", r.file_count));
+                }
+                parts.push(size);
+            }
+            if !when.is_empty() {
+                parts.push(when);
+            }
+            (parts.join(" · "), muted, false)
+        }
+        P2pReceiptOutcome::Failed => {
+            parts.push("Failed".to_string());
+            if r.transferred_bytes > 0 && r.transferred_bytes < r.total_bytes {
+                parts.push(format_progress(r.transferred_bytes, r.total_bytes));
+            } else {
+                parts.push(size);
+            }
+            if !when.is_empty() {
+                parts.push(when);
+            }
+            if let Some(reason) = r.reason.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(reason.to_string());
+            }
+            (parts.join(" · "), error, false)
+        }
+    }
+}
+
+/// Render a persisted P2P transfer log card from central DM history (matching the live card's
+/// Pure Black design and reusing local open/reveal actions when the file was saved this session).
+pub(crate) fn render_receipt_card(
+    r: &P2pTransferReceipt,
+    fallback_ts_secs: Option<i64>,
+    space: SlotSpace,
+    style: &Rc<ContentStyle>,
+    expanded_folders: &Rc<RefCell<HashSet<String>>>,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let (bg, secondary, border, divider, accent, muted, text_secondary, text_primary, error) = (
+        theme.color_bg_light,
+        theme.color_bg_secondary,
+        theme.color_border,
+        theme.color_border_divider,
+        theme.color_accent,
+        theme.color_text_muted,
+        theme.color_text_secondary,
+        theme.color_text_primary,
+        theme.color_error,
+    );
+    let time_format = cx
+        .try_global::<Model>()
+        .map(|m| TimeFormat::from_setting(&m.settings.read(cx).get().time_format))
+        .unwrap_or(TimeFormat::Auto);
+    let local_snap = (r.outcome == P2pReceiptOutcome::Done).then(|| {
+        cx.try_global::<Model>().and_then(|m| {
+            m.live
+                .transfers
+                .read(cx)
+                .p2p()
+                .iter()
+                .find(|t| t.transfer_id == r.id && t.dest_path.is_some())
+                .cloned()
+        })
+    }).flatten();
+
+    let expand_key = format!("rcpt:{}", r.id);
+    let expanded = expanded_folders.borrow().contains(&expand_key);
+    let width = space.width.min(MAX_W);
+    let height = receipt_card_height(r, expanded, style);
+
+    let tile: AnyElement = if r.is_folder {
+        div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(Icon::new(IconName::TransfersFolder).size(px(17.)).color(text_secondary))
+            .into_any_element()
+    } else if let Some(ext) = file_ext(&r.name) {
+        let tint = ext_color(&ext, theme);
+        div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(label_in(ext, &style.ext_badge, Wrapping::NOWRAP, tint))
+            .into_any_element()
+    } else {
+        div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(Icon::new(IconName::TransfersKindDocument).size(px(17.)).color(text_secondary))
+            .into_any_element()
+    };
+
+    let struck = matches!(r.outcome, P2pReceiptOutcome::Cancelled | P2pReceiptOutcome::Declined);
+    let mut title_style = style.file_name.clone();
+    if struck {
+        title_style.color = muted;
+        title_style.strikethrough = true;
+    }
+    let (sub_text, sub_color, show_verified_shield) = receipt_subtitle(r, fallback_ts_secs, time_format, cx);
+    let subtitle_el: AnyElement = if show_verified_shield {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .min_w_0()
+            .child(div().min_w_0().child(label_in(sub_text, &style.upload_status, Wrapping::TRUNCATE, sub_color)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(label_in("·", &style.upload_status, Wrapping::NOWRAP, sub_color))
+                    .child(Icon::new(IconName::SettingsShield).size(px(11.)).color(sub_color))
+                    .child(label_in("Verified", &style.upload_status, Wrapping::NOWRAP, sub_color)),
+            )
+            .into_any_element()
+    } else {
+        label_in(sub_text, &style.upload_status, Wrapping::TRUNCATE, sub_color).into_any_element()
+    };
+
+    let right_cluster: Option<AnyElement> = match r.outcome {
+        P2pReceiptOutcome::Done => {
+            let mut right = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(Icon::new(IconName::ContentCheck).size(px(14.)).color(accent));
+            if let Some(ref snap) = local_snap
+                && let Some(dest) = snap.dest_path.clone()
+            {
+                let open_snap = snap.clone();
+                let dir_path = std::path::PathBuf::from(dest);
+                let tid = r.id.clone();
+                right = right.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .pl(px(8.))
+                        .border_l_1()
+                        .border_color(divider)
+                        .child(ghost_icon_btn(
+                            format!("p2p-rcpt-open-{tid}").into(),
+                            IconName::ViewerExternal,
+                            if r.is_folder { "Open folder" } else { "Open file" },
+                            false,
+                            move |cx| open_completed(&open_snap, cx),
+                            cx,
+                        ))
+                        .child(ghost_icon_btn(
+                            format!("p2p-rcpt-folder-{tid}").into(),
+                            IconName::TransfersFolder,
+                            "Show in folder",
+                            false,
+                            move |cx| crate::transfers::show_p2p_in_folder(&dir_path, cx),
+                            cx,
+                        )),
+                );
+            }
+            Some(right.into_any_element())
+        }
+        P2pReceiptOutcome::Failed => Some(
+            div()
+                .flex_none()
+                .child(Icon::new(IconName::ContentErrorX).size(px(13.)).color(error))
+                .into_any_element(),
+        ),
+        P2pReceiptOutcome::Declined | P2pReceiptOutcome::Cancelled => None,
+    };
+
+    let drawer: Option<AnyElement> = show_receipt_drawer(r).then(|| {
+        let cap = if expanded { EXPANDED_PREVIEW } else { COLLAPSED_PREVIEW };
+        let shown = r.items.len().min(cap);
+        let remaining_total = (r.file_count as usize).saturating_sub(shown);
+        let has_toggle = r.items.len() > COLLAPSED_PREVIEW || remaining_total > 0;
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(FOLDER_ROW_GAP))
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(divider);
+        for item in r.items.iter().take(shown) {
+            col = col.child(
+                div()
+                    .h(px(FOLDER_ROW_H))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(div().min_w_0().flex_1().child(label_in(
+                        item.name.clone(),
+                        &style.upload_status,
+                        Wrapping::TRUNCATE,
+                        text_primary,
+                    )))
+                    .child(div().flex_none().child(label_in(
+                        format_size(item.size),
+                        &style.upload_status,
+                        Wrapping::NOWRAP,
+                        muted,
+                    ))),
+            );
+        }
+        if has_toggle {
+            let toggle_text = if expanded {
+                if remaining_total > 0 {
+                    format!("Show fewer (+ {remaining_total} more in folder)")
+                } else {
+                    "Show fewer".to_string()
+                }
+            } else {
+                let more = (r.file_count as usize).saturating_sub(shown).max(r.items.len().saturating_sub(shown));
+                format!("+ {more} more files")
+            };
+            let set_ref = expanded_folders.clone();
+            let key_clone = expand_key.clone();
+            let toggle_id = r.id.clone();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("p2p-rcpt-toggle-{toggle_id}")))
+                    .h(px(FOLDER_ROW_H))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(label_in(toggle_text, &style.upload_status, Wrapping::NOWRAP, text_secondary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let mut set = set_ref.borrow_mut();
+                        if !set.remove(&key_clone) {
+                            if set.len() >= 64 {
+                                set.clear();
+                            }
+                            set.insert(key_clone.clone());
+                        }
+                        drop(set);
+                        decibell_chat::invalidate_slots(cx);
+                    }),
+            );
+        }
+        col.into_any_element()
+    });
+
+    let top_row_h = 20. + (style.line(&style.file_name) + style.line(&style.upload_status)).max(36.);
+    let mut top = div()
+        .id(SharedString::from(format!("p2p-rcpt-top-{}", r.id)))
+        .h(px(top_row_h))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(10.))
+        .child(tile)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(label(r.name.clone(), &title_style, Wrapping::TRUNCATE))
+                .child(subtitle_el),
+        )
+        .children(right_cluster);
+    if let Some(open_snap) = local_snap {
+        top = top
+            .cursor_pointer()
+            .hover(move |s| s.bg(secondary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                open_completed(&open_snap, cx);
+            });
+    }
+
+    div()
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .overflow_hidden()
+        .child(top)
+        .children(drawer)
         .into_any_element()
 }
 

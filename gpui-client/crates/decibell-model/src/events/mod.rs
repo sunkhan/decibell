@@ -480,33 +480,99 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             }
 
             let viewing_peer_dm = model.dm.list.read(cx).displayed() == Some(snap.peer_uid);
-            if is_new_offer && !viewing_peer_dm {
+            if is_new_offer {
                 let fallback: gpui::SharedString = snap.peer_name.clone().into();
                 let sender = model.name_of(snap.peer_uid, &fallback, cx);
                 let size = crate::live::transfers::format_size(snap.total_bytes);
-                let body = if snap.is_folder && snap.file_count > 1 {
-                    format!("{} ({} files, {})", snap.display_name, snap.file_count, size)
-                } else {
-                    format!("{} ({})", snap.display_name, size)
+                let viewing_active = {
+                    let list = model.dm.list.read(cx);
+                    model.nav.read(cx).active_view == crate::stores::navigation::ActiveView::Dm
+                        && list.active_peer == Some(snap.peer_uid)
+                        && list.reading() == Some(snap.peer_uid)
                 };
-                let transfers = model.live.transfers.clone();
-                model.toasts.update(cx, |t, cx| {
-                    t.push(
-                        crate::stores::toasts::Severity::Info,
-                        format!("Incoming file from {sender}"),
-                        Some(body.into()),
-                        Some(std::time::Duration::from_secs(12)),
-                        Some(crate::stores::toasts::ToastAction {
-                            label: "Review".into(),
-                            run: std::rc::Rc::new(move |cx| {
-                                transfers.update(cx, |tr, cx| {
-                                    tr.open_panel(Some(crate::live::transfers::TransfersTab::Downloads), cx);
-                                });
+                let window_focused = cx.active_window().is_some();
+                let dm_muted = model
+                    .notifications
+                    .read(cx)
+                    .is_dm_muted(snap.peer_uid, crate::stores::notifications::unix_now_secs());
+                let dnd = crate::stores::notifications::is_dnd(model.live.presence.own.read(cx).display());
+                let app_settings = model.settings.read(cx).get();
+                let desktop_enabled = app_settings.desktop_notifications_enabled;
+                let overlay_notif_enabled =
+                    app_settings.overlay.enabled && app_settings.overlay.notifications.enabled;
+                let hide_preview = app_settings.hide_notification_preview;
+
+                // Evaluate notifications identically to a normal incoming DM (sound + flash + OS banner).
+                let decision = crate::stores::notifications::evaluate_notification(
+                    crate::stores::notifications::NotifyInput {
+                        is_dm: true,
+                        from_self: false,
+                        actively_reading: viewing_active && window_focused,
+                        window_focused,
+                        dnd,
+                        muted: dm_muted,
+                        level: crate::stores::notifications::NotificationLevel::All,
+                        is_mention: false,
+                        sound_on_cooldown: false,
+                        desktop_notifications_enabled: desktop_enabled || overlay_notif_enabled,
+                    },
+                );
+                if let Some(sound) = decision.play_sound {
+                    model.live.cues.update(cx, |c, cx| c.play(sound, cx));
+                }
+                if decision.flash_window {
+                    model.live.cues.update(cx, |c, cx| c.flash(cx));
+                }
+                if decision.desktop_banner {
+                    let notif_body: gpui::SharedString = if hide_preview {
+                        format!("{sender} wants to send you files").into()
+                    } else if snap.is_folder && snap.file_count > 1 {
+                        format!("{sender} wants to send {} files: {} ({size})", snap.file_count, snap.display_name).into()
+                    } else {
+                        format!("{sender} wants to send a file: {} ({size})", snap.display_name).into()
+                    };
+                    model.live.desktop_notifications.update(cx, |dn, cx| {
+                        dn.show(
+                            crate::live::DesktopNotification {
+                                tag: format!("p2p-offer:{}", snap.transfer_id).into(),
+                                title: sender.clone(),
+                                body: notif_body,
+                                sender_uid: snap.peer_uid,
+                                sender_name: sender.clone(),
+                                context_label: "Direct P2P Transfer".into(),
+                                is_mention: false,
+                                target: crate::live::NotificationNavTarget::Dm { peer: snap.peer_uid },
+                            },
+                            cx,
+                        );
+                    });
+                }
+
+                // In-app toast when currently focused on a different channel/server (respecting mute/DND).
+                if !viewing_peer_dm && !dm_muted && !dnd {
+                    let body = if snap.is_folder && snap.file_count > 1 {
+                        format!("{} ({} files, {})", snap.display_name, snap.file_count, size)
+                    } else {
+                        format!("{} ({})", snap.display_name, size)
+                    };
+                    let peer_uid = snap.peer_uid;
+                    let open_name = sender.clone();
+                    model.toasts.update(cx, |t, cx| {
+                        t.push(
+                            crate::stores::toasts::Severity::Info,
+                            format!("{sender} wants to send files"),
+                            Some(body.into()),
+                            Some(std::time::Duration::from_secs(12)),
+                            Some(crate::stores::toasts::ToastAction {
+                                label: "Open DM".into(),
+                                run: std::rc::Rc::new(move |cx| {
+                                    crate::actions::dm::open_dm(peer_uid, open_name.clone(), cx);
+                                }),
                             }),
-                        }),
-                        cx,
-                    );
-                });
+                            cx,
+                        );
+                    });
+                }
             } else if snap.direction == crate::live::transfers::P2pTransferDirection::Send
                 && snap.state == crate::live::transfers::P2pTransferState::Failed
                 && prev_state != Some(crate::live::transfers::P2pTransferState::Failed)

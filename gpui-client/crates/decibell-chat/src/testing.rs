@@ -30,6 +30,7 @@ pub fn message(id: i64, sender_uid: i64, content: &str, timestamp: i64) -> Arc<M
         mentioned_uids: Arc::from([]),
         mentioned_role_ids: Arc::from([]),
         reactions: decibell_model::chat::message::NO_REACTIONS.clone(),
+        dm_peer_uid: 0,
         p2p_transfer_id: None,
     })
 }
