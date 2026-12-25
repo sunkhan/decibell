@@ -472,9 +472,43 @@ fn split_length_prefixed_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+/// Split 4-byte big-endian length-prefixed AVCC/HVCC NAL units, succeeding ONLY if the
+/// entire buffer is partitioned cleanly with no trailing bytes and every NAL has >= 2 bytes
+/// (prevents misclassifying a `00 00 00 01` Annex B start code as a 1-byte NAL).
+fn split_length_prefixed_nals_exact(data: &[u8]) -> Option<Vec<&[u8]>> {
+    if data.len() < 6 {
+        return None;
+    }
+    let mut nals = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len < 2 || pos.checked_add(len).is_none_or(|end| end > data.len()) {
+            return None;
+        }
+        nals.push(&data[pos..pos + len]);
+        pos += len;
+    }
+    if nals.is_empty() {
+        None
+    } else {
+        Some(nals)
+    }
+}
+
 /// Split a frame or description buffer into NAL units, auto-detecting Annex B vs 4-byte
 /// length-prefixed HVCC/AVCC framing.
 fn split_nals_auto(data: &[u8]) -> Vec<&[u8]> {
+    // Try exact 4-byte length-prefixed framing BEFORE Annex B detection: a length-prefixed
+    // NAL of size 256..=511 begins with `00 00 01 xx`, which would otherwise look like an
+    // Annex B 3-byte start code.
+    if let Some(lp) = split_length_prefixed_nals_exact(data) {
+        return lp;
+    }
     if is_annex_b(data) {
         split_annex_b_nals(data)
     } else {
@@ -921,11 +955,12 @@ fn extract_hevc_hvcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
 
 /// Read an unsigned LEB128 integer from `data[pos..]`, returning `(value, bytes_read)`.
 fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
-    let mut value: usize = 0;
+    let mut value: u64 = 0;
     for (i, &b) in data.iter().take(8).enumerate() {
-        value |= ((b & 0x7F) as usize) << (i * 7);
+        value |= ((b & 0x7F) as u64) << (i * 7);
         if (b & 0x80) == 0 {
-            return Some((value, i + 1));
+            let v = usize::try_from(value).ok()?;
+            return Some((v, i + 1));
         }
     }
     None
@@ -957,7 +992,7 @@ fn parse_av1_obus(data: &[u8]) -> Vec<(u8, &[u8], &[u8])> {
         } else {
             data.len().saturating_sub(pos)
         };
-        let end = (pos + payload_len).min(data.len());
+        let end = pos.saturating_add(payload_len).min(data.len());
         out.push((obu_type, &data[start..end], &data[pos..end]));
         pos = end;
     }
@@ -1460,7 +1495,10 @@ fn read_moov_bytes(file: &mut File) -> Result<Vec<u8>, String> {
         } else {
             (8u64, size32)
         };
-        if total < hdr_len || pos + total > file_len {
+        let Some(next_pos) = pos.checked_add(total) else {
+            return Err("corrupt MP4 top-level box".into());
+        };
+        if total < hdr_len || next_pos > file_len {
             return Err("corrupt MP4 top-level box".into());
         }
         if &tag == b"moov" {
@@ -1472,7 +1510,7 @@ fn read_moov_bytes(file: &mut File) -> Result<Vec<u8>, String> {
             file.read_exact(&mut buf).map_err(|e| format!("read moov: {e}"))?;
             return Ok(buf);
         }
-        pos += total;
+        pos = next_pos;
     }
     Err("MP4 has no moov box".into())
 }
@@ -1519,7 +1557,8 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
             .find(|b| matches!(&b.tag, b"avcC" | b"hvcC" | b"av1C"))
             .ok_or("missing video codec config box")?;
 
-        // Parse stsz (sample sizes).
+        // Parse stsz (sample sizes) with bounded capacity checks against box size.
+        const MAX_VIDEO_SAMPLES: usize = 2_000_000;
         let stsz = find_box(stbl, b"stsz").ok_or("missing stsz")?;
         if stsz.len() < 12 {
             return Err("short stsz".into());
@@ -1529,28 +1568,40 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
         if sample_count == 0 {
             return Err("video track has 0 samples".into());
         }
-        let mut sizes = Vec::with_capacity(sample_count);
-        if uniform_size != 0 {
-            sizes.resize(sample_count, uniform_size);
+        if sample_count > MAX_VIDEO_SAMPLES {
+            return Err("video sample count exceeds limit".into());
+        }
+        let mut sizes = if uniform_size != 0 {
+            vec![uniform_size; sample_count]
         } else {
+            let avail_entries = (stsz.len() - 12) / 4;
+            if sample_count > avail_entries {
+                return Err("short stsz table".into());
+            }
+            let mut v = Vec::with_capacity(sample_count);
             for i in 0..sample_count {
                 let off = 12 + i * 4;
-                sizes.push(read_be_u32(stsz.get(off..off + 4).ok_or("short stsz table")?).unwrap());
+                v.push(read_be_u32(&stsz[off..off + 4]).unwrap());
             }
-        }
+            v
+        };
+        let _ = &mut sizes;
 
         // Parse stts (sample durations -> timestamps).
         let stts = find_box(stbl, b"stts").ok_or("missing stts")?;
         let stts_count = read_be_u32(stts.get(4..8).ok_or("short stts")?).unwrap() as usize;
+        if stts_count > stts.len().saturating_sub(8) / 8 {
+            return Err("short stts table".into());
+        }
         let mut durations = Vec::with_capacity(sample_count);
         for i in 0..stts_count {
             let off = 8 + i * 8;
-            let count = read_be_u32(stts.get(off..off + 4).ok_or("short stts entry")?).unwrap() as usize;
-            let delta = read_be_u32(stts.get(off + 4..off + 8).ok_or("short stts entry")?).unwrap();
-            for _ in 0..count {
-                if durations.len() < sample_count {
-                    durations.push(delta);
-                }
+            let count = read_be_u32(&stts[off..off + 4]).unwrap() as usize;
+            let delta = read_be_u32(&stts[off + 4..off + 8]).unwrap();
+            let take = count.min(sample_count.saturating_sub(durations.len()));
+            durations.resize(durations.len() + take, delta);
+            if durations.len() >= sample_count {
+                break;
             }
         }
         while durations.len() < sample_count {
@@ -1560,7 +1611,8 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
         // Parse stss (1-based keyframe indices).
         let mut is_key = vec![false; sample_count];
         if let Some(stss) = find_box(stbl, b"stss") {
-            let kcount = read_be_u32(stss.get(4..8).unwrap_or(&[])).unwrap_or(0) as usize;
+            let kcount = (read_be_u32(stss.get(4..8).unwrap_or(&[])).unwrap_or(0) as usize)
+                .min(stss.len().saturating_sub(8) / 4);
             for i in 0..kcount {
                 let off = 8 + i * 4;
                 if let Some(idx1) = stss.get(off..off + 4).and_then(read_be_u32) {
@@ -1576,24 +1628,24 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
         // Parse stco / co64 + stsc to compute each sample's file byte offset.
         let chunk_offsets: Vec<u64> = if let Some(stco) = find_box(stbl, b"stco") {
             let count = read_be_u32(stco.get(4..8).ok_or("short stco")?).unwrap() as usize;
-            let mut offsets = Vec::with_capacity(count.min(stco.len() / 4));
+            if count > stco.len().saturating_sub(8) / 4 {
+                return Err("short stco table".into());
+            }
+            let mut offsets = Vec::with_capacity(count);
             for i in 0..count {
-                let off = 8usize.checked_add(i.checked_mul(4).ok_or("stco overflow")?)
-                    .ok_or("stco overflow")?;
-                let end = off.checked_add(4).ok_or("stco overflow")?;
-                let bytes = stco.get(off..end).ok_or("short stco entry")?;
-                offsets.push(read_be_u32(bytes).unwrap() as u64);
+                let off = 8 + i * 4;
+                offsets.push(read_be_u32(&stco[off..off + 4]).unwrap() as u64);
             }
             offsets
         } else if let Some(co64) = find_box(stbl, b"co64") {
             let count = read_be_u32(co64.get(4..8).ok_or("short co64")?).unwrap() as usize;
-            let mut offsets = Vec::with_capacity(count.min(co64.len() / 8));
+            if count > co64.len().saturating_sub(8) / 8 {
+                return Err("short co64 table".into());
+            }
+            let mut offsets = Vec::with_capacity(count);
             for i in 0..count {
-                let off = 8usize.checked_add(i.checked_mul(8).ok_or("co64 overflow")?)
-                    .ok_or("co64 overflow")?;
-                let end = off.checked_add(8).ok_or("co64 overflow")?;
-                let bytes = co64.get(off..end).ok_or("short co64 entry")?;
-                offsets.push(read_be_u64(bytes).unwrap());
+                let off = 8 + i * 8;
+                offsets.push(read_be_u64(&co64[off..off + 8]).unwrap());
             }
             offsets
         } else {
@@ -1602,11 +1654,14 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
 
         let stsc = find_box(stbl, b"stsc").ok_or("missing stsc")?;
         let stsc_count = read_be_u32(stsc.get(4..8).ok_or("short stsc")?).unwrap() as usize;
+        if stsc_count > stsc.len().saturating_sub(8) / 12 {
+            return Err("short stsc table".into());
+        }
         let mut stsc_entries = Vec::with_capacity(stsc_count);
         for i in 0..stsc_count {
             let off = 8 + i * 12;
-            let first_chunk = read_be_u32(stsc.get(off..off + 4).ok_or("short stsc")?).unwrap() as usize;
-            let spc = read_be_u32(stsc.get(off + 4..off + 8).ok_or("short stsc")?).unwrap() as usize;
+            let first_chunk = read_be_u32(&stsc[off..off + 4]).unwrap() as usize;
+            let spc = read_be_u32(&stsc[off + 4..off + 8]).unwrap() as usize;
             stsc_entries.push((first_chunk, spc));
         }
 
@@ -1625,8 +1680,14 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
                     break;
                 }
                 let idx = sample_offsets.len();
+                let next_cursor = cursor
+                    .checked_add(sizes[idx] as u64)
+                    .ok_or("sample offset overflow")?;
+                if next_cursor > file_len {
+                    return Err("sample extends past end of MP4".into());
+                }
                 sample_offsets.push(cursor);
-                cursor += sizes[idx] as u64;
+                cursor = next_cursor;
             }
         }
         if sample_offsets.len() != sample_count {
@@ -1841,6 +1902,16 @@ mod tests {
         let re_read = read_video_slice(&trimmed_path, 0, 10_000_000).unwrap();
         assert_eq!(re_read.track.samples.len(), 25);
 
+        // Verify 320-byte (0x00000140) length-prefixed HVCC NAL is NOT misclassified as Annex B!
+        let mut nal_320 = vec![0x26u8, 0x01]; // HEVC IDR_W_RADL header
+        nal_320.resize(320, 0xAB);
+        let mut lp_320 = Vec::with_capacity(4 + 320);
+        lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
+        lp_320.extend_from_slice(&nal_320);
+        let parsed_320 = split_nals_auto(&lp_320);
+        assert_eq!(parsed_320.len(), 1);
+        assert_eq!(parsed_320[0], nal_320.as_slice());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1864,6 +1935,16 @@ mod tests {
         assert_eq!(&av1_slice.track.entry_tag, b"av01");
         assert_eq!(&av1_slice.track.config_tag, b"av1C");
         assert_eq!(av1_slice.track.samples.len(), 2);
+
+        // Verify 320-byte (0x00000140) length-prefixed HVCC NAL is NOT misclassified as Annex B!
+        let mut nal_320 = vec![0x26u8, 0x01]; // HEVC IDR_W_RADL header
+        nal_320.resize(320, 0xAB);
+        let mut lp_320 = Vec::with_capacity(4 + 320);
+        lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
+        lp_320.extend_from_slice(&nal_320);
+        let parsed_320 = split_nals_auto(&lp_320);
+        assert_eq!(parsed_320.len(), 1);
+        assert_eq!(parsed_320[0], nal_320.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1933,6 +2014,16 @@ mod tests {
             0xA0, // ue(0)=1, ue(1)=010 -> bits: 1_010_0000 = 0xA0 -> chroma_format_idc = 1
         ];
         assert_eq!(parse_hevc_sps_chroma_format(&sps_420), Some(1));
+
+        // Verify 320-byte (0x00000140) length-prefixed HVCC NAL is NOT misclassified as Annex B!
+        let mut nal_320 = vec![0x26u8, 0x01]; // HEVC IDR_W_RADL header
+        nal_320.resize(320, 0xAB);
+        let mut lp_320 = Vec::with_capacity(4 + 320);
+        lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
+        lp_320.extend_from_slice(&nal_320);
+        let parsed_320 = split_nals_auto(&lp_320);
+        assert_eq!(parsed_320.len(), 1);
+        assert_eq!(parsed_320[0], nal_320.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

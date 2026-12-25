@@ -30,10 +30,14 @@ pub const MAX_STROKE_POINTS: usize = 256;
 pub const MAX_TEXT_BYTES: usize = 160;
 /// Hard ceiling on items decoded from a single `SyncSnapshot` packet.
 pub const MAX_SYNC_ITEMS: usize = 256;
-/// Target max encoded body size for each `SyncSnapshot` chunk so every chunk
-/// fits cleanly inside both P2P UDP (`ANNOTATION_MAX_BODY = 1200`) and
-/// community TCP (`MAX_SEALED_PAYLOAD = 16384`).
-pub const SYNC_CHUNK_TARGET_BYTES: usize = 1150;
+/// Target max encoded body size for each P2P UDP `SyncSnapshot` chunk
+/// (fits cleanly inside `ANNOTATION_MAX_BODY = 1200`).
+pub const SYNC_CHUNK_P2P_BYTES: usize = 1150;
+/// Target max encoded body size for each community TCP `SyncSnapshot` chunk
+/// (fits cleanly inside `MAX_SEALED_PAYLOAD = 16384` with MLS overhead).
+pub const SYNC_CHUNK_COMMUNITY_BYTES: usize = 15_000;
+/// Default conservative chunk target (fits both P2P UDP and community TCP).
+pub const SYNC_CHUNK_TARGET_BYTES: usize = SYNC_CHUNK_P2P_BYTES;
 /// Hard ceiling on sealed ciphertext bytes (matches server limit).
 pub const MAX_SEALED_PAYLOAD: usize = 16_384;
 
@@ -399,7 +403,12 @@ impl AnnotationMsg {
                     color: body[4],
                 })
             }
-            TAG_LASER_END => Some(Self::LaserEnd),
+            TAG_LASER_END => {
+                if !body.is_empty() {
+                    return None;
+                }
+                Some(Self::LaserEnd)
+            }
             TAG_STROKE_UPDATE => {
                 if body.len() < 9 {
                     return None;
@@ -469,7 +478,12 @@ impl AnnotationMsg {
                     target_uid: i64::from_le_bytes(body[0..8].try_into().ok()?),
                 })
             }
-            TAG_CLEAR_ALL => Some(Self::ClearAll),
+            TAG_CLEAR_ALL => {
+                if !body.is_empty() {
+                    return None;
+                }
+                Some(Self::ClearAll)
+            }
             TAG_PERMISSION_STATE => {
                 if body.len() != 1 {
                     return None;
@@ -478,7 +492,12 @@ impl AnnotationMsg {
                     allowed: body[0] != 0,
                 })
             }
-            TAG_REQUEST_SYNC => Some(Self::RequestSync),
+            TAG_REQUEST_SYNC => {
+                if !body.is_empty() {
+                    return None;
+                }
+                Some(Self::RequestSync)
+            }
             TAG_STROKE_APPEND => {
                 if body.len() < 6 {
                     return None;

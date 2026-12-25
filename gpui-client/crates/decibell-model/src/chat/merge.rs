@@ -117,13 +117,39 @@ fn unchanged(a: &Message, b: &Message) -> bool {
     a.content == b.content && a.edited_at == b.edited_at && a.encrypted == b.encrypted && a.decrypt_error == b.decrypt_error
 }
 
+/// Weave session-live P2P transfer cards (`id == 0`, `p2p_transfer_id.is_some()`) into
+/// `stored` chronologically by `timestamp`, then append any optimistic send `tail`.
+fn weave_p2p(mut stored: Vec<Row>, mut p2p: Vec<Row>, tail: Vec<Row>) -> Vec<Row> {
+    if p2p.is_empty() {
+        stored.extend(tail);
+        return stored;
+    }
+    p2p.sort_by_key(|m| m.timestamp.unwrap_or(0));
+    let mut out = Vec::with_capacity(stored.len() + p2p.len() + tail.len());
+    let mut pi = 0usize;
+    for row in stored {
+        let r_ts = row.timestamp.unwrap_or(0);
+        while pi < p2p.len() && p2p[pi].timestamp.unwrap_or(0) <= r_ts {
+            out.push(p2p[pi].clone());
+            pi += 1;
+        }
+        out.push(row);
+    }
+    while pi < p2p.len() {
+        out.push(p2p[pi].clone());
+        pi += 1;
+    }
+    out.extend(tail);
+    out
+}
+
 /// Merge a page into a slice (`mergeStoredPage`). `after_id` > 0: the page holds the rows
 /// above it (downward paging, a re-sync); 0: a newest or older page (rows below a
 /// `before_id`). `latest`: the server echoed no cursor at all, so the page is the channel's
 /// newest and answers for everything from its oldest row up (a row the slice holds above
 /// it was deleted, and an empty one means an empty channel). `skip` ids are never added
 /// (deletes awaiting the server's answer). Pending bubbles the page confirms are dropped;
-/// the rest stay at the tail.
+/// the rest stay at the tail; session-live P2P transfer cards stay in chronological order.
 pub fn merge_stored_page(
     slice: &[Row],
     page: &[Row],
@@ -134,10 +160,13 @@ pub fn merge_stored_page(
 ) -> MergedPage {
     let settled = settled_nonces(slice, page, own_uid);
     let mut stored: Vec<Row> = Vec::with_capacity(slice.len());
+    let mut p2p: Vec<Row> = Vec::new();
     let mut tail: Vec<Row> = Vec::new();
     for m in slice {
         if real_id(m) > 0 {
             stored.push(m.clone());
+        } else if m.p2p_transfer_id.is_some() {
+            p2p.push(m.clone());
         } else if !m.nonce.as_ref().is_some_and(|n| settled.contains(n)) {
             tail.push(m.clone());
         }
@@ -154,8 +183,8 @@ pub fn merge_stored_page(
     rows.sort_by_key(|m| real_id(m));
     let stored_oldest = stored.first().map_or(0, |m| real_id(m));
     let stored_newest = stored.last().map_or(0, |m| real_id(m));
-    let keep_slice = |stored: Vec<Row>, tail: Vec<Row>, applied, head_extended, reached_newest| MergedPage {
-        list: (!settled.is_empty()).then(|| [stored, tail].concat()),
+    let keep_slice = |stored: Vec<Row>, p2p: Vec<Row>, tail: Vec<Row>, applied, head_extended, reached_newest| MergedPage {
+        list: (!settled.is_empty()).then(|| weave_p2p(stored, p2p, tail)),
         applied,
         replaced: false,
         head_extended,
@@ -166,17 +195,17 @@ pub fn merge_stored_page(
         // Above the newest row there may be a gap; into nothing, a reply to a request from
         // before the slice was reset.
         if stored.is_empty() || after_id > stored_newest {
-            return keep_slice(stored, tail, false, false, false);
+            return keep_slice(stored, p2p, tail, false, false, false);
         }
         // Rows below the slice's oldest would hang under it past a gap when the page
         // doesn't reach up to it; they stay reachable by scrolling up.
         rows.retain(|r| real_id(r) >= stored_oldest);
         let Some(page_newest) = rows.last().map(|r| real_id(r)) else {
-            return keep_slice(stored, tail, true, false, false);
+            return keep_slice(stored, p2p, tail, true, false, false);
         };
         let lo = (after_id + 1).max(stored_oldest);
         return MergedPage {
-            list: Some(refresh(&stored, rows, lo, page_newest, tail)),
+            list: Some(refresh(&stored, rows, lo, page_newest, p2p, tail)),
             applied: true,
             replaced: false,
             head_extended: false,
@@ -189,7 +218,7 @@ pub fn merge_stored_page(
         if latest {
             return MergedPage {
                 replaced: !stored.is_empty(),
-                list: Some(tail),
+                list: Some(weave_p2p(Vec::new(), p2p, tail)),
                 applied: true,
                 head_extended: true,
                 reached_newest: true,
@@ -197,21 +226,21 @@ pub fn merge_stored_page(
         }
         // Nothing below the request's boundary.
         let empty = stored.is_empty();
-        return keep_slice(stored, tail, true, true, empty);
+        return keep_slice(stored, p2p, tail, true, true, empty);
     }
     let page_oldest = real_id(&rows[0]);
     let page_newest = real_id(&rows[rows.len() - 1]);
     if stored.is_empty() || page_oldest > stored_newest {
         return MergedPage {
             replaced: !stored.is_empty(),
-            list: Some([rows, tail].concat()),
+            list: Some(weave_p2p(rows, p2p, tail)),
             applied: true,
             head_extended: true,
             reached_newest: true,
         };
     }
     MergedPage {
-        list: Some(refresh(&stored, rows, page_oldest, if latest { i64::MAX } else { page_newest }, tail)),
+        list: Some(refresh(&stored, rows, page_oldest, if latest { i64::MAX } else { page_newest }, p2p, tail)),
         applied: true,
         replaced: false,
         head_extended: page_oldest < stored_oldest,
@@ -245,27 +274,30 @@ pub fn apply_held_rows(slice: &[Row], held: &[Row]) -> Option<Vec<Row>> {
         }
     }
     let mut stored: Vec<Row> = Vec::with_capacity(slice.len() + above.len());
+    let mut p2p: Vec<Row> = Vec::new();
     let mut tail: Vec<Row> = Vec::new();
     for m in slice {
         if real_id(m) > 0 {
             stored.push(m.clone());
+        } else if m.p2p_transfer_id.is_some() {
+            p2p.push(m.clone());
         } else if !m.nonce.as_ref().is_some_and(|n| nonces.contains(n)) {
             tail.push(m.clone());
         }
     }
-    if above.is_empty() && stored.len() + tail.len() == slice.len() {
+    if above.is_empty() && stored.len() + p2p.len() + tail.len() == slice.len() {
         return None;
     }
     let mut rows: Vec<Row> = above.into_values().cloned().collect();
     rows.sort_by_key(|m| real_id(m));
     stored.extend(rows);
-    stored.extend(tail);
-    Some(stored)
+    Some(weave_p2p(stored, p2p, tail))
 }
 
 /// Stored rows outside `[lo, hi]` as they are; inside it, the page's rows, keeping the
-/// slice's object for a row that didn't change; then the tail.
-fn refresh(stored: &[Row], rows: Vec<Row>, lo: i64, hi: i64, tail: Vec<Row>) -> Vec<Row> {
+/// slice's object for a row that didn't change; session P2P cards woven chronologically;
+/// then the tail.
+fn refresh(stored: &[Row], rows: Vec<Row>, lo: i64, hi: i64, p2p: Vec<Row>, tail: Vec<Row>) -> Vec<Row> {
     let old: HashMap<i64, &Row> = stored.iter().map(|m| (real_id(m), m)).collect();
     let mut out: Vec<Row> = stored.iter().filter(|m| real_id(m) < lo || real_id(m) > hi).cloned().collect();
     for r in rows {
@@ -275,8 +307,7 @@ fn refresh(stored: &[Row], rows: Vec<Row>, lo: i64, hi: i64, tail: Vec<Row>) -> 
         }
     }
     out.sort_by_key(|m| real_id(m));
-    out.extend(tail);
-    out
+    weave_p2p(out, p2p, tail)
 }
 
 #[cfg(test)]

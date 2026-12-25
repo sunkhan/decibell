@@ -103,6 +103,22 @@ pub struct StartScreenShareResult {
     pub encoder: String,
 }
 
+/// Snapshot the local user's persistent blocked-annotator UIDs (capped at 256) so the
+/// community server can drop blocked watchers before their very first packet.
+fn initial_blocked_annotators() -> Vec<i64> {
+    crate::config::load()
+        .ok()
+        .map(|c| {
+            c.settings
+                .annotation_blocked_uids
+                .into_iter()
+                .filter(|&u| u > 0)
+                .take(256)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The StartStreamReq announcing this stream, with the size it encodes at
 /// and the codec it is encoded in.
 fn start_stream_packet(
@@ -132,6 +148,7 @@ fn start_stream_packet(
             takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
             annotations_enabled,
             annotations_friends_only,
+            blocked_annotators: initial_blocked_annotators(),
         }),
         None,
     )
@@ -295,20 +312,27 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                         },
                     })
                     .collect();
-                let (w, h, started, eff_total_kbps) = engine
-                    .start_windows(
-                        source_id,
-                        &choices,
-                        args.width,
-                        args.height,
-                        args.fps,
-                        args.video_bitrate_kbps,
-                        auto_bitrate,
-                        detail,
-                        chroma_444,
-                        args.include_cursor.unwrap_or(true),
-                    )
-                    .map_err(CoreError::other)?;
+                // Arm the own-stream clip buffer BEFORE starting the encoder so Frame #0
+                // IDR is never dropped or wiped when the encoder emits immediately.
+                crate::media::clip::recorder().start_own_stream(s.uid, args.width, args.height);
+                let (w, h, started, eff_total_kbps) = match engine.start_windows(
+                    source_id,
+                    &choices,
+                    args.width,
+                    args.height,
+                    args.fps,
+                    args.video_bitrate_kbps,
+                    auto_bitrate,
+                    detail,
+                    chroma_444,
+                    args.include_cursor.unwrap_or(true),
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        crate::media::clip::recorder().stop_own_stream();
+                        return Err(CoreError::other(e));
+                    }
+                };
                 size = (w, h);
                 started_codec = started.codec as u8;
                 started_encoder = started.label;
@@ -389,7 +413,9 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     label: c.label.clone(),
                 })
                 .collect();
-            let (width, height, started, eff_total_kbps) = engine
+            let own_uid_linux = state_arc.lock().await.uid;
+            crate::media::clip::recorder().start_own_stream(own_uid_linux, args.width, args.height);
+            let (width, height, started, eff_total_kbps) = match engine
                 .start_linux(
                     args.source_id.as_deref().unwrap_or(""),
                     choices,
@@ -405,7 +431,13 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     args.takeover_enabled.unwrap_or(false),
                 )
                 .await
-                .map_err(CoreError::other)?;
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    crate::media::clip::recorder().stop_own_stream();
+                    return Err(CoreError::other(e));
+                }
+            };
 
             // Stream audio (Linux): PipeWire tap of the applications the user's
             // filter allows, always minus Decibell's own output so watchers
@@ -462,8 +494,14 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 let data = start_stream_packet(&args, channel_id, width, height, announced_codec, eff_total_kbps);
                 match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Err(CoreError::other("Connection closed")),
-                    Err(_) => return Err(CoreError::other("Send timed out")),
+                    Ok(Err(_)) => {
+                        crate::media::clip::recorder().stop_own_stream();
+                        return Err(CoreError::other("Connection closed"));
+                    }
+                    Err(_) => {
+                        crate::media::clip::recorder().stop_own_stream();
+                        return Err(CoreError::other("Send timed out"));
+                    }
                 }
             }
             let mut s = state_arc.lock().await;
@@ -561,6 +599,9 @@ async fn discard_session_engines(session_id: u64) {
             (None, None)
         }
     };
+    if video.is_some() {
+        crate::media::clip::recorder().stop_own_stream();
+    }
     if video.is_some() || audio.is_some() {
         // Detached: the error goes back to the renderer now, not after the
         // (bounded) thread joins.
@@ -713,7 +754,10 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
         // A wedged capture / encoder join would otherwise hang silently on a
         // blocking thread (and the next capture session may never get frames),
         // so time the teardown and shout if it overruns.
-        if video.is_some() || audio.is_some() {
+        if video.is_some() {
+        crate::media::clip::recorder().stop_own_stream();
+    }
+    if video.is_some() || audio.is_some() {
             let handle = crate::rt::spawn_blocking(move || {
                 let t0 = std::time::Instant::now();
                 drop(video);
@@ -825,6 +869,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
                             annotations_enabled,
                             annotations_friends_only,
+                            blocked_annotators: initial_blocked_annotators(),
                         }),
                         None,
                     );

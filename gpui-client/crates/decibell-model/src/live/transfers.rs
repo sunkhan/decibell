@@ -353,7 +353,6 @@ impl Transfers {
     /// Upsert a P2P transfer snapshot from the core. Returns `true` when this is a
     /// brand-new incoming `Offered` transfer (so the router can surface a toast).
     pub fn upsert_p2p(&mut self, snap: P2pTransferSnapshot, cx: &mut Context<Self>) -> bool {
-        self.p2p_revision = self.p2p_revision.wrapping_add(1);
         let at = self.p2p.iter().position(|x| x.transfer_id == snap.transfer_id);
         let prev_state = at.map(|i| self.p2p[i].state);
         let is_new_offer = at.is_none()
@@ -396,6 +395,7 @@ impl Transfers {
                 self.p2p.insert(0, snap);
             }
         }
+        self.p2p_revision = self.p2p_revision.wrapping_add(1);
         cx.notify();
         is_new_offer
     }

@@ -379,8 +379,15 @@ impl WindowsBackend {
     }
 
     fn cuda(&self, device: &GpuDevice) -> DecodeResult<Arc<nvdec::WinCudaDevice>> {
+        if device.lost() {
+            return Err(DecodeError::device_lost(
+                "the renderer's GPU device was removed",
+            ));
+        }
         let mut cached = self.cuda.lock();
-        if let Some(cuda) = cached.upgrade() {
+        if let Some(cuda) = cached.upgrade()
+            && cuda.matches_device(device.device())
+        {
             return Ok(cuda);
         }
         let cuda = nvdec::WinCudaDevice::open(device)?;
@@ -436,7 +443,7 @@ impl Backend for WindowsBackend {
         let opened = (|| -> DecodeResult<Box<dyn PictureDecoder>> {
             match backend {
                 DecodeBackend::D3d11va => {
-                    if target.wide_chroma() {
+                    if target.chroma_444() {
                         if codec != Codec::Hevc {
                             return Err(DecodeError::decoder(format!(
                                 "{} 4:4:4 has no D3D11VA unpack path (software decodes it)",
@@ -464,7 +471,7 @@ impl Backend for WindowsBackend {
                     }
                     // Pre-check hardware decode support BEFORE allocating a CUDA context so
                     // unsupported codecs (e.g. AV1 on Turing) fail in microseconds with 0 VRAM.
-                    if target.wide_chroma() {
+                    if target.chroma_444() {
                         if codec != Codec::Hevc {
                             return Err(DecodeError::decoder(format!(
                                 "{} 4:4:4 has no NVDEC unpack path (software decodes it)",

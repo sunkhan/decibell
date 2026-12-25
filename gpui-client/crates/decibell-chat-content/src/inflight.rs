@@ -90,14 +90,21 @@ impl InflightSlot {
                     }
                     last_rev.set(rev);
                     let p2p = t.p2p();
-                    let next: HashMap<String, crate::p2p_card::CardShape> = p2p
-                        .iter()
-                        .map(|x| (x.transfer_id.clone(), crate::p2p_card::CardShape::of(x)))
-                        .collect();
-                    let shape_changed = *p2p_shapes.borrow() != next;
+                    let shape_changed = {
+                        let prev = p2p_shapes.borrow();
+                        prev.len() != p2p.len()
+                            || p2p.iter().any(|x| {
+                                prev.get(&x.transfer_id) != Some(&crate::p2p_card::CardShape::of(x))
+                            })
+                    };
                     if shape_changed {
-                        p2p_expanded.borrow_mut().retain(|id| next.contains_key(id));
-                        *p2p_shapes.borrow_mut() = next;
+                        let mut shapes = p2p_shapes.borrow_mut();
+                        shapes.clear();
+                        for x in p2p {
+                            shapes.insert(x.transfer_id.clone(), crate::p2p_card::CardShape::of(x));
+                        }
+                        p2p_expanded.borrow_mut().retain(|id| shapes.contains_key(id));
+                        drop(shapes);
                         decibell_chat::invalidate_slots(cx);
                         return;
                     }

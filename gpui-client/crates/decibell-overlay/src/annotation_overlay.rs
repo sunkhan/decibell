@@ -272,6 +272,11 @@ mod windows_platform {
         }
 
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let scale = if !monitor.is_invalid() {
+            monitor_scale_factor(monitor)
+        } else {
+            1.0
+        };
         let key = (
             raw_hwnd,
             monitor.0 as usize,
@@ -279,14 +284,19 @@ mod windows_platform {
             rect.top,
             rect.right,
             rect.bottom,
+            scale.to_bits(),
         );
         thread_local! {
-            static LAST_WINDOW_TARGET: std::cell::Cell<Option<((usize, usize, i32, i32, i32, i32), CaptureTarget)>> =
-                const { std::cell::Cell::new(None) };
+            static LAST_WINDOW_TARGET: std::cell::RefCell<
+                Option<((usize, usize, i32, i32, i32, i32, u32), Option<String>, CaptureTarget)>,
+            > = const { std::cell::RefCell::new(None) };
         }
-        if let Some((cached_key, cached_target)) = LAST_WINDOW_TARGET.with(|c| c.get())
-            && cached_key == key
-        {
+        if let Some(cached_target) = LAST_WINDOW_TARGET.with(|c| {
+            let guard = c.borrow();
+            guard.as_ref().and_then(|(cached_key, cached_fb, target)| {
+                (*cached_key == key && cached_fb.as_deref() == fallback_monitor).then_some(*target)
+            })
+        }) {
             return Some(cached_target);
         }
 
@@ -301,11 +311,6 @@ mod windows_platform {
             resolve_display(fallback_monitor, cx)?.id()
         };
 
-        let scale = if !monitor.is_invalid() {
-            monitor_scale_factor(monitor)
-        } else {
-            1.0
-        };
         let bounds = Bounds::new(
             point(
                 px((rect.left as f32 / scale).round()),
@@ -322,7 +327,9 @@ mod windows_platform {
             bounds,
             is_window: true,
         };
-        LAST_WINDOW_TARGET.with(|c| c.set(Some((key, target))));
+        LAST_WINDOW_TARGET.with(|c| {
+            *c.borrow_mut() = Some((key, fallback_monitor.map(str::to_string), target));
+        });
         Some(target)
     }
 }

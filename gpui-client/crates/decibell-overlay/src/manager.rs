@@ -605,16 +605,23 @@ impl OverlayManager {
         }
 
         let now = Instant::now();
-        // Fast path: avoid re-querying OS displays/DWM at 30 Hz on every laser tick.
+        // Fast path: avoid re-querying OS displays/DWM at 30 Hz on every laser tick,
+        // while still re-syncing monitor-capture overlays if display bounds/DPI changed.
         if let Some(managed) = self.annotation_window.as_ref()
             && managed.source_id == source_id
             && managed.fallback_monitor == fallback_monitor
             && cx.windows().contains(&managed.handle)
         {
             if !managed.is_window {
-                return;
-            }
-            if now.saturating_duration_since(managed.last_resolved)
+                let bounds_unchanged = cx
+                    .displays()
+                    .into_iter()
+                    .find(|d| d.id() == managed.display_id)
+                    .is_some_and(|d| d.bounds() == managed.last_bounds);
+                if bounds_unchanged {
+                    return;
+                }
+            } else if now.saturating_duration_since(managed.last_resolved)
                 < Duration::from_millis(80)
             {
                 return;

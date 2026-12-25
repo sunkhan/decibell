@@ -169,9 +169,14 @@ impl MessageSlice {
         newest
     }
 
-    /// Jump to present (`resetDmForJump`): unconfirmed sends stay.
+    /// Jump to present (`resetDmForJump`): unconfirmed sends and session P2P cards stay.
     pub fn dm_reset_for_jump(&mut self, cx: &mut Context<Self>) {
-        let keep: Vec<Row> = self.rows().iter().filter(|m| m.id == 0 && m.nonce.is_some()).cloned().collect();
+        let keep: Vec<Row> = self
+            .rows()
+            .iter()
+            .filter(|m| (m.id == 0 && m.nonce.is_some()) || m.p2p_transfer_id.is_some())
+            .cloned()
+            .collect();
         self.set_rows_for(keep);
         self.has_more_before = true;
         self.has_more_after = false;
@@ -184,7 +189,7 @@ impl MessageSlice {
 
     /// Central signed us in again (`markHistoriesStale`, one conversation not on screen):
     /// its rows drop and reload on open, unless it holds an unconfirmed send (it goes
-    /// windowed and pages down).
+    /// windowed and pages down). Session-live P2P transfer cards are preserved.
     pub fn dm_go_stale(&mut self, cx: &mut Context<Self>) {
         let stored = self.rows().iter().any(|m| !m.preview && m.id > 0);
         if !stored {
@@ -197,7 +202,13 @@ impl MessageSlice {
             }
             return;
         }
-        self.set_rows_for(Vec::new());
+        let p2p: Vec<Row> = self
+            .rows()
+            .iter()
+            .filter(|m| m.p2p_transfer_id.is_some())
+            .cloned()
+            .collect();
+        self.set_rows_for(p2p);
         self.fetched = false;
         self.has_more_before = true;
         self.has_more_after = false;
@@ -206,18 +217,25 @@ impl MessageSlice {
         cx.notify();
     }
 
-    /// `trimDmTail`: never while a row lacks a real id.
+    /// `trimDmTail`: never while an optimistic send is awaiting confirmation.
     pub fn dm_trim_tail(&mut self, keep: usize, cx: &mut Context<Self>) {
-        if self.rows().iter().any(|m| m.id <= 0) {
+        if self.has_unconfirmed() {
             return;
         }
         self.trim_tail(keep, cx);
     }
 
     /// Keys reload after an unlock (`invalidateAllHistory`, per conversation).
+    /// Session-live P2P transfer cards are preserved across history invalidation.
     pub fn dm_invalidate(&mut self, cx: &mut Context<Self>) {
         self.clear_held();
-        self.set_rows_for(Vec::new());
+        let p2p: Vec<Row> = self
+            .rows()
+            .iter()
+            .filter(|m| m.p2p_transfer_id.is_some())
+            .cloned()
+            .collect();
+        self.set_rows_for(p2p);
         self.has_more_before = true;
         self.has_more_after = false;
         self.fetched = false;

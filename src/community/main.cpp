@@ -822,7 +822,8 @@ public:
                       bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                       chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
                       bool takeover_enabled = false, bool takeover_friends_only = false,
-                      bool annotations_enabled = false, bool annotations_friends_only = false);
+                      bool annotations_enabled = false, bool annotations_friends_only = false,
+                      const std::vector<int64_t>& blocked_annotators = {});
     void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
                                      bool enabled, bool friends_only);
     void set_stream_annotations_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
@@ -2309,12 +2310,15 @@ private:
             // stays UNKNOWN — no enforcement.
             chatproj::VideoCodec chosen = req.chosen_codec();
             if (chosen == chatproj::CODEC_UNKNOWN) chosen = chatproj::CODEC_H264_HW;
+            std::vector<int64_t> blocked_annotators(
+                req.blocked_annotators().begin(), req.blocked_annotators().end());
             manager_.start_stream(
                 shared_from_this(), req.channel_id(), req.has_audio(),
                 static_cast<uint32_t>(req.target_fps()),
                 req.resolution_width(), req.resolution_height(),
                 chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only(),
-                req.annotations_enabled(), req.annotations_friends_only());
+                req.annotations_enabled(), req.annotations_friends_only(),
+                blocked_annotators);
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -2428,10 +2432,13 @@ private:
         else if (packet.type() == chatproj::Packet::STREAM_ANNOTATION) {
             if (packet.has_stream_annotation()) {
                 const auto& ann = packet.stream_annotation();
+                const bool is_owner_control =
+                    (ann.stream_owner_uid() == 0 || ann.stream_owner_uid() == uid_) &&
+                    (ann.target_uid() > 0 || ann.block_uid() > 0);
                 const bool allowed = (ann.policy_update() || ann.sync_request())
                     ? presence_bucket_.try_take()
                     : (annotation_bucket_.try_take() ||
-                       ((ann.target_uid() > 0 || ann.block_uid() > 0) && presence_bucket_.try_take()));
+                       (is_owner_control && presence_bucket_.try_take()));
                 if (allowed) {
                     manager_.relay_stream_annotation(shared_from_this(), ann);
                 }
@@ -6637,7 +6644,8 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
                                   bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                                   chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
                                   bool takeover_enabled, bool takeover_friends_only,
-                                  bool annotations_enabled, bool annotations_friends_only) {
+                                  bool annotations_enabled, bool annotations_friends_only,
+                                  const std::vector<int64_t>& blocked_annotators) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Enforce stream limit (0 = unlimited)
@@ -6656,6 +6664,11 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.takeover_friends_only = takeover_friends_only;
         info.annotations_enabled = annotations_enabled;
         info.annotations_friends_only = annotations_friends_only;
+        for (int64_t buid : blocked_annotators) {
+            if (buid > 0 && buid != session->get_uid() && info.blocked_annotators.size() < 256) {
+                info.blocked_annotators.insert(buid);
+            }
+        }
         info.owner = session;
         info.owner_name = session->get_username();
         active_streams_[channel_id][session->get_uid()] = info;
@@ -8384,9 +8397,9 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
 
     const int64_t target_uid = (sender_uid == owner_uid && msg.target_uid() > 0) ? msg.target_uid() : 0;
     const bool is_sync_req = (sender_uid != owner_uid && msg.sync_request());
-    // Sync requests only carry a tiny RequestSync message (~18 B sealed); cap size so
-    // a disabled/blocked watcher cannot smuggle arbitrary strokes as sync requests.
-    if (is_sync_req && msg.sealed_payload().size() > 256) return;
+    // Sync requests only carry a tiny RequestSync message (~30 B MLS-sealed); cap tightly
+    // so a disabled/blocked watcher cannot smuggle arbitrary strokes as sync requests.
+    if (is_sync_req && msg.sealed_payload().size() > 48) return;
 
     std::vector<std::shared_ptr<Session>> recipients;
     {

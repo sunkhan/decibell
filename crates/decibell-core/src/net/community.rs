@@ -665,6 +665,7 @@ impl CommunityClient {
                 takeover_friends_only: false,
                 annotations_enabled: true,
                 annotations_friends_only: false,
+                blocked_annotators: Vec::new(),
             }),
             None,
         );
@@ -1863,7 +1864,7 @@ impl CommunityClient {
                     crate::api::plugin_sideband::handle_inbound_community(&state, msg).await;
                 }
                 Some(packet::Payload::StreamAnnotation(msg)) => {
-                    crate::api::annotations::handle_inbound_community(&state, msg).await;
+                    crate::api::annotations::handle_inbound_community(&state, &server_id, msg).await;
                 }
                 Some(packet::Payload::SoundboardListRes(resp)) => {
                     let config = resp

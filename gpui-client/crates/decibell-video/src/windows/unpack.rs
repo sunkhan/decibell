@@ -213,6 +213,7 @@ impl AyuvUnpacker {
             // without a UAV/SRV simultaneous-binding hazard.
             ctx.CSSetUnorderedAccessViews(0, 2, Some(no_uavs.as_ptr()), None);
             ctx.CSSetShaderResources(0, Some(&no_srvs));
+            ctx.CSSetShader(None, None);
         }
     }
 }

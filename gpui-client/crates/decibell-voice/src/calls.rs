@@ -788,7 +788,7 @@ impl Render for CallStage {
                         )
                         .into_any_element()
                     } else {
-                        crate::dock::departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, cx)
+                        crate::dock::departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, over_video, cx)
                             .into_any_element()
                     };
                     crate::dock::animated_slot(call_clip_t, 40., btn)
@@ -823,7 +823,7 @@ impl Render for CallStage {
                         )
                         .into_any_element()
                     } else {
-                        crate::dock::departing_dock_button(IconName::SettingsPencil, Tone::Soft, cx)
+                        crate::dock::departing_dock_button(IconName::SettingsPencil, Tone::Soft, over_video, cx)
                             .into_any_element()
                     };
                     crate::dock::animated_slot(call_annotate_t, 40., btn)
@@ -843,7 +843,7 @@ impl Render for CallStage {
                         )
                         .into_any_element()
                     } else {
-                        crate::dock::departing_dock_button(IconName::SettingsTrash, Tone::Soft, cx)
+                        crate::dock::departing_dock_button(IconName::SettingsTrash, Tone::Soft, over_video, cx)
                             .into_any_element()
                     };
                     crate::dock::animated_slot(call_clear_ann_t, 40., btn)

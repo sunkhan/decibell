@@ -3365,7 +3365,7 @@ async fn check_golive_software(cx: TestCx) -> Result<()> {
     }
     let planned = cx.update(|_, cx| {
         let s = settings(cx);
-        crate::codecs::Encoders::global(cx).read(cx).planned(&s).map(|c| c.label.to_string())
+        crate::codecs::Encoders::global(cx).read(cx).planned_label(&s)
     })?;
     ensure!(planned.as_deref() == Some("Software (SVT-AV1)"), "the dialog plans {planned:?}");
 

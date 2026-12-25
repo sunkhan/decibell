@@ -671,6 +671,34 @@ pub(crate) fn widen_row(out: &mut [u8], row: &[u8], shift: u32) {
     }
 }
 
+/// Interleaves planar 8-bit `u` and `v` chroma rows (`len = n`) into `dst` (`len = 2 * n`)
+/// as `[u0, v0, u1, v1, ...]`, writing 8 bytes (`u64`, 4 pixels) at a time to reduce
+/// write-combined (`D3D11_MAP_WRITE_DISCARD` / `HOST_COHERENT`) bus transactions by 4×.
+pub(crate) fn interleave_uv_row(dst: &mut [u8], u: &[u8], v: &[u8]) {
+    let n = u.len().min(v.len()).min(dst.len() / 2);
+    let chunks = n / 4;
+    let dst_u64 = &mut dst[..chunks * 8];
+    for i in 0..chunks {
+        let base = i * 4;
+        let packed = [
+            u[base],
+            v[base],
+            u[base + 1],
+            v[base + 1],
+            u[base + 2],
+            v[base + 2],
+            u[base + 3],
+            v[base + 3],
+        ];
+        let word = u64::from_ne_bytes(packed);
+        dst_u64[i * 8..i * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+    }
+    for i in (chunks * 4)..n {
+        dst[i * 2] = u[i];
+        dst[i * 2 + 1] = v[i];
+    }
+}
+
 /// 16-bit samples (native order) shifted right by `shift`, as bytes.
 pub(crate) fn narrow_row(out: &mut [u8], row: &[u8], shift: u32) {
     for (out, sample) in out.iter_mut().zip(row.as_chunks::<2>().0) {
@@ -949,12 +977,27 @@ impl SoftwareDecoder {
         let deep = planar_deep || interleaved_deep;
         let sample = if deep { 2 } else { 1 };
         let (width, height) = (info.width as usize, info.height as usize);
-        if width == 0 || height == 0 || info.linesize.iter().take(2).any(|&stride| stride <= 0) {
+        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        let luma_row = width * sample;
+        let chroma_row = if interleaved {
+            chroma_width * 2 * sample
+        } else {
+            chroma_width * sample
+        };
+        let planes_needed = if interleaved { 2 } else { 3 };
+        let bad_planes = width == 0
+            || height == 0
+            || info.data.iter().take(planes_needed).any(|p| p.is_null())
+            || info.linesize[0] <= 0
+            || (info.linesize[0] as usize) < luma_row
+            || info.linesize[1] <= 0
+            || (info.linesize[1] as usize) < chroma_row
+            || (!interleaved && (info.linesize[2] <= 0 || (info.linesize[2] as usize) < chroma_row));
+        if bad_planes {
             return Err(DecodeError::decoder(
                 "the decoder returned an empty picture",
             ));
         }
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
         // Safety: FFmpeg guarantees `linesize * rows` readable bytes per plane of a decoded
         // frame; the slices end at the last row's last pixel.
         let plane = |index: usize, rows: usize, row_bytes: usize| unsafe {
@@ -1001,11 +1044,21 @@ impl SoftwareDecoder {
     ///   any 4:2:0 picture of its depth.
     fn hand_over_wide(&mut self, info: &FrameInfo, wide: WideChroma, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let (width, height) = (info.width as usize, info.height as usize);
-        if width == 0 || height == 0 || info.linesize.iter().any(|&stride| stride <= 0) {
-            return Err(DecodeError::decoder("the decoder returned an empty picture"));
-        }
         let sample = if wide.depth > 8 { 2 } else { 1 };
         let is_444 = wide.shift_w == 0 && wide.shift_h == 0;
+        let cw = width.div_ceil(1usize << wide.shift_w);
+        if width == 0
+            || height == 0
+            || info.data.iter().any(|p| p.is_null())
+            || info.linesize[0] <= 0
+            || (info.linesize[0] as usize) < width * sample
+            || info.linesize[1] <= 0
+            || (info.linesize[1] as usize) < cw * sample
+            || info.linesize[2] <= 0
+            || (info.linesize[2] as usize) < cw * sample
+        {
+            return Err(DecodeError::decoder("the decoder returned an empty picture"));
+        }
         let mut color = info.color;
         color.full_range |= wide.jpeg;
         color.depth = wide.depth;

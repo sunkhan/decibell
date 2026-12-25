@@ -4002,6 +4002,12 @@ void SessionManager::p2p_transfer_leave_locked(Session* session, const std::stri
                 index_p2p_transfer_locked(back.get(), id);
             }
             if (!t.accepted && t.offered.empty()) {
+                if (t.sender) {
+                    out.add({t.sender},
+                            p2p_transfer_frame(chatproj::P2pTransferSignal::PEER_OFFLINE, id,
+                                               t.recipient_name, t.recipient_uid,
+                                               t.sender_name, t.sender_uid));
+                }
                 erase_p2p_transfer_locked(id);
                 continue;
             }

@@ -527,6 +527,9 @@ pub(crate) async fn sign_out_locally(reason: Option<&'static str>) {
         crate::presence::reset();
         crate::media::watched_streams_clear();
         crate::media::clip::recorder().clear_all();
+        crate::remote_input::set_udp_transport(None);
+        crate::api::annotations::set_p2p_udp_transport(None);
+        crate::api::annotations::set_community_transport(None);
         let voice = s.voice_engine.take();
         let video = s.video_engine.take();
         let audio = s.audio_stream_engine.take();

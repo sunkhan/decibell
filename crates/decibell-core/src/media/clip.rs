@@ -406,6 +406,9 @@ const ACTIVE_BIT_FOCUSED: u8 = 1 << 1;
 pub struct ClipRecorder {
     /// Lock-free focused watched stream key (decimal uid) read on every UDP video datagram.
     focused_key: ArcSwap<Option<String>>,
+    /// True while our own screen share is actively live; prevents stale in-flight encoder
+    /// frames from resurrecting `own_stream` after `stop_own_stream` / channel leave.
+    own_stream_live: AtomicBool,
     /// Lock-free bitmask of active stream buffers (`ACTIVE_BIT_OWN | ACTIVE_BIT_FOCUSED`).
     /// When `0`, voice audio taps return before calling `now_us()` or acquiring any lock.
     active_streams: AtomicU8,
@@ -419,6 +422,9 @@ pub struct ClipRecorder {
     // Lock order (whenever acquiring more than one):
     // settings -> own_stream -> focused_stream -> voice_peers -> recent_clips
     settings: Mutex<ClipSettings>,
+    /// Last focused watched-stream metadata so toggling clipping OFF -> ON mid-watch can
+    /// immediately re-create `focused_stream` with the right label and dimensions.
+    focused_meta: Mutex<Option<(String, i64, String, u32, u32)>>,
     own_stream: Mutex<Option<StreamBuffer>>,
     focused_stream: Mutex<Option<StreamBuffer>>,
     voice_peers: Mutex<HashMap<i64, VoicePeerBuffer>>,
@@ -451,12 +457,14 @@ impl ClipRecorder {
         let dur = default_settings.duration_secs;
         Self {
             focused_key: ArcSwap::from_pointee(None),
+            own_stream_live: AtomicBool::new(false),
             active_streams: AtomicU8::new(0),
             duration_secs: AtomicU32::new(dur),
             own_uid: AtomicI64::new(0),
             own_oldest_pts_us: AtomicI64::new(i64::MAX),
             focused_oldest_pts_us: AtomicI64::new(i64::MAX),
             settings: Mutex::new(default_settings),
+            focused_meta: Mutex::new(None),
             own_stream: Mutex::new(None),
             focused_stream: Mutex::new(None),
             voice_peers: Mutex::new(HashMap::new()),
@@ -504,6 +512,32 @@ impl ClipRecorder {
             *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.focused_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        } else if !was_enabled {
+            // Re-enabled while already streaming or watching: re-arm active stream buffers.
+            if self.own_stream_live.load(Ordering::Acquire) {
+                let uid = self.own_uid.load(Ordering::Relaxed);
+                let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+                if own.is_none() {
+                    *own = Some(StreamBuffer::new(
+                        uid.to_string(),
+                        uid,
+                        "Your Stream".into(),
+                        16,
+                        16,
+                    ));
+                }
+                self.set_active_bit(ACTIVE_BIT_OWN, true);
+            }
+            let meta = self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((k, suid, label, w, h)) = meta {
+                if self.focused_key.load().as_deref() == Some(k.as_str()) {
+                    let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                    if focused.is_none() {
+                        *focused = Some(StreamBuffer::new(k, suid, label, w.max(16), h.max(16)));
+                    }
+                    self.set_active_bit(ACTIVE_BIT_FOCUSED, true);
+                }
+            }
         } else if was_enabled && duration_changed {
             let dur = settings.duration_secs;
             {
@@ -530,23 +564,37 @@ impl ClipRecorder {
     /// Notify that our own screen share started (or updated dimensions).
     pub fn start_own_stream(&self, streamer_uid: i64, width: u32, height: u32) {
         self.own_uid.store(streamer_uid, Ordering::Relaxed);
+        self.own_stream_live.store(true, Ordering::Release);
         if !is_enabled() {
             return;
         }
         let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
-        *own = Some(StreamBuffer::new(
-            streamer_uid.to_string(),
-            streamer_uid,
-            "Your Stream".into(),
-            width,
-            height,
-        ));
-        self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+        match own.as_mut() {
+            Some(buf) if buf.streamer_uid == streamer_uid => {
+                // Preserve any Frame #0 IDR already buffered if the encoder started just
+                // before dimensions were confirmed; only update dimensions in place.
+                if width > 0 && height > 0 {
+                    buf.width = width;
+                    buf.height = height;
+                }
+            }
+            _ => {
+                *own = Some(StreamBuffer::new(
+                    streamer_uid.to_string(),
+                    streamer_uid,
+                    "Your Stream".into(),
+                    width.max(16),
+                    height.max(16),
+                ));
+                self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            }
+        }
         self.set_active_bit(ACTIVE_BIT_OWN, true);
     }
 
     /// Notify that our own screen share stopped; frees the own-stream ring buffer immediately.
     pub fn stop_own_stream(&self) {
+        self.own_stream_live.store(false, Ordering::Release);
         self.set_active_bit(ACTIVE_BIT_OWN, false);
         self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
         *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -565,19 +613,40 @@ impl ClipRecorder {
         width: u32,
         height: u32,
     ) {
+        {
+            let mut meta = self.focused_meta.lock().unwrap_or_else(|e| e.into_inner());
+            *meta = stream_key
+                .as_ref()
+                .map(|k| (k.clone(), streamer_uid, source_label.clone(), width, height));
+        }
         let current = self.focused_key.load();
         if current.as_deref() == stream_key.as_deref() {
-            // Update label/dimensions in place without dropping accumulated GOPs.
-            if stream_key.is_some() && is_enabled() {
-                let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(buf) = focused.as_mut() {
-                    if !source_label.is_empty() {
-                        buf.source_label = source_label;
+            // Update label/dimensions in place without dropping accumulated GOPs, and
+            // initialize the buffer if clipping was just re-enabled while watching.
+            if let Some(key) = stream_key {
+                if is_enabled() {
+                    let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                    match focused.as_mut() {
+                        Some(buf) => {
+                            if !source_label.is_empty() {
+                                buf.source_label = source_label;
+                            }
+                            if width > 0 && height > 0 {
+                                buf.width = width;
+                                buf.height = height;
+                            }
+                        }
+                        None => {
+                            *focused = Some(StreamBuffer::new(
+                                key,
+                                streamer_uid,
+                                source_label,
+                                width.max(16),
+                                height.max(16),
+                            ));
+                        }
                     }
-                    if width > 0 && height > 0 {
-                        buf.width = width;
-                        buf.height = height;
-                    }
+                    self.set_active_bit(ACTIVE_BIT_FOCUSED, true);
                 }
             }
             return;
@@ -601,7 +670,9 @@ impl ClipRecorder {
 
     /// Clear all active voice/stream buffers (called on voice leave / call end).
     pub fn clear_session(&self) {
+        self.own_stream_live.store(false, Ordering::Release);
         self.focused_key.store(Arc::new(None));
+        *self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.active_streams.store(0, Ordering::Relaxed);
         self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
         self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
@@ -614,9 +685,11 @@ impl ClipRecorder {
     /// Keeps `own_stream` only when the user is carrying their stream into the new channel.
     pub fn clear_channel_switch(&self, keep_own_stream: bool) {
         self.focused_key.store(Arc::new(None));
+        *self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_active_bit(ACTIVE_BIT_FOCUSED, false);
         self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
         if !keep_own_stream {
+            self.own_stream_live.store(false, Ordering::Release);
             self.set_active_bit(ACTIVE_BIT_OWN, false);
             self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
             *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -641,7 +714,7 @@ impl ClipRecorder {
         data: &[u8],
         description: Option<&[u8]>,
     ) {
-        if !is_enabled() {
+        if !is_enabled() || !self.own_stream_live.load(Ordering::Acquire) {
             return;
         }
         let Some(codec) = ClipVideoCodec::from_wire_byte(codec_byte) else {
@@ -651,7 +724,7 @@ impl ClipRecorder {
         let dur = self.duration_secs.load(Ordering::Relaxed);
         let own_uid = self.own_uid.load(Ordering::Relaxed);
         let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_enabled() {
+        if !is_enabled() || !self.own_stream_live.load(Ordering::Acquire) {
             return;
         }
         let buf = own.get_or_insert_with(|| {
@@ -1200,7 +1273,7 @@ impl ClipRecorder {
         let height = buf.height;
         drop(stream_guard);
 
-        let peers = self.voice_peers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peers = self.voice_peers.lock().unwrap_or_else(|e| e.into_inner());
         let mut voice_by_uid: BTreeMap<i64, Vec<BufferedOpusPacket>> = BTreeMap::new();
         let mut speakers = Vec::new();
         for (&uid, peer) in peers.iter() {
@@ -1239,6 +1312,9 @@ impl ClipRecorder {
             });
             voice_by_uid.insert(uid, pkts);
         }
+        // Periodically prune departed/silent peers that have fallen completely behind the buffer.
+        let prune_before = self.oldest_video_pts_lockfree(clip_end_us) - 10_000_000;
+        peers.retain(|_, p| p.last_seen_us >= prune_before);
         drop(peers);
 
         // Sort speakers: self first, then opted-in by uid, then opted-out.
@@ -1264,27 +1340,17 @@ impl ClipRecorder {
 
 /// Atomically move `tmp_path` into `dest_path`, retrying briefly on Windows sharing violations
 /// (e.g. while an embedded video player finishes releasing a handle to the overwritten clip).
+/// Never pre-deletes `dest_path`, so the original clip remains intact if replacement fails.
 fn replace_file_with_retry(tmp_path: &Path, dest_path: &Path) -> Result<(), String> {
     let mut last_err = None;
-    for attempt in 0..5u32 {
+    for attempt in 0..10u32 {
         match std::fs::rename(tmp_path, dest_path) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if dest_path.exists() {
-                    match std::fs::remove_file(dest_path) {
-                        Ok(()) => match std::fs::rename(tmp_path, dest_path) {
-                            Ok(()) => return Ok(()),
-                            Err(e2) => last_err = Some(e2),
-                        },
-                        Err(e_rm) => last_err = Some(e_rm),
-                    }
-                } else {
-                    last_err = Some(e);
-                }
-                let is_retryable = last_err
-                    .as_ref()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
-                if is_retryable && attempt < 4 {
+                let is_retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(e);
+                if is_retryable && attempt < 9 {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1412,6 +1478,7 @@ fn accumulate_opus_stream(
     for idx in order {
         let pkt = &packets[idx];
         let wall_offset = (pkt.pts_us * SAMPLE_RATE as i64) / 1_000_000;
+        let mut fec_slot_start: Option<i64> = None;
         let signed_start = match prev_end_signed {
             None => wall_offset,
             Some(prev_end) => match (prev_seq, pkt.seq) {
@@ -1425,6 +1492,10 @@ fn accumulate_opus_stream(
                     } else if (2..=4).contains(&seq_diff) {
                         let predicted = prev_end + (seq_diff as i64 - 1) * OPUS_FRAME_SAMPLES as i64;
                         if (wall_offset - predicted).abs() <= CONTIGUOUS_DRIFT_SAMPLES {
+                            if seq_diff == 2 {
+                                // Single missing 20 ms packet: recover via Opus in-band LBRR FEC.
+                                fec_slot_start = Some(prev_end);
+                            }
                             predicted
                         } else {
                             wall_offset.max(prev_end)
@@ -1443,7 +1514,7 @@ fn accumulate_opus_stream(
             },
         };
 
-        if signed_start >= total_frames as i64 {
+        if signed_start >= total_frames as i64 && fec_slot_start.is_none_or(|s| s >= total_frames as i64) {
             continue;
         }
 
@@ -1455,6 +1526,21 @@ fn accumulate_opus_stream(
                     Err(_) => return,
                 },
             };
+            if let Some(fec_start) = fec_slot_start {
+                if let Ok(samples_per_ch) = dec.decode_fec(&pkt.opus, &mut stereo_pcm) {
+                    let skip = if fec_start < 0 { (-fec_start) as usize } else { 0 };
+                    let dst_start = fec_start.max(0) as usize;
+                    if skip < samples_per_ch && dst_start < total_frames {
+                        let copy_frames = (samples_per_ch - skip).min(total_frames - dst_start);
+                        for i in 0..copy_frames {
+                            let src = (skip + i) * 2;
+                            let dst = (dst_start + i) * 2;
+                            out_stereo[dst] += stereo_pcm[src] as f32 / 32768.0;
+                            out_stereo[dst + 1] += stereo_pcm[src + 1] as f32 / 32768.0;
+                        }
+                    }
+                }
+            }
             match dec.decode(&pkt.opus, &mut stereo_pcm) {
                 Ok(samples_per_ch) => {
                     let skip = if signed_start < 0 { (-signed_start) as usize } else { 0 };
@@ -1480,6 +1566,21 @@ fn accumulate_opus_stream(
                     Err(_) => return,
                 },
             };
+            if let Some(fec_start) = fec_slot_start {
+                if let Ok(samples) = dec.decode_fec(&pkt.opus, &mut mono_pcm) {
+                    let skip = if fec_start < 0 { (-fec_start) as usize } else { 0 };
+                    let dst_start = fec_start.max(0) as usize;
+                    if skip < samples && dst_start < total_frames {
+                        let copy_frames = (samples - skip).min(total_frames - dst_start);
+                        for i in 0..copy_frames {
+                            let v = mono_pcm[skip + i] as f32 / 32768.0;
+                            let dst = (dst_start + i) * 2;
+                            out_stereo[dst] += v;
+                            out_stereo[dst + 1] += v;
+                        }
+                    }
+                }
+            }
             match dec.decode(&pkt.opus, &mut mono_pcm) {
                 Ok(samples) => {
                     let skip = if signed_start < 0 { (-signed_start) as usize } else { 0 };

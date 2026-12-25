@@ -97,58 +97,6 @@ impl PluginCallCrypto {
         }
         Some(plain)
     }
-
-    /// Seal a DM call annotation payload, domain-separated via `annotation_aad` from `PLUGIN_DATA`.
-    pub fn seal_annotation(
-        &self,
-        from_uid: i64,
-        stream_owner_uid: i64,
-        target_uid: i64,
-        seq: u64,
-        plaintext: &[u8],
-    ) -> Option<Vec<u8>> {
-        let counter = next_audio_counter();
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let aad = super::frame_crypto::annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let ct = self
-            .tx_cipher
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
-            .ok()?;
-        let mut out = Vec::with_capacity(8 + ct.len());
-        out.extend_from_slice(&counter.to_le_bytes());
-        out.extend_from_slice(&ct);
-        Some(out)
-    }
-
-    /// Open a sealed DM call annotation payload from the call peer.
-    pub fn open_annotation(
-        &self,
-        from_uid: i64,
-        stream_owner_uid: i64,
-        target_uid: i64,
-        seq: u64,
-        sealed: &[u8],
-    ) -> Option<Vec<u8>> {
-        if sealed.len() < PLUGIN_CALL_SEAL_OVERHEAD {
-            return None;
-        }
-        let counter = u64::from_le_bytes(sealed[0..8].try_into().ok()?);
-        if !self.rx_replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
-            return None;
-        }
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let aad = super::frame_crypto::annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
-        let plain = self
-            .rx_cipher
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad })
-            .ok()?;
-        if !self.rx_replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
-            return None;
-        }
-        Some(plain)
-    }
 }
 
 pub struct CallKeys {
@@ -341,14 +289,5 @@ mod tests {
         assert!(cb.open(10, 43, &flipped).is_none());
         // Cannot decrypt own sealed message with rx_key.
         assert!(ca.open(10, 43, &s2).is_none());
-
-        // Stream annotation sealing is domain-separated from plugin_data and rejects
-        // replay, wrong stream_owner_uid, and wrong target_uid.
-        let ann = ca.seal_annotation(10, 10, 20, 100, b"laser-point").unwrap();
-        assert!(cb.open(10, 100, &ann).is_none(), "domain separated from plugin_data");
-        assert!(cb.open_annotation(10, 99, 20, 100, &ann).is_none(), "wrong stream_owner");
-        assert!(cb.open_annotation(10, 10, 21, 100, &ann).is_none(), "wrong target");
-        assert_eq!(cb.open_annotation(10, 10, 20, 100, &ann).unwrap(), b"laser-point");
-        assert!(cb.open_annotation(10, 10, 20, 100, &ann).is_none(), "replay rejected");
     }
 }

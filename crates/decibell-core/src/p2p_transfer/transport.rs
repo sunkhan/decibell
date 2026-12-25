@@ -188,26 +188,6 @@ impl AckPacket {
         }
         self.sack.iter().any(|&w| w != 0)
     }
-
-    #[inline]
-    fn sack_has(&self, offset_from_cum_plus_one: usize) -> bool {
-        if offset_from_cum_plus_one < LEGACY_SACK_BITS
-            && ((self.sack[offset_from_cum_plus_one / 64] >> (offset_from_cum_plus_one % 64)) & 1
-                == 1)
-        {
-            return true;
-        }
-        if self.has_ext && self.sack_range_count > 0 {
-            let off = offset_from_cum_plus_one as u32;
-            for &(start, len) in &self.sack_ranges[..self.sack_range_count] {
-                let s = start as u32;
-                if off >= s && off < s + (len as u32) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 pub fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
@@ -341,6 +321,8 @@ struct InFlight {
 /// pacing precision without raising process-wide timer interrupts (`timeBeginPeriod`).
 #[cfg(target_os = "windows")]
 struct HighResWait {
+    /// Holds the `MediaSocket` alive so `sock_raw` cannot be closed before `Drop` runs `WSAEventSelect`.
+    _sock: Arc<MediaSocket>,
     sock_raw: windows::Win32::Networking::WinSock::SOCKET,
     sock_event: windows::Win32::Networking::WinSock::WSAEVENT,
     timer: windows::Win32::Foundation::HANDLE,
@@ -348,7 +330,7 @@ struct HighResWait {
 
 #[cfg(target_os = "windows")]
 impl HighResWait {
-    fn new(sock: &MediaSocket) -> Option<Self> {
+    fn new(sock: &Arc<MediaSocket>) -> Option<Self> {
         use std::os::windows::io::AsRawSocket;
         use windows::Win32::Networking::WinSock::{
             WSACloseEvent, WSACreateEvent, WSAEventSelect, FD_READ, SOCKET,
@@ -383,7 +365,7 @@ impl HighResWait {
                 return None;
             }
         };
-        Some(Self { sock_raw, sock_event, timer })
+        Some(Self { _sock: Arc::clone(sock), sock_raw, sock_event, timer })
     }
 
     fn wait_socket(&self, dur: Duration) {
@@ -449,7 +431,7 @@ struct HighResWait {
 
 #[cfg(not(target_os = "windows"))]
 impl HighResWait {
-    fn new(_sock: &MediaSocket) -> Option<Self> {
+    fn new(_sock: &Arc<MediaSocket>) -> Option<Self> {
         Some(Self { waker: Waker::new().ok()? })
     }
 
@@ -498,6 +480,20 @@ fn sleep_paced(waiter: Option<&HighResWait>, dur: Duration) {
         w.sleep(clamped);
     } else {
         std::thread::sleep(clamped);
+    }
+}
+
+#[inline]
+fn record_acked_tx_in(top3: &mut [u64; 3], tx_num: u64) {
+    if tx_num > top3[0] {
+        top3[2] = top3[1];
+        top3[1] = top3[0];
+        top3[0] = tx_num;
+    } else if tx_num > top3[1] && tx_num != top3[0] {
+        top3[2] = top3[1];
+        top3[1] = tx_num;
+    } else if tx_num > top3[2] && tx_num != top3[0] && tx_num != top3[1] {
+        top3[2] = tx_num;
     }
 }
 
@@ -588,19 +584,14 @@ impl ReliableSender {
 
     #[inline]
     fn record_acked_tx(&mut self, tx_num: u64) {
-        if tx_num > self.top3_acked_tx[0] {
-            self.top3_acked_tx[2] = self.top3_acked_tx[1];
-            self.top3_acked_tx[1] = self.top3_acked_tx[0];
-            self.top3_acked_tx[0] = tx_num;
-        } else if tx_num > self.top3_acked_tx[1] && tx_num != self.top3_acked_tx[0] {
-            self.top3_acked_tx[2] = self.top3_acked_tx[1];
-            self.top3_acked_tx[1] = tx_num;
-        } else if tx_num > self.top3_acked_tx[2]
-            && tx_num != self.top3_acked_tx[0]
-            && tx_num != self.top3_acked_tx[1]
-        {
-            self.top3_acked_tx[2] = tx_num;
-        }
+        record_acked_tx_in(&mut self.top3_acked_tx, tx_num);
+    }
+
+    /// Time since the peer last sent any authenticated packet, including PING
+    /// keepalives reflected internally by `MediaSocket::recv`.
+    #[inline]
+    fn peer_silence(&self) -> Duration {
+        self.last_rx.elapsed().min(self.sock.last_rx_age())
     }
 
     #[inline]
@@ -621,9 +612,12 @@ impl ReliableSender {
         }
     }
 
-    /// Wait for the receiver's initial `CTRL_HELLO_RESUME` (up to `timeout`).
+    /// Wait for the receiver's initial `CTRL_HELLO_RESUME`.
+    /// `timeout` acts as a peer-silence timeout (refreshed by PING keepalives while
+    /// the receiver hashes a multi-GB `.part` prefix), bounded by an overall ceiling.
     pub fn wait_for_ctrl(&mut self, expected_kind: u8, timeout: Duration) -> Result<CtrlMessage, TransportError> {
-        let deadline = Instant::now() + timeout;
+        const CTRL_WALL_CEILING: Duration = Duration::from_secs(600);
+        let wall_deadline = Instant::now() + CTRL_WALL_CEILING;
         loop {
             if let Some(pos) = self.pending_ctrl.iter().position(|c| c.kind == expected_kind) {
                 return Ok(self.pending_ctrl.remove(pos).unwrap());
@@ -631,12 +625,16 @@ impl ReliableSender {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(TransportError::Stopped);
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(TransportError::Timeout);
-            }
             if !self.drain_incoming()? {
-                wait_socket(&self.sock, self.waiter.as_ref(), deadline.saturating_duration_since(now));
+                let silence = self.peer_silence();
+                let now = Instant::now();
+                if silence > timeout || now >= wall_deadline {
+                    return Err(TransportError::Timeout);
+                }
+                let rem = timeout
+                    .saturating_sub(silence)
+                    .min(wall_deadline.saturating_duration_since(now));
+                wait_socket(&self.sock, self.waiter.as_ref(), rem);
                 self.drain_incoming()?;
             }
             self.maybe_keepalive();
@@ -705,7 +703,7 @@ impl ReliableSender {
             let got = self.drain_incoming()?;
             on_progress(self.bytes_acked);
             self.check_timeouts();
-            if self.last_rx.elapsed() > PEER_SILENCE_TIMEOUT {
+            if self.peer_silence() > PEER_SILENCE_TIMEOUT {
                 return Err(TransportError::Timeout);
             }
             if let Some(delay) = self.drive_retransmits()? {
@@ -720,8 +718,8 @@ impl ReliableSender {
         }
         on_progress(self.bytes_acked);
         // Wait for receiver's BATCH_COMPLETE confirmation (SHA-256 verified + renamed).
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
+        let wall_deadline = Instant::now() + Duration::from_secs(120);
+        loop {
             if self.pending_ctrl.iter().any(|c| c.kind == CTRL_BATCH_COMPLETE) {
                 return Ok(());
             }
@@ -729,12 +727,18 @@ impl ReliableSender {
                 return Err(TransportError::Stopped);
             }
             if !self.drain_incoming()? {
-                let rem = deadline.saturating_duration_since(Instant::now());
+                let silence = self.peer_silence();
+                let now = Instant::now();
+                if silence > PEER_SILENCE_TIMEOUT || now >= wall_deadline {
+                    return Err(TransportError::Timeout);
+                }
+                let rem = PEER_SILENCE_TIMEOUT
+                    .saturating_sub(silence)
+                    .min(wall_deadline.saturating_duration_since(now));
                 wait_socket(&self.sock, self.waiter.as_ref(), rem);
             }
             self.maybe_keepalive();
         }
-        Err(TransportError::Timeout)
     }
 
     fn effective_window(&self) -> usize {
@@ -772,10 +776,11 @@ impl ReliableSender {
             let burst = (cap * 0.05).clamp((4 * SEND_CHUNK_SIZE) as f64, 32.0 * 1024.0);
             (cap, burst)
         } else {
-            // Allow larger bursts on sub-2ms LAN/loopback; keep tight 4-packet
-            // bursts on WAN links to avoid overflowing home router queues.
-            let burst_pkts = if rtt_s < 0.002 { 16 } else { 4 };
-            (cwnd_bps, (burst_pkts * SEND_CHUNK_SIZE) as f64)
+            // Scale burst to ~2 ms of the pacing rate (clamped 4..64 packets) so
+            // 0.5-1 ms OS timer wakes never discard earned pacing tokens on fast WAN/LAN.
+            let burst = (cwnd_bps * 0.002)
+                .clamp((4 * SEND_CHUNK_SIZE) as f64, (64 * SEND_CHUNK_SIZE) as f64);
+            (cwnd_bps, burst)
         }
     }
 
@@ -887,7 +892,7 @@ impl ReliableSender {
             let got = self.drain_incoming()?;
             on_progress(self.bytes_acked);
             self.check_timeouts();
-            if self.last_rx.elapsed() > PEER_SILENCE_TIMEOUT {
+            if self.peer_silence() > PEER_SILENCE_TIMEOUT {
                 return Err(TransportError::Timeout);
             }
             // Priority 1: drain any queued retransmissions (paced).
@@ -1061,67 +1066,41 @@ impl ReliableSender {
                             if info.is_payload {
                                 self.bytes_acked += info.payload_len as u64;
                             }
-                            let tx = info.tx_num;
-                            let sent_at = info.sent_at;
-                            let retx = info.retransmitted;
-                            // Update RTT & top3_acked_tx outside mutable borrow? We can collect or update via locals.
-                            if !retx {
-                                rtt_sample = Some(now.duration_since(sent_at));
+                            if !info.retransmitted {
+                                rtt_sample = Some(now.duration_since(info.sent_at));
                             }
-                            if tx > self.top3_acked_tx[0] {
-                                self.top3_acked_tx[2] = self.top3_acked_tx[1];
-                                self.top3_acked_tx[1] = self.top3_acked_tx[0];
-                                self.top3_acked_tx[0] = tx;
-                            } else if tx > self.top3_acked_tx[1] && tx != self.top3_acked_tx[0] {
-                                self.top3_acked_tx[2] = self.top3_acked_tx[1];
-                                self.top3_acked_tx[1] = tx;
-                            } else if tx > self.top3_acked_tx[2]
-                                && tx != self.top3_acked_tx[0]
-                                && tx != self.top3_acked_tx[1]
-                            {
-                                self.top3_acked_tx[2] = tx;
-                            }
+                            record_acked_tx_in(&mut self.top3_acked_tx, info.tx_num);
                         }
                         self.highest_sacked_seq =
                             Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
                     }
                 }
-            } else {
-                for (&seq, info) in self.unacked.iter_mut() {
-                    if seq > ack.cum_ack {
-                        let off = (seq - ack.cum_ack - 1) as usize;
-                        if ack.sack_has(off) {
-                            if !info.sacked {
-                                if !info.lost {
-                                    self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
-                                }
-                                info.sacked = true;
-                                info.lost = false;
-                                newly_acked += 1;
-                                if info.is_payload {
-                                    self.bytes_acked += info.payload_len as u64;
-                                }
-                                let tx = info.tx_num;
-                                if !info.retransmitted {
-                                    rtt_sample = Some(now.duration_since(info.sent_at));
-                                }
-                                if tx > self.top3_acked_tx[0] {
-                                    self.top3_acked_tx[2] = self.top3_acked_tx[1];
-                                    self.top3_acked_tx[1] = self.top3_acked_tx[0];
-                                    self.top3_acked_tx[0] = tx;
-                                } else if tx > self.top3_acked_tx[1] && tx != self.top3_acked_tx[0] {
-                                    self.top3_acked_tx[2] = self.top3_acked_tx[1];
-                                    self.top3_acked_tx[1] = tx;
-                                } else if tx > self.top3_acked_tx[2]
-                                    && tx != self.top3_acked_tx[0]
-                                    && tx != self.top3_acked_tx[1]
-                                {
-                                    self.top3_acked_tx[2] = tx;
-                                }
+            }
+            // Also scan the legacy 512-bit bitmap when extended ranges were absent or full
+            // (extreme fragmentation can saturate 32 ranges while still fitting in the bitmap).
+            if !ack.has_ext || ack.sack_range_count == 0 || ack.sack_range_count == MAX_SACK_RANGES {
+                let lo = ack.cum_ack.saturating_add(1);
+                let hi = lo.saturating_add(LEGACY_SACK_BITS as u64);
+                for (&seq, info) in self.unacked.range_mut(lo..hi) {
+                    let off = (seq - lo) as usize;
+                    if (ack.sack[off / 64] >> (off % 64)) & 1 == 1 {
+                        if !info.sacked {
+                            if !info.lost {
+                                self.inflight_unsacked = self.inflight_unsacked.saturating_sub(1);
                             }
-                            self.highest_sacked_seq =
-                                Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
+                            info.sacked = true;
+                            info.lost = false;
+                            newly_acked += 1;
+                            if info.is_payload {
+                                self.bytes_acked += info.payload_len as u64;
+                            }
+                            if !info.retransmitted {
+                                rtt_sample = Some(now.duration_since(info.sent_at));
+                            }
+                            record_acked_tx_in(&mut self.top3_acked_tx, info.tx_num);
                         }
+                        self.highest_sacked_seq =
+                            Some(self.highest_sacked_seq.map_or(seq, |h| h.max(seq)));
                     }
                 }
             }
@@ -1241,6 +1220,11 @@ impl ReliableSender {
         }
 
         // Second: Probe Timeout (PTO) for tail loss or complete flight loss.
+        // Skip PTO retransmits / cwnd collapse while receiver advertises a zero window
+        // (e.g. download rate cap); `maybe_zero_window_probe` handles window reopening.
+        if self.rwnd_pkts == 0 {
+            return;
+        }
         let pto = self.current_pto();
         let max_probe = if self.pto_backoff == 0 {
             2
@@ -1337,6 +1321,11 @@ impl ReliableReceiver {
         }
     }
 
+    #[inline]
+    fn peer_silence(&self) -> Duration {
+        self.last_rx.elapsed().min(self.sock.last_rx_age())
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -1357,14 +1346,65 @@ impl ReliableReceiver {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(TransportError::Stopped);
             }
-            if self.last_rx.elapsed() > PEER_SILENCE_TIMEOUT {
-                return Err(TransportError::Timeout);
-            }
             if last_send.elapsed() >= Duration::from_millis(120) {
                 self.send_ctrl(hello);
                 last_send = Instant::now();
             }
             self.pump_once()?;
+            if self.next_expected == 0
+                && self.reorder.is_empty()
+                && self.peer_silence() > PEER_SILENCE_TIMEOUT
+            {
+                return Err(TransportError::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drain control packets and reflect PINGs while `ready_bytes` is at cap (e.g. under a
+    /// download rate cap), dropping excess out-of-window `DATA` so `CTRL_PAUSE`/`CTRL_ABORT`
+    /// and window probes are honored immediately without unbounded memory growth.
+    fn drain_ctrl_while_full(&mut self) -> Result<(), TransportError> {
+        let mut rx_buf = std::mem::take(&mut self.recv_buf);
+        let mut need_ack = false;
+        let res = (|| -> Result<(), TransportError> {
+            for _ in 0..32 {
+                match self.sock.recv(&mut rx_buf) {
+                    Ok(n) if n > 0 => {
+                        self.recv_errors.ok();
+                        self.last_rx = Instant::now();
+                        if rx_buf[0] == PKT_CTRL {
+                            if let Some(ctrl) = decode_ctrl(&rx_buf[..n]) {
+                                if ctrl.kind == CTRL_PAUSE {
+                                    return Err(TransportError::PausedByPeer);
+                                }
+                                if ctrl.kind == CTRL_ABORT {
+                                    let reason = String::from_utf8_lossy(&ctrl.extra).into_owned();
+                                    return Err(TransportError::PeerAborted(reason));
+                                }
+                                if ctrl.kind == CTRL_WINDOW_PROBE {
+                                    need_ack = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(e) if udp_recv::is_idle(&e) => {
+                        self.recv_errors.ok();
+                        break;
+                    }
+                    Err(e) => {
+                        self.recv_errors.handle(&e);
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.recv_buf = rx_buf;
+        res?;
+        if need_ack || self.last_ack.elapsed() >= Duration::from_millis(50) {
+            self.flush_ack();
         }
         Ok(())
     }
@@ -1383,12 +1423,9 @@ impl ReliableReceiver {
                             return Err(TransportError::Stopped);
                         }
                         if self.ready_bytes.len() >= READY_BYTES_CAP {
-                            // Buffer is full: sleep for `delay` directly instead of calling
-                            // `wait_socket` (which returns immediately when UDP datagrams are
-                            // queued, causing a 100% CPU spin & unbounded OOM).
-                            if self.last_ack.elapsed() >= Duration::from_millis(50) {
-                                self.flush_ack();
-                            }
+                            // Buffer is full: drain CTRL/PINGs (dropping excess DATA) so
+                            // pause/abort and window probes stay responsive, then sleep directly.
+                            self.drain_ctrl_while_full()?;
                             self.maybe_keepalive();
                             sleep_paced(self.waiter.as_ref(), delay);
                         } else {
@@ -1422,15 +1459,16 @@ impl ReliableReceiver {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(TransportError::Stopped);
             }
-            if self.last_rx.elapsed() > PEER_SILENCE_TIMEOUT {
+            self.pump_once()?;
+            if self.ready_bytes.is_empty() && self.peer_silence() > PEER_SILENCE_TIMEOUT {
                 return Err(TransportError::Timeout);
             }
-            self.pump_once()?;
         }
         Ok(())
     }
 
-    /// Send final `BATCH_COMPLETE` confirmation bursts so sender finishes cleanly.
+    /// Send final `BATCH_COMPLETE` confirmation bursts spread across ~300 ms so
+    /// burst packet loss on WAN links doesn't drop every copy.
     pub fn send_batch_complete(&mut self) {
         let msg = CtrlMessage {
             kind: CTRL_BATCH_COMPLETE,
@@ -1438,10 +1476,15 @@ impl ReliableReceiver {
             arg1: 0,
             extra: Vec::new(),
         };
-        for _ in 0..4 {
+        for &wait_ms in &[0u64, 20, 60, 100, 120] {
+            if wait_ms > 0 {
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
             self.send_ack();
             self.send_ctrl(&msg);
-            std::thread::sleep(Duration::from_millis(15));
         }
     }
 

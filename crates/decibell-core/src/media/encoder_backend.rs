@@ -327,6 +327,11 @@ pub struct ProbeReport {
     /// `skipped` so 4:4:4 failures never poison 4:2:0 HEVC.
     #[serde(default)]
     pub skipped_444: Vec<Skipped>,
+    /// Preserved hardware HEVC 4:4:4 owner `(backend, vendor_id, label)` so
+    /// hybrid-GPU primary 4:2:0 failover (`mark_failed` -> `mark_working`) does
+    /// not wipe Crisp 4:4:4 metadata.
+    #[serde(default)]
+    pub chroma_444_owner: Option<(Backend, u32, String)>,
 }
 
 /// What one test encode said.
@@ -632,6 +637,14 @@ impl ProbeReport {
     /// drop the cap that promised it.
     pub fn mark_failed(&mut self, candidate: Candidate, adapters: &[Adapter], codec: CodecKind, reason: &str) {
         let vendor_id = vendor_of(candidate, adapters);
+        if codec == CodecKind::H265
+            && self
+                .chroma_444_owner
+                .as_ref()
+                .is_some_and(|(b, v, _)| *b == candidate.backend && *v == vendor_id)
+        {
+            self.chroma_444_owner = None;
+        }
         self.caps.retain(|c| !(c.codec == codec && c.backend == candidate.backend && c.vendor_id == vendor_id));
         if !self.skipped.iter().any(|s| s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == codec) {
             self.skipped.push(Skipped { codec, backend: candidate.backend, vendor_id, reason: reason.to_string() });
@@ -643,6 +656,13 @@ impl ProbeReport {
     pub fn mark_failed_444(&mut self, candidate: Candidate, adapters: &[Adapter], reason: &str) {
         let vendor_id = vendor_of(candidate, adapters);
         let label = backend_label(candidate.backend, vendor_id);
+        if self
+            .chroma_444_owner
+            .as_ref()
+            .is_some_and(|(b, v, _)| *b == candidate.backend && *v == vendor_id)
+        {
+            self.chroma_444_owner = None;
+        }
         if !self.skipped_444.iter().any(|s| {
             s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265
         }) {
@@ -671,6 +691,7 @@ impl ProbeReport {
     pub fn mark_working_444(&mut self, candidate: Candidate, adapters: &[Adapter]) {
         let vendor_id = vendor_of(candidate, adapters);
         let label = backend_label(candidate.backend, vendor_id);
+        self.chroma_444_owner = Some((candidate.backend, vendor_id, label.clone()));
         self.skipped_444.retain(|s| {
             !(s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == CodecKind::H265)
         });
@@ -703,7 +724,13 @@ impl ProbeReport {
                 self.caps
                     .iter()
                     .find(|c| c.codec == CodecKind::H265 && c.hardware)
-                    .map(|c| (c.chroma_444, c.chroma_444_label.clone()))
+                    .filter(|c| c.chroma_444)
+                    .map(|c| (true, c.chroma_444_label.clone()))
+                    .or_else(|| {
+                        self.chroma_444_owner
+                            .as_ref()
+                            .map(|(_, _, label)| (true, Some(label.clone())))
+                    })
             })
             .flatten();
         let cap = if candidate.backend == Backend::Software {
@@ -747,7 +774,7 @@ impl ProbeReport {
 /// the forced backend, and the build (crate version + which encoders the
 /// linked FFmpeg has). Any change re-probes.
 pub fn fingerprint(os: Os, adapters: &[Adapter], forced: Option<Backend>, build: &str) -> String {
-    let mut s = format!("v2|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
+    let mut s = format!("v3|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
     for a in adapters {
         s.push_str(&format!(
             "|{:04x}:{:04x}:{}:{}:{}",

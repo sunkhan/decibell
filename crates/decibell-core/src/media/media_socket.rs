@@ -120,7 +120,7 @@ impl ReplayWindow {
         self.bits[i / 64] |= 1u64 << (i % 64);
     }
 
-    /// Shift the whole 4096-bit map towards older indices by `n`.
+    /// Shift the whole 4096-bit map towards older indices by `n` in place.
     fn shift_up(&mut self, n: u64) {
         if n >= REPLAY_WINDOW {
             self.bits = [0; REPLAY_WORDS];
@@ -129,19 +129,18 @@ impl ReplayWindow {
         let n = n as usize;
         let ws = n / 64;
         let bs = n % 64;
-        let mut out = [0u64; REPLAY_WORDS];
-        for w in (0..REPLAY_WORDS).rev() {
-            if w < ws {
-                break;
-            }
+        if ws == 0 && bs == 0 {
+            return;
+        }
+        for w in (ws..REPLAY_WORDS).rev() {
             let src = w - ws;
             let mut v = self.bits[src] << bs;
             if bs > 0 && src >= 1 {
                 v |= self.bits[src - 1] >> (64 - bs);
             }
-            out[w] = v;
+            self.bits[w] = v;
         }
-        self.bits = out;
+        self.bits[..ws].fill(0);
     }
 
     /// Accept (and record) `ctr`, or reject a replay / too-old counter.

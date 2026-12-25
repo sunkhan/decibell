@@ -335,11 +335,17 @@ pub fn validate_remote_manifest(
         if !seen_lower.insert(lower.clone()) {
             return Err("Duplicate relative path in manifest".into());
         }
-        // Reject file/directory prefix conflicts (e.g. file "a" and "a/b").
+        // Reject file/directory prefix conflicts (e.g. file "a" and "a/b") and
+        // directory names colliding with a file's `.part` sidecar (e.g. file "a" and dir "a.part").
         let mut cursor = lower.as_str();
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             if file_paths.contains(parent) {
                 return Err("Manifest path conflicts with file ancestor".into());
+            }
+            if let Some(stem) = parent.strip_suffix(".part") {
+                if file_paths.contains(stem) {
+                    return Err("Manifest directory collides with .part sidecar".into());
+                }
             }
             dir_paths.insert(parent.to_string());
             cursor = parent;
@@ -352,6 +358,11 @@ pub fn validate_remote_manifest(
             if file_paths.contains(&lower) {
                 return Err("Manifest directory conflicts with file path".into());
             }
+            if let Some(stem) = lower.strip_suffix(".part") {
+                if file_paths.contains(stem) {
+                    return Err("Manifest directory collides with .part sidecar".into());
+                }
+            }
             dir_paths.insert(lower);
         } else {
             if dir_paths.contains(&lower) {
@@ -362,8 +373,11 @@ pub fn validate_remote_manifest(
                 if file_paths.contains(stem) {
                     return Err("Manifest file collides with .part sidecar".into());
                 }
-            } else if file_paths.contains(&format!("{lower}.part")) {
-                return Err("Manifest file collides with .part sidecar".into());
+            } else {
+                let part_name = format!("{lower}.part");
+                if file_paths.contains(&part_name) || dir_paths.contains(&part_name) {
+                    return Err("Manifest file collides with .part sidecar".into());
+                }
             }
             file_paths.insert(lower);
             actual_files = actual_files.saturating_add(1);
@@ -391,10 +405,25 @@ pub fn validate_remote_manifest(
 
 /// Reserve a non-colliding path inside `dir` for a file or folder named `raw_name`.
 pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf {
+    unique_dest_path_avoiding(dir, raw_name, is_folder, &HashSet::new())
+}
+
+/// Reserve a non-colliding path inside `dir` that neither exists on disk nor matches
+/// any already-reserved active transfer destination in `reserved_lower`.
+pub fn unique_dest_path_avoiding(
+    dir: &Path,
+    raw_name: &str,
+    is_folder: bool,
+    reserved_lower: &HashSet<String>,
+) -> PathBuf {
+    let is_taken = |p: &Path| {
+        p.exists()
+            || with_part(p).exists()
+            || reserved_lower.contains(&p.to_string_lossy().to_ascii_lowercase())
+    };
     let clean = sanitize_segment(raw_name);
     let candidate = dir.join(&clean);
-    let part = with_part(&candidate);
-    if !candidate.exists() && !part.exists() {
+    if !is_taken(&candidate) {
         return candidate;
     }
     let (stem, ext) = if is_folder {
@@ -411,7 +440,7 @@ pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf 
             None => format!("{stem} ({n})"),
         };
         let p = dir.join(&name);
-        if !p.exists() && !with_part(&p).exists() {
+        if !is_taken(&p) {
             return p;
         }
     }

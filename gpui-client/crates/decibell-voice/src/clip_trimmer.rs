@@ -12,6 +12,8 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use decibell_attachments::upload::UploadSource;
@@ -134,9 +136,14 @@ pub struct ClipTrimmerOverlay {
     preview_audio: Option<Player>,
     preview_wav_path: Option<PathBuf>,
     preview_mix_dirty: bool,
+    preview_mix_all_muted: bool,
     preview_mix_rendering: bool,
-    preview_mix_gen: u64,
-    _preview_mix_task: Option<Task<()>>,
+    /// Shared generation counter checked by detached WAV renders so superseded/closed
+    /// renders always clean up their temporary WAV file immediately.
+    latest_preview_gen: Arc<AtomicU64>,
+    /// Incremented on close / clip switch so detached `run_export` tasks never mutate a
+    /// closed or different clip modal.
+    export_gen: u64,
 
     // Trim & transport state (ms)
     start_ms: u64,
@@ -195,9 +202,10 @@ impl ClipTrimmerOverlay {
             preview_audio: None,
             preview_wav_path: None,
             preview_mix_dirty: false,
+            preview_mix_all_muted: false,
             preview_mix_rendering: false,
-            preview_mix_gen: 0,
-            _preview_mix_task: None,
+            latest_preview_gen: Arc::new(AtomicU64::new(0)),
+            export_gen: 0,
             start_ms: 0,
             end_ms: 0,
             playhead_ms: 0,
@@ -263,6 +271,7 @@ impl ClipTrimmerOverlay {
         self.include_voice = info.include_voice_default;
         self.muted_speakers.clear();
         self.preview_mix_dirty = false;
+        self.preview_mix_all_muted = false;
         self.preview_mix_rendering = false;
         self.export_tracks = model.settings.read(cx).get().clips.export_tracks;
         self.refresh_share_channels(cx);
@@ -284,14 +293,44 @@ impl ClipTrimmerOverlay {
             .update(cx, |v, cx| v.set(playhead_ms, duration_ms, cx));
     }
 
+    fn remove_file_with_retry_bg(path: PathBuf, cx: &App) {
+        cx.background_executor()
+            .spawn(async move {
+                for attempt in 0..5u32 {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) if attempt < 4 => {
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn teardown_players(&mut self) {
+        self.export_gen = self.export_gen.wrapping_add(1);
+        self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
         self._player_wake = None;
         self._playhead_poll = None;
-        self._preview_mix_task = None;
         self.player = None;
         self.preview_audio = None;
+        self.preview_mix_all_muted = false;
         if let Some(wav) = self.preview_wav_path.take() {
-            let _ = std::fs::remove_file(wav);
+            if std::fs::remove_file(&wav).is_err() {
+                let _ = std::thread::Builder::new()
+                    .name("clip-wav-rm".into())
+                    .spawn(move || {
+                        for _ in 0..5 {
+                            std::thread::sleep(Duration::from_millis(40));
+                            if std::fs::remove_file(&wav).is_ok() {
+                                break;
+                            }
+                        }
+                    });
+            }
         }
     }
 
@@ -329,6 +368,21 @@ impl ClipTrimmerOverlay {
         self._player_wake = Some(cx.spawn(async move |this, cx| {
             while rx.next().await.is_some() {
                 let _ = this.update(cx, |this, cx| {
+                    // When the underlying media player reaches natural EOF (e.g. end_ms == duration_ms
+                    // and Loop: On), restart cleanly from start_ms.
+                    let ended = this
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.status().phase, Phase::Ended));
+                    if ended && this.loop_range && this.end_ms > this.start_ms && this.dragging.is_none() {
+                        this.seek_all(this.start_ms, cx);
+                        if let Some(p) = this.player.as_ref() {
+                            p.play();
+                        }
+                        if let Some(a) = this.preview_audio.as_ref() {
+                            a.play();
+                        }
+                    }
                     this.sync_playhead_poll(cx);
                     cx.notify();
                 });
@@ -345,11 +399,13 @@ impl ClipTrimmerOverlay {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let keep = this
                         .update(cx, |this, cx| {
-                            let Some((pos_ms, playing)) = this
-                                .player
-                                .as_ref()
-                                .map(|p| ((p.position().max(0) as u64) / 1000, p.is_playing()))
-                            else {
+                            let Some((pos_ms, playing, ended)) = this.player.as_ref().map(|p| {
+                                (
+                                    (p.position().max(0) as u64) / 1000,
+                                    p.is_playing(),
+                                    matches!(p.status().phase, Phase::Ended),
+                                )
+                            }) else {
                                 return false;
                             };
                             let dur_ms = this.clip.as_ref().map_or(1, |c| c.duration_ms);
@@ -358,9 +414,20 @@ impl ClipTrimmerOverlay {
                                 this.sync_playhead_views(pos_ms, dur_ms, cx);
                             }
                             let mut state_changed = false;
-                            if playing && pos_ms >= this.end_ms && this.end_ms > this.start_ms {
+                            if (playing && pos_ms >= this.end_ms || ended)
+                                && this.end_ms > this.start_ms
+                                && this.dragging.is_none()
+                            {
                                 if this.loop_range {
                                     this.seek_all(this.start_ms, cx);
+                                    if ended {
+                                        if let Some(p) = this.player.as_ref() {
+                                            p.play();
+                                        }
+                                        if let Some(a) = this.preview_audio.as_ref() {
+                                            a.play();
+                                        }
+                                    }
                                 } else {
                                     if let Some(p) = this.player.as_ref() {
                                         p.pause();
@@ -436,8 +503,12 @@ impl ClipTrimmerOverlay {
     fn apply_audio_routing(&self) {
         let using_custom = self.preview_audio.is_some();
         if let Some(p) = self.player.as_ref() {
-            // Mute the video file's original audio whenever the custom preview WAV is active.
-            p.set_volume(self.volume, self.preview_muted || using_custom);
+            // Mute the video file's original audio whenever a custom preview WAV is active
+            // or all audio sources are muted in the mixer.
+            p.set_volume(
+                self.volume,
+                self.preview_muted || using_custom || self.preview_mix_all_muted,
+            );
         }
         if let Some(a) = self.preview_audio.as_ref() {
             a.set_volume(self.volume, self.preview_muted);
@@ -449,15 +520,58 @@ impl ClipTrimmerOverlay {
     fn rebuild_custom_audio_preview(&mut self, cx: &mut Context<Self>) {
         let Some(clip) = self.clip.as_ref() else { return };
         let clip_id = clip.clip_id;
-        let include_stream = self.include_stream_audio;
+        let include_stream = self.include_stream_audio && clip.has_stream_audio;
+        let has_unmuted_voice = self.include_voice
+            && clip
+                .speakers
+                .iter()
+                .any(|s| !s.opted_out && !self.muted_speakers.contains(&s.uid));
+
+        // Fast path 1: all audio sources muted — silence player directly, no WAV needed.
+        if !include_stream && !has_unmuted_voice {
+            self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
+            self.preview_audio = None;
+            if let Some(old) = self.preview_wav_path.take() {
+                Self::remove_file_with_retry_bg(old, cx);
+            }
+            self.preview_mix_dirty = true;
+            self.preview_mix_all_muted = true;
+            self.preview_mix_rendering = false;
+            self.apply_audio_routing();
+            cx.notify();
+            return;
+        }
+
+        // Fast path 2: mixer matches the MP4's native single/triple track 1 mix — use native audio!
+        let matches_native = clip.export_tracks != ClipExportTracks::Dual
+            && include_stream == clip.has_stream_audio
+            && self.include_voice == clip.include_voice_default
+            && self.muted_speakers.is_empty();
+        if matches_native {
+            self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
+            self.preview_audio = None;
+            if let Some(old) = self.preview_wav_path.take() {
+                Self::remove_file_with_retry_bg(old, cx);
+            }
+            self.preview_mix_dirty = false;
+            self.preview_mix_all_muted = false;
+            self.preview_mix_rendering = false;
+            self.apply_audio_routing();
+            cx.notify();
+            return;
+        }
+
         let include_voice = self.include_voice;
         let muted: Vec<i64> = self.muted_speakers.iter().copied().collect();
         self.preview_mix_dirty = true;
+        self.preview_mix_all_muted = false;
         self.preview_mix_rendering = true;
-        self.preview_mix_gen = self.preview_mix_gen.wrapping_add(1);
-        let mix_gen = self.preview_mix_gen;
+        let mix_gen = self.latest_preview_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_gen = Arc::clone(&self.latest_preview_gen);
 
-        self._preview_mix_task = Some(cx.spawn(async move |this, cx| {
+        // Detach so superseded or closed-modal renders ALWAYS clean up their generated WAV
+        // instead of leaking temp files when a Task handle is dropped mid-flight.
+        cx.spawn(async move |this, cx| {
             let res = clip_actions::render_preview_audio_wav(
                 clip_id,
                 include_stream,
@@ -465,10 +579,19 @@ impl ClipTrimmerOverlay {
                 muted,
             )
             .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.preview_mix_gen != mix_gen {
+            if latest_gen.load(Ordering::Acquire) != mix_gen {
+                if let Ok(stale) = res {
+                    let _ = std::fs::remove_file(stale);
+                }
+                return;
+            }
+            let orphan_wav = res.as_ref().ok().cloned();
+            let updated = this.update(cx, |this, cx| {
+                if this.latest_preview_gen.load(Ordering::Acquire) != mix_gen
+                    || this.active_clip_id != Some(clip_id)
+                {
                     if let Ok(stale) = res {
-                        let _ = std::fs::remove_file(stale);
+                        Self::remove_file_with_retry_bg(stale, cx);
                     }
                     return;
                 }
@@ -478,7 +601,7 @@ impl ClipTrimmerOverlay {
                     // the open file handle first.
                     this.preview_audio = None;
                     if let Some(old) = this.preview_wav_path.replace(wav_path.clone()) {
-                        let _ = std::fs::remove_file(old);
+                        Self::remove_file_with_retry_bg(old, cx);
                     }
                     if let Ok(file) = std::fs::File::open(&wav_path) {
                         let pos_us = this
@@ -505,7 +628,13 @@ impl ClipTrimmerOverlay {
                 }
                 cx.notify();
             });
-        }));
+            if updated.is_err() {
+                if let Some(stale) = orphan_wav {
+                    let _ = std::fs::remove_file(stale);
+                }
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -638,13 +767,22 @@ impl ClipTrimmerOverlay {
             None
         };
 
-        // Release our open read handle on the MP4 before overwriting in place (Windows file lock).
+        // Release our open read handle on the MP4 (and stop preview audio) before overwriting
+        // in place so Windows releases the file lock and audio doesn't keep playing orphaned.
         if overwrite {
             self.player = None;
+            self.preview_audio = None;
+            self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(old_wav) = self.preview_wav_path.take() {
+                Self::remove_file_with_retry_bg(old_wav, cx);
+            }
             self._player_wake = None;
             self._playhead_poll = None;
         }
 
+        let req_start_ms = self.start_ms;
+        let expected_clip_id = clip.clip_id;
+        let export_gen = self.export_gen;
         let req = ExportEditedClipRequest {
             clip_id: clip.clip_id,
             start_ms: self.start_ms,
@@ -674,7 +812,20 @@ impl ClipTrimmerOverlay {
         let toasts = Model::global(cx).toasts.clone();
         cx.spawn(async move |this, cx| {
             let result = clip_actions::export_edited_clip(req).await;
-            let _ = this.update(cx, |this, cx| {
+            let orphan_share_path = for_share
+                .then(|| result.as_ref().ok().map(|e| PathBuf::from(&e.path)))
+                .flatten();
+            let updated = this.update(cx, |this, cx| {
+                // Modal was closed or switched to another clip while exporting: never mutate
+                // the new/closed modal, and clean up any unwanted share temp file.
+                if this.active_clip_id != Some(expected_clip_id) || this.export_gen != export_gen {
+                    if for_share {
+                        if let Ok(exported) = result {
+                            Self::remove_file_with_retry_bg(PathBuf::from(exported.path), cx);
+                        }
+                    }
+                    return;
+                }
                 this.busy = false;
                 match result {
                     Ok(exported) => {
@@ -682,12 +833,7 @@ impl ClipTrimmerOverlay {
                             if target.max_attachment_bytes > 0
                                 && exported.file_size_bytes > target.max_attachment_bytes as u64
                             {
-                                let orphan = PathBuf::from(&exported.path);
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        let _ = std::fs::remove_file(orphan);
-                                    })
-                                    .detach();
+                                Self::remove_file_with_retry_bg(PathBuf::from(&exported.path), cx);
                                 this.error_note = Some(SharedString::from(format!(
                                     "Exported clip ({}) exceeds this server's {} limit — trim it slightly shorter.",
                                     clip_actions::format_clip_size(exported.file_size_bytes),
@@ -717,25 +863,31 @@ impl ClipTrimmerOverlay {
                             });
                             this.close(cx);
                         } else {
+                            let snap_note = if exported.actual_start_ms.saturating_add(250) < req_start_ms {
+                                format!(
+                                    " · start snapped to keyframe at {}",
+                                    clip_actions::format_clip_duration(exported.actual_start_ms)
+                                )
+                            } else {
+                                String::new()
+                            };
                             this.status_note = Some(SharedString::from(format!(
-                                "Saved {} ({}, {})",
+                                "Saved {} ({}, {}){}",
                                 exported.filename,
                                 clip_actions::format_clip_duration(exported.duration_ms),
                                 clip_actions::format_clip_size(exported.file_size_bytes),
+                                snap_note,
                             )));
                             if overwrite {
                                 // Clear any stale custom audio preview and refresh modal state from
                                 // the newly overwritten clip metadata.
-                                this._preview_mix_task = None;
+                                this.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
                                 this.preview_audio = None;
                                 this.preview_mix_dirty = false;
+                                this.preview_mix_all_muted = false;
                                 this.preview_mix_rendering = false;
                                 if let Some(old_wav) = this.preview_wav_path.take() {
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            let _ = std::fs::remove_file(old_wav);
-                                        })
-                                        .detach();
+                                    Self::remove_file_with_retry_bg(old_wav, cx);
                                 }
                                 if let Some(updated) = exported.updated_clip {
                                     this.start_ms = 0;
@@ -782,6 +934,11 @@ impl ClipTrimmerOverlay {
                     }
                 }
             });
+            if updated.is_err() {
+                if let Some(orphan) = orphan_share_path {
+                    let _ = std::fs::remove_file(orphan);
+                }
+            }
         })
         .detach();
     }
@@ -1663,6 +1820,30 @@ impl Render for ClipTrimmerOverlay {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .when(self.dragging.is_some(), |d| {
+                    d.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if this.dragging.is_some() {
+                            this.apply_drag_x(f32::from(ev.position.x), cx);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            if this.dragging.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            if this.dragging.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                })
                 .child(header)
                 .child(
                     div()

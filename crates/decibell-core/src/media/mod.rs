@@ -958,20 +958,21 @@ fn run_video_recv_thread(
                         flags,
                         body,
                     } => {
-                        if (flags & packet::ANN_FLAG_RELIABLE) != 0 && msg_id != 0 {
-                            let ack = packet::encode_annotation_ack(msg_id);
-                            let _ = socket.send(&ack);
-                        }
-                        crate::api::annotations::on_p2p_udp_annotation(
+                        let accepted = crate::api::annotations::on_p2p_udp_annotation(
+                            &socket,
                             from_uid,
                             stream_owner_uid,
                             msg_id,
                             flags,
                             body,
                         );
+                        if accepted && (flags & packet::ANN_FLAG_RELIABLE) != 0 && msg_id != 0 {
+                            let ack = packet::encode_annotation_ack(msg_id);
+                            let _ = socket.send(&ack);
+                        }
                     }
                     video_recv::Control::AnnotationAck { msg_id } => {
-                        crate::api::annotations::on_p2p_udp_ack(msg_id);
+                        crate::api::annotations::on_p2p_udp_ack(&socket, msg_id);
                     }
                     video_recv::Control::None => {}
                 };

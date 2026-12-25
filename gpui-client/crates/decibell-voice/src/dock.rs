@@ -211,8 +211,8 @@ impl Dock {
 
 /// Non-interactive visual twin of [`dock_button`] drawn while a slot retracts to 0 px so
 /// departing controls fade and close smoothly without staying clickable or probed.
-pub(crate) fn departing_dock_button(icon: IconName, tone: Tone, cx: &App) -> impl IntoElement + use<> {
-    let (bg, _, fg, _) = tone_colors(tone, false, cx);
+pub(crate) fn departing_dock_button(icon: IconName, tone: Tone, over_video: bool, cx: &App) -> impl IntoElement + use<> {
+    let (bg, _, fg, _) = tone_colors(tone, over_video, cx);
     div()
         .flex()
         .flex_none()
@@ -454,7 +454,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::StageScreen, Tone::Soft, cx).into_any_element()
+                departing_dock_button(IconName::StageScreen, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(share_t, BUTTON, btn)
         }).flatten();
@@ -462,9 +462,9 @@ impl Render for Dock {
             let btn = if show_audio {
                 stream_audio_button("dock-stream-audio", false, &self.audio_bounds, cx)
                     .map(|el| el.into_any_element())
-                    .unwrap_or_else(|| departing_dock_button(IconName::StageSpeaker, Tone::Soft, cx).into_any_element())
+                    .unwrap_or_else(|| departing_dock_button(IconName::StageSpeaker, Tone::Soft, false, cx).into_any_element())
             } else {
-                departing_dock_button(IconName::StageSpeaker, Tone::Soft, cx).into_any_element()
+                departing_dock_button(IconName::StageSpeaker, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(audio_t, BUTTON, btn)
         }).flatten();
@@ -481,7 +481,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::StageEyeOff, Tone::Danger, cx).into_any_element()
+                departing_dock_button(IconName::StageEyeOff, Tone::Danger, false, cx).into_any_element()
             };
             animated_slot(stop_t, BUTTON, btn)
         }).flatten();
@@ -506,7 +506,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, cx).into_any_element()
+                departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(clip_t, BUTTON, btn)
         }).flatten();
@@ -539,7 +539,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::SettingsPencil, Tone::Soft, cx).into_any_element()
+                departing_dock_button(IconName::SettingsPencil, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(annotate_t, BUTTON, btn)
         }).flatten();
@@ -556,7 +556,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::SettingsTrash, Tone::Soft, cx).into_any_element()
+                departing_dock_button(IconName::SettingsTrash, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(clear_ann_t, BUTTON, btn)
         }).flatten();
@@ -602,7 +602,7 @@ impl Render for Dock {
                     |_, _, cx| actions::takeover::viewer_release(cx),
                 )
                 .into_any_element(),
-                _ => departing_dock_button(IconName::SettingsRemoteControl, Tone::Soft, cx).into_any_element(),
+                _ => departing_dock_button(IconName::SettingsRemoteControl, Tone::Soft, false, cx).into_any_element(),
             };
             animated_slot(req_kbm_t, BUTTON, btn)
         }).flatten();
@@ -632,7 +632,7 @@ impl Render for Dock {
                     )
                     .into_any_element()
                 }
-                _ => departing_dock_button(IconName::StageGamepad, Tone::Soft, cx).into_any_element(),
+                _ => departing_dock_button(IconName::StageGamepad, Tone::Soft, false, cx).into_any_element(),
             };
             animated_slot(req_pad_t, BUTTON, btn)
         }).flatten();
@@ -664,7 +664,7 @@ impl Render for Dock {
                     },
                 )
                 .into_any_element(),
-                _ => departing_dock_button(IconName::StageCursorLock, Tone::Soft, cx).into_any_element(),
+                _ => departing_dock_button(IconName::StageCursorLock, Tone::Soft, false, cx).into_any_element(),
             };
             animated_slot(cursor_lock_t, BUTTON, btn)
         }).flatten();
@@ -697,7 +697,7 @@ impl Render for Dock {
                     },
                 )
                 .into_any_element(),
-                _ => departing_dock_button(IconName::StageMouse3d, Tone::Soft, cx).into_any_element(),
+                _ => departing_dock_button(IconName::StageMouse3d, Tone::Soft, false, cx).into_any_element(),
             };
             animated_slot(mouse_3d_t, BUTTON, btn)
         }).flatten();
@@ -735,7 +735,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::StageRemoteOff, Tone::Danger, cx).into_any_element()
+                departing_dock_button(IconName::StageRemoteOff, Tone::Danger, false, cx).into_any_element()
             };
             animated_slot(release_t, BUTTON, btn)
         }).flatten();

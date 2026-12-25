@@ -6,16 +6,18 @@
 //!   zero Central server involvement — ephemeral ops sent once unreliably,
 //!   discrete state ops delivered with lightweight ACK + bounded retry.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::annotations::{self, body_is_reliable, MAX_SEALED_PAYLOAD};
 use crate::api::CoreError;
 use crate::events::{self, StreamAnnotationPayload, StreamAnnotationPolicyPayload};
+use crate::media::frame_crypto::SharedKeyRing;
 use crate::media::media_socket::MediaSocket;
 use crate::media::packet::{
     encode_annotation_packet, ANN_FLAG_POLICY_ENABLED, ANN_FLAG_POLICY_FRIENDS_ONLY,
@@ -29,7 +31,71 @@ const OUTBOUND_QUEUE_CAP: usize = 256;
 const EPHEMERAL_SHED_THRESHOLD: usize = OUTBOUND_QUEUE_CAP * 3 / 4;
 const P2P_RETRY_COUNT: usize = 4;
 const P2P_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const SEEN_RELIABLE_CAP: usize = 256;
+
+/// O(1) 256-bit sliding deduplication window for P2P reliable annotation `msg_id`s.
+#[derive(Default)]
+struct SeenIdWindow {
+    seen_any: bool,
+    highest: u32,
+    bits: [u64; 4],
+}
+
+impl SeenIdWindow {
+    fn clear(&mut self) {
+        self.seen_any = false;
+        self.highest = 0;
+        self.bits = [0; 4];
+    }
+
+    fn shift_up(&mut self, n: usize) {
+        if n >= 256 {
+            self.bits = [0; 4];
+            return;
+        }
+        let ws = n / 64;
+        let bs = n % 64;
+        if ws == 0 && bs == 0 {
+            return;
+        }
+        for w in (ws..4).rev() {
+            let src = w - ws;
+            let mut v = self.bits[src] << bs;
+            if bs > 0 && src >= 1 {
+                v |= self.bits[src - 1] >> (64 - bs);
+            }
+            self.bits[w] = v;
+        }
+        self.bits[..ws].fill(0);
+    }
+
+    /// Returns `true` if `id` is newly seen and recorded; `false` if duplicate/stale.
+    fn accept(&mut self, id: u32) -> bool {
+        if !self.seen_any {
+            self.seen_any = true;
+            self.highest = id;
+            self.bits = [1, 0, 0, 0];
+            return true;
+        }
+        let diff = id.wrapping_sub(self.highest) as i32;
+        if diff > 0 {
+            self.shift_up(diff as usize);
+            self.highest = id;
+            self.bits[0] |= 1;
+            return true;
+        }
+        let behind = (-diff) as usize;
+        if behind >= 256 {
+            return false;
+        }
+        let word = behind / 64;
+        let mask = 1u64 << (behind % 64);
+        if (self.bits[word] & mask) != 0 {
+            return false;
+        }
+        self.bits[word] |= mask;
+        true
+    }
+}
 
 struct P2pTransport {
     socket: Arc<MediaSocket>,
@@ -40,17 +106,52 @@ struct P2pTransport {
 #[derive(Default)]
 struct P2pAnnotationState {
     transport: Option<P2pTransport>,
-    /// Recently received reliable `msg_id`s from the active call peer for deduplication.
-    seen_ids: VecDeque<u32>,
+    /// Recently received reliable `msg_id`s from the active call peer for O(1) deduplication.
+    seen_ids: SeenIdWindow,
     /// Outbound reliable `msg_id`s awaiting `PACKET_TYPE_ANNOTATION_ACK`.
     pending_acks: HashMap<u32, oneshot::Sender<()>>,
 }
 
+struct CommunityAnnotationTransport {
+    self_uid: i64,
+    ring: SharedKeyRing,
+    write_tx: mpsc::Sender<Vec<u8>>,
+}
+
 static P2P_STATE: OnceLock<StdMutex<P2pAnnotationState>> = OnceLock::new();
+static COMMUNITY_TRANSPORT: OnceLock<ArcSwapOption<CommunityAnnotationTransport>> = OnceLock::new();
 static NEXT_P2P_MSG_ID: AtomicU32 = AtomicU32::new(1);
 
 fn p2p_state() -> &'static StdMutex<P2pAnnotationState> {
     P2P_STATE.get_or_init(|| StdMutex::new(P2pAnnotationState::default()))
+}
+
+fn community_transport() -> &'static ArcSwapOption<CommunityAnnotationTransport> {
+    COMMUNITY_TRANSPORT.get_or_init(ArcSwapOption::empty)
+}
+
+#[inline]
+fn next_p2p_msg_id() -> u32 {
+    loop {
+        let id = NEXT_P2P_MSG_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Bind or clear the cached community voice annotation transport so 30 Hz outbound
+/// drawing traffic never locks global `AppState`.
+pub(crate) fn set_community_transport(
+    transport: Option<(i64, SharedKeyRing, mpsc::Sender<Vec<u8>>)>,
+) {
+    community_transport().store(transport.map(|(self_uid, ring, write_tx)| {
+        Arc::new(CommunityAnnotationTransport {
+            self_uid,
+            ring,
+            write_tx,
+        })
+    }));
 }
 
 /// Bind or clear the active P2P DM call's `MediaSocket::Sealed` for direct
@@ -66,44 +167,69 @@ pub(crate) fn set_p2p_udp_transport(transport: Option<(Arc<MediaSocket>, i64, i6
     });
 }
 
-/// Called from the media UDP receive loop when a `PACKET_TYPE_ANNOTATION_ACK` arrives.
-pub(crate) fn on_p2p_udp_ack(msg_id: u32) {
+/// Clear the active P2P UDP transport only if it still points at `socket`.
+pub(crate) fn clear_p2p_udp_transport_if(socket: &Arc<MediaSocket>) {
     let mut st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st
+        .transport
+        .as_ref()
+        .is_some_and(|tr| Arc::ptr_eq(&tr.socket, socket))
+    {
+        st.seen_ids.clear();
+        st.pending_acks.clear();
+        st.transport = None;
+    }
+}
+
+/// Called from the media UDP receive loop when a `PACKET_TYPE_ANNOTATION_ACK` arrives.
+pub(crate) fn on_p2p_udp_ack(socket: &Arc<MediaSocket>, msg_id: u32) {
+    let mut st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st
+        .transport
+        .as_ref()
+        .is_some_and(|tr| Arc::ptr_eq(&tr.socket, socket))
+    {
+        return;
+    }
     if let Some(tx) = st.pending_acks.remove(&msg_id) {
         let _ = tx.send(());
     }
 }
 
 /// Called from the media UDP receive loop when a `PACKET_TYPE_ANNOTATION` arrives on
-/// a P2P DM call's `MediaSocket::Sealed`. The receive loop already echoed the ACK
-/// when `ANN_FLAG_RELIABLE` is set.
+/// a P2P DM call's `MediaSocket::Sealed`. Returns `true` when the packet was accepted
+/// (or deduplicated as a retry) for the active call socket so the caller may echo an ACK.
 pub(crate) fn on_p2p_udp_annotation(
+    socket: &Arc<MediaSocket>,
     from_uid: i64,
     stream_owner_uid: i64,
     msg_id: u32,
     flags: u8,
     body: Vec<u8>,
-) {
+) -> bool {
     if from_uid <= 0 || body.len() > ANNOTATION_MAX_BODY {
-        return;
+        return false;
     }
     let reliable = (flags & ANN_FLAG_RELIABLE) != 0;
     {
         let mut st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref tr) = st.transport else {
-            return;
+            return false;
         };
-        if tr.peer_uid != from_uid {
-            return;
+        if !Arc::ptr_eq(&tr.socket, socket) || tr.peer_uid != from_uid {
+            return false;
         }
-        if reliable && msg_id != 0 {
-            if st.seen_ids.contains(&msg_id) {
-                return;
-            }
-            st.seen_ids.push_back(msg_id);
-            while st.seen_ids.len() > SEEN_RELIABLE_CAP {
-                st.seen_ids.pop_front();
-            }
+        // Only accept annotations targeting our own stream, the peer's stream, or 0 (DM fallback).
+        if stream_owner_uid != 0
+            && stream_owner_uid != tr.self_uid
+            && stream_owner_uid != tr.peer_uid
+        {
+            return false;
+        }
+        if reliable && msg_id != 0 && !st.seen_ids.accept(msg_id) {
+            // Duplicate retry (our prior ACK may have been lost): let caller re-ACK
+            // without re-emitting duplicate events.
+            return true;
         }
     }
 
@@ -121,6 +247,7 @@ pub(crate) fn on_p2p_udp_annotation(
             body,
         });
     }
+    true
 }
 
 /// Send an annotation directly over the active P2P DM call's `MediaSocket::Sealed`.
@@ -155,11 +282,7 @@ fn try_send_p2p_udp(
             flags |= ANN_FLAG_POLICY_FRIENDS_ONLY;
         }
     }
-    let msg_id = if reliable {
-        NEXT_P2P_MSG_ID.fetch_add(1, Ordering::Relaxed).max(1)
-    } else {
-        0
-    };
+    let msg_id = if reliable { next_p2p_msg_id() } else { 0 };
     let mut buf = [0u8; ANNOTATION_MAX_PACKET];
     let Some(len) =
         encode_annotation_packet(flags, msg_id, self_uid, stream_owner_uid, body, &mut buf)
@@ -175,6 +298,13 @@ fn try_send_p2p_udp(
     let (ack_tx, mut ack_rx) = oneshot::channel();
     {
         let mut st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
+        if !st
+            .transport
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(&t.socket, &socket))
+        {
+            return Some(Ok(()));
+        }
         st.pending_acks.insert(msg_id, ack_tx);
     }
     // Send initial attempt immediately inline to preserve strict ordering.
@@ -245,65 +375,74 @@ async fn send_community_ordered(
         Some((e, f)) => (true, e, f),
         None => (false, false, false),
     };
-    let (tx, pkt) = {
-        let s = state_arc.lock().await;
-        if s.uid <= 0 {
-            return Err(CoreError::other("Not signed in"));
-        }
-        let Some(server_id) = &s.connected_voice_server else {
-            return Err(CoreError::other("Not in a community voice channel"));
-        };
-        let tx = s
-            .communities
-            .get(server_id)
-            .and_then(|c| c.connection_write_tx())
-            .ok_or_else(|| CoreError::other("Not connected to voice community server"))?;
-        let sealed_payload = if item.body.is_empty() {
-            Vec::new()
-        } else {
+
+    // Fast path: use cached lock-free community voice transport (zero global AppState lock
+    // on 30 Hz drawing traffic). Falls back to AppState if unset or after a TCP reconnect.
+    let cached = community_transport().load_full().filter(|tr| !tr.write_tx.is_closed());
+    let (self_uid, ring, tx) = match cached {
+        Some(tr) => (tr.self_uid, tr.ring.clone(), tr.write_tx.clone()),
+        None => {
+            let s = state_arc.lock().await;
+            if s.uid <= 0 {
+                return Err(CoreError::other("Not signed in"));
+            }
+            let Some(server_id) = &s.connected_voice_server else {
+                return Err(CoreError::other("Not in a community voice channel"));
+            };
+            let tx = s
+                .communities
+                .get(server_id)
+                .and_then(|c| c.connection_write_tx())
+                .ok_or_else(|| CoreError::other("Not connected to voice community server"))?;
             let mls = s
                 .voice_mls
                 .as_ref()
                 .ok_or_else(|| CoreError::other("Voice channel MLS encryption is not ready"))?;
-            let sealed = mls
-                .ring
-                .load()
-                .seal_annotation(s.uid, item.stream_owner_uid, item.target_uid, seq, &item.body)
-                .ok_or_else(|| CoreError::other("Failed to seal MLS annotation payload"))?;
-            if sealed.len() > MAX_SEALED_PAYLOAD {
-                return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
-            }
-            sealed
-        };
-        let sync_request =
-            item.stream_owner_uid != s.uid && annotations::body_is_sync_request(&item.body);
-        let (block_uid, block_state) = if item.stream_owner_uid == s.uid && item.target_uid > 0 {
-            match annotations::body_permission_state(&item.body) {
-                Some(allowed) => (item.target_uid, !allowed),
-                None => (0, false),
-            }
-        } else {
-            (0, false)
-        };
-        let pkt = build_packet(
-            packet::Type::StreamAnnotation,
-            packet::Payload::StreamAnnotation(StreamAnnotation {
-                from_uid: 0,
-                stream_owner_uid: item.stream_owner_uid,
-                target_uid: item.target_uid,
-                seq,
-                sealed_payload,
-                policy_update,
-                enabled,
-                friends_only,
-                sync_request,
-                block_uid,
-                block_state,
-            }),
-            None,
-        );
-        (tx, pkt)
+            let ring = mls.ring.clone();
+            set_community_transport(Some((s.uid, ring.clone(), tx.clone())));
+            (s.uid, ring, tx)
+        }
     };
+
+    let sealed_payload = if item.body.is_empty() {
+        Vec::new()
+    } else {
+        let sealed = ring
+            .load()
+            .seal_annotation(self_uid, item.stream_owner_uid, item.target_uid, seq, &item.body)
+            .ok_or_else(|| CoreError::other("Failed to seal MLS annotation payload"))?;
+        if sealed.len() > MAX_SEALED_PAYLOAD {
+            return Err(CoreError::other("Annotation payload exceeds 16384 bytes"));
+        }
+        sealed
+    };
+    let sync_request =
+        item.stream_owner_uid != self_uid && annotations::body_is_sync_request(&item.body);
+    let (block_uid, block_state) = if item.stream_owner_uid == self_uid && item.target_uid > 0 {
+        match annotations::body_permission_state(&item.body) {
+            Some(allowed) => (item.target_uid, !allowed),
+            None => (0, false),
+        }
+    } else {
+        (0, false)
+    };
+    let pkt = build_packet(
+        packet::Type::StreamAnnotation,
+        packet::Payload::StreamAnnotation(StreamAnnotation {
+            from_uid: 0,
+            stream_owner_uid: item.stream_owner_uid,
+            target_uid: item.target_uid,
+            seq,
+            sealed_payload,
+            policy_update,
+            enabled,
+            friends_only,
+            sync_request,
+            block_uid,
+            block_state,
+        }),
+        None,
+    );
 
     tokio::time::timeout(Duration::from_secs(3), tx.send(pkt))
         .await
@@ -393,15 +532,22 @@ pub async fn send_stream_annotation(
 }
 
 /// Open and emit an inbound community `STREAM_ANNOTATION` packet.
-pub(crate) async fn handle_inbound_community(state: &Arc<Mutex<AppState>>, msg: StreamAnnotation) {
-    if msg.from_uid <= 0 || msg.sealed_payload.len() > MAX_SEALED_PAYLOAD {
-        return;
-    }
-    if msg.sealed_payload.is_empty() {
+pub(crate) async fn handle_inbound_community(
+    state: &Arc<Mutex<AppState>>,
+    server_id: &str,
+    msg: StreamAnnotation,
+) {
+    if msg.from_uid <= 0 || msg.sealed_payload.is_empty() || msg.sealed_payload.len() > MAX_SEALED_PAYLOAD {
         return;
     }
     let ring = {
         let s = state.lock().await;
+        if s.uid <= 0 || s.connected_voice_server.as_deref() != Some(server_id) {
+            return;
+        }
+        if msg.target_uid != 0 && msg.target_uid != s.uid {
+            return;
+        }
         s.voice_mls.as_ref().map(|g| g.ring.clone())
     };
     let Some(ring) = ring else {

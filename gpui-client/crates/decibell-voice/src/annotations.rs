@@ -41,6 +41,24 @@ const MIN_PEN_STEP_SQ: f32 = 0.003 * 0.003;
 /// Ramer-Douglas-Peucker simplification tolerance on pen finalize (normalized `[0, 1]` space).
 const PEN_RDP_EPSILON: f32 = 0.0018;
 
+/// Minimum normalized travel for a Pen/Arrow/Box stroke to count as a real drag rather
+/// than an accidental stationary click.
+const MIN_STROKE_TRAVEL_SQ: f32 = 0.002 * 0.002;
+
+fn stroke_is_degenerate(points: &[(f32, f32)]) -> bool {
+    let Some(&(u0, v0)) = points.first() else {
+        return true;
+    };
+    if points.len() < 2 {
+        return true;
+    }
+    !points.iter().skip(1).any(|&(u, v)| {
+        let dx = u - u0;
+        let dy = v - v0;
+        dx * dx + dy * dy >= MIN_STROKE_TRAVEL_SQ
+    })
+}
+
 /// Simplify a freehand polyline using Ramer-Douglas-Peucker so finalized pen strokes use
 /// far fewer wire bytes and GPU tessellation vertices without visible loss of fidelity.
 fn simplify_rdp(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
@@ -260,7 +278,7 @@ impl AnnotationController {
             let model = Model::global(cx).clone();
             let me = model.auth.read(cx).uid;
             let focused = model.live.voice.watching.read(cx).focused;
-            let msg = if stroke.points.len() >= 2 {
+            let msg = if !stroke_is_degenerate(&stroke.points) {
                 let points = if stroke.kind == StrokeKind::Pen {
                     simplify_rdp(&stroke.points, PEN_RDP_EPSILON)
                 } else {
@@ -410,7 +428,7 @@ impl AnnotationController {
                 let dx = u - lu;
                 let dy = v - lv;
                 dx * dx + dy * dy >= MIN_LASER_STEP_SQ
-                    || now.saturating_duration_since(lt) >= LOCAL_LASER_INTERVAL
+                    && now.saturating_duration_since(lt) >= LOCAL_LASER_INTERVAL
             });
             let msg = AnnotationMsg::LaserMove { u, v, color };
             if local_due {
@@ -547,18 +565,22 @@ impl AnnotationController {
             let model = Model::global(cx).clone();
             let me = model.auth.read(cx).uid;
             let focused = model.live.voice.watching.read(cx).focused;
-            let points = if stroke.kind == StrokeKind::Pen {
-                simplify_rdp(&stroke.points, PEN_RDP_EPSILON)
+            let msg = if stroke_is_degenerate(&stroke.points) {
+                AnnotationMsg::RemoveItem { id: stroke.id }
             } else {
-                stroke.points
-            };
-            let msg = AnnotationMsg::StrokeUpdate {
-                id: stroke.id,
-                kind: stroke.kind,
-                pinned: stroke.pinned,
-                finished: true,
-                color: stroke.color,
-                points,
+                let points = if stroke.kind == StrokeKind::Pen {
+                    simplify_rdp(&stroke.points, PEN_RDP_EPSILON)
+                } else {
+                    stroke.points
+                };
+                AnnotationMsg::StrokeUpdate {
+                    id: stroke.id,
+                    kind: stroke.kind,
+                    pinned: stroke.pinned,
+                    finished: true,
+                    color: stroke.color,
+                    points,
+                }
             };
             model.live.voice.annotations.update(cx, |a, cx| {
                 a.apply(stream_owner, me, &msg, now, focused, cx);

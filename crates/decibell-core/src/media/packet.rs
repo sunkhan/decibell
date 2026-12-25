@@ -292,7 +292,7 @@ impl<'a> AnnotationPacketView<'a> {
         let from_uid = i64::from_le_bytes(data[6..14].try_into().ok()?);
         let stream_owner_uid = i64::from_le_bytes(data[14..22].try_into().ok()?);
         let body_len = u16::from_le_bytes(data[22..24].try_into().ok()?) as usize;
-        if body_len > ANNOTATION_MAX_BODY || data.len() < ANNOTATION_HEADER_SIZE + body_len {
+        if body_len > ANNOTATION_MAX_BODY || data.len() != ANNOTATION_HEADER_SIZE + body_len {
             return None;
         }
         Some(Self {

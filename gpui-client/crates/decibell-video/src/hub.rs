@@ -149,8 +149,12 @@ pub(crate) struct StreamTarget {
     reorder: AtomicBool,
     /// A file whose pictures are 10 / 12-bit (`Stream::set_deep`).
     deep: AtomicBool,
-    /// A file whose pictures are 4:2:2 / 4:4:4 (`Stream::set_wide_chroma`).
+    /// A file whose pictures are 4:2:2 / 4:4:0 / 4:4:4 (`Stream::set_wide_chroma`).
     wide_chroma: AtomicBool,
+    /// A live stream whose bitstream was verified as 8-bit 4:4:4 (`is_hevc_444`), eligible for
+    /// hardware GPU 4:4:4 decode + VRAM unpack (kept separate from `wide_chroma` so 4:2:2 /
+    /// 4:4:0 attachment files never attempt NVDEC or poison `Selector::skip_wide`).
+    chroma_444: AtomicBool,
 }
 
 impl StreamTarget {
@@ -163,6 +167,7 @@ impl StreamTarget {
             reorder: AtomicBool::new(false),
             deep: AtomicBool::new(false),
             wide_chroma: AtomicBool::new(false),
+            chroma_444: AtomicBool::new(false),
         }
     }
 
@@ -179,6 +184,11 @@ impl StreamTarget {
     /// Whether the stream's pictures have more chroma than 4:2:0 (a file; said by its demuxer).
     pub(crate) fn wide_chroma(&self) -> bool {
         self.wide_chroma.load(RELAXED)
+    }
+
+    /// Whether this target is a true 4:4:4 stream eligible for hardware 4:4:4 GPU unpack.
+    pub(crate) fn chroma_444(&self) -> bool {
+        self.chroma_444.load(RELAXED)
     }
 
     pub(crate) fn set_reorder(&self, reorder: bool) {
@@ -224,6 +234,9 @@ pub(crate) struct StreamShared {
     /// The decoders that failed for this stream (bit `DecodeBackend::index`): not tried for it
     /// again.
     denied: AtomicU8,
+    /// Caller-requested software-only override (`Stream::set_software_only`), kept separate from
+    /// runtime `denied` so a 4:2:0 <-> 4:4:4 chroma switch never clears an explicit override.
+    software_only: AtomicBool,
     /// 0 none, 1 decode error, 2 device loss, 3 hold the decoder thread for `hold_ms`.
     fault: AtomicU8,
     hold_ms: AtomicU32,
@@ -509,6 +522,7 @@ impl VideoHub {
                     reorder: AtomicBool::new(false),
                     deep: AtomicBool::new(false),
                     wide_chroma: AtomicBool::new(false),
+                    chroma_444: AtomicBool::new(false),
                 };
                 Arc::new(StreamShared {
                     key: key.into(),
@@ -521,6 +535,7 @@ impl VideoHub {
                     dirty: AtomicBool::new(false),
                     last_keyframe_request_ms: AtomicU64::new(0),
                     denied: AtomicU8::new(0),
+                    software_only: AtomicBool::new(false),
                     fault: AtomicU8::new(0),
                     hold_ms: AtomicU32::new(0),
                     #[cfg(test)]
@@ -1144,13 +1159,14 @@ fn decode_one(
     // For live HEVC keyframes, detect unsubsampled 4:4:4 (RExt) directly from
     // the hvcC description or inline SPS before opening any decoder. Switching
     // between 4:2:0 and 4:4:4 (or switching away from HEVC) reopens the
-    // appropriate decoder without poisoning Selector::skip for 4:2:0.
+    // appropriate decoder without poisoning Selector::skip for 4:2:0 or wiping
+    // an explicit `set_software_only(true)` override.
     let chroma_switched = if keyframe && !stream.target.reorder() {
         let is_444 = codec == Codec::Hevc
             && crate::packet::is_hevc_444(packet.bytes(), description.as_deref());
-        let was_wide = stream.target.wide_chroma();
-        if is_444 != was_wide {
-            stream.target.wide_chroma.store(is_444, RELAXED);
+        let was_444 = stream.target.chroma_444();
+        if is_444 != was_444 {
+            stream.target.chroma_444.store(is_444, RELAXED);
             stream.denied.store(0, RELAXED);
             counters.set_chroma_444(is_444);
             true
@@ -1289,9 +1305,13 @@ fn open_decoder(
     let counters = &stream.target.counters;
     let order = hub.order();
     let denied = stream.denied.load(RELAXED);
+    let software_only = stream.software_only.load(RELAXED);
     let mut last_reason: Option<String> = None;
     for &backend in order.as_slice() {
         if denied & (1 << backend.index()) != 0 {
+            continue;
+        }
+        if software_only && backend.path() == DecodePath::Hardware {
             continue;
         }
         if backend.path() == DecodePath::Hardware && !codec.has_hardware_path() {
@@ -1299,11 +1319,15 @@ fn open_decoder(
             continue;
         }
         if backend.path() == DecodePath::Hardware && stream.target.wide_chroma() {
-            // Only try hardware backends that implement a GPU 4:4:4 unpack path on this GPU
-            // (e.g. Windows D3D11VA AYUV or Linux NVDEC YUV444P). Backends without 4:4:4
-            // support skip silently so software decodes without firing `BackendFailed` or
-            // poisoning 4:2:0 `Selector::skip`.
-            if !hub.backend.supports_wide_chroma(backend, codec) {
+            // 4:2:2 / 4:4:0 / wide-chroma attachment files are decoded in software silently so
+            // they never attempt 4:4:4 NVDEC or poison `Selector::skip_wide`.
+            continue;
+        }
+        if backend.path() == DecodePath::Hardware && stream.target.chroma_444() {
+            // Live 8-bit 4:4:4 streams only try hardware backends with a GPU 4:4:4 unpack path
+            // on this GPU (e.g. NVDEC YUV444P). 10-bit 4:4:4 or unsupported backends skip
+            // silently to software without firing `BackendFailed` or poisoning 4:2:0 skips.
+            if stream.target.deep() || !hub.backend.supports_wide_chroma(backend, codec) {
                 continue;
             }
             if let Some(reason) = hub.selector.skipped_wide(codec, backend) {
@@ -1345,10 +1369,11 @@ fn open_decoder(
             Err(error) if error.failure == Failure::DeviceLost => return Err(error),
             Err(error) => {
                 // A 10-bit or 4:4:4 stream's failure says nothing about the codec's 8-bit 4:2:0 streams.
-                if stream.target.wide_chroma() && !stream.target.deep() {
+                if stream.target.chroma_444() && !stream.target.deep() {
                     hub.selector.skip_wide(codec, backend, &error.message);
                 } else if !stream.target.deep()
                     && !stream.target.wide_chroma()
+                    && !stream.target.chroma_444()
                     && hub.selector.skip(codec, backend, &error.message)
                 {
                     hub.probed_answer_is_stale();
@@ -1419,10 +1444,11 @@ fn failed(
             if pictures < FIRST_FRAMES
                 && let Some(codec) = codec
             {
-                if stream.target.wide_chroma() && !stream.target.deep() {
+                if stream.target.chroma_444() && !stream.target.deep() {
                     hub.selector.skip_wide(codec, backend, &error.message);
                 } else if !stream.target.deep()
                     && !stream.target.wide_chroma()
+                    && !stream.target.chroma_444()
                     && hub.selector.skip(codec, backend, &error.message)
                 {
                     hub.probed_answer_is_stale();
@@ -1602,13 +1628,10 @@ impl Stream {
     /// Decode this stream in software from its next decoder on (`false`: with every decoder
     /// of the order again, also those that failed for it).
     pub fn set_software_only(&self, software: bool) {
-        let hardware = DecodeBackend::ALL
-            .into_iter()
-            .filter(|backend| backend.path() == DecodePath::Hardware)
-            .fold(0, |bits, backend| bits | 1 << backend.index());
-        self.shared
-            .denied
-            .store(if software { hardware } else { 0 }, RELAXED);
+        self.shared.software_only.store(software, RELAXED);
+        if !software {
+            self.shared.denied.store(0, RELAXED);
+        }
     }
 
     /// Whether the stream had a picture and has had no new one for [`STALLED_AFTER`].
@@ -2318,10 +2341,9 @@ mod tests {
         let stats = stream.stats();
         assert_eq!(
             (stats.backend, stats.decoded, stats.fallbacks),
-            (Some(DecodeBackend::Software), 10, 2)
+            (Some(DecodeBackend::Software), 10, 0)
         );
-        let reason = "4:2:2 and 4:4:4 pictures are decoded in software (the hardware decoders hand over 4:2:0 only)";
-        assert_eq!(stats.fallback_reason.as_deref(), Some(format!("vaapi: {reason}").as_str()));
+        assert_eq!(stats.fallback_reason, None);
         // Neither hardware decoder was opened, and neither is given up for the codec's streams.
         assert_eq!(
             (backend.opens(DecodeBackend::VulkanVideo), backend.opens(DecodeBackend::Vaapi), backend.opens(DecodeBackend::Software)),
@@ -2329,12 +2351,12 @@ mod tests {
         );
         assert!(hub.skipped_decoders().is_empty());
         assert_eq!(
-            events.lock()[..3],
-            [
-                StreamEvent::BackendFailed { backend: DecodeBackend::VulkanVideo, reason: reason.into() },
-                StreamEvent::BackendFailed { backend: DecodeBackend::Vaapi, reason: reason.into() },
-                StreamEvent::DecoderOpened { codec: Codec::H264, path: DecodePath::Software, backend: DecodeBackend::Software },
-            ]
+            events.lock()[..1],
+            [StreamEvent::DecoderOpened {
+                codec: Codec::H264,
+                path: DecodePath::Software,
+                backend: DecodeBackend::Software,
+            }]
         );
     }
 

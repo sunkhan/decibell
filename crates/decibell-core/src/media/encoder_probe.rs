@@ -547,12 +547,7 @@ fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String
             );
             match result {
                 Ok(()) => {
-                    if let Some(hevc_cap) =
-                        report.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware)
-                    {
-                        hevc_cap.chroma_444 = true;
-                        hevc_cap.chroma_444_label = Some(label);
-                    }
+                    report.mark_working_444(candidate, &adapters);
                     break;
                 }
                 Err(reason) => {

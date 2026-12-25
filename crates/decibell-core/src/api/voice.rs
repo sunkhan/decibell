@@ -205,6 +205,8 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         s.voice_mls = None;
         s.connected_voice_server = None;
         s.connected_voice_channel = None;
+        crate::api::annotations::set_p2p_udp_transport(None);
+        crate::api::annotations::set_community_transport(None);
 
         // Our mute / deafen, as the engine below will be handed them
         // (deafening mutes too: `MicState::muted`).
@@ -230,6 +232,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         // into `ring` — the engine sends nothing until the first epoch lands.
         // Media keys are per sender, named by uid (the media identity).
         let ring = crate::media::frame_crypto::new_shared(&uid.to_string());
+        let ring_for_ann = ring.clone();
         let started = crate::e2ee::group::start(
             state_arc.clone(),
             server_id.clone(),
@@ -268,6 +271,11 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         // The user's mute and deafen carry across voice sessions.
         engine.set_mic(s.voice_mic);
         crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
+        crate::api::annotations::set_community_transport(Some((
+            uid,
+            ring_for_ann,
+            join_tx,
+        )));
 
         s.voice_engine = Some(engine);
         s.connected_voice_server = Some(server_id);
@@ -311,6 +319,7 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
             crate::media::watched_streams_clear();
             crate::media::clip::recorder().clear_session();
             crate::remote_input::set_udp_transport(None);
+            crate::api::annotations::set_community_transport(None);
             let old_voice = s.voice_engine.take();
             s.connected_voice_server = None;
             s.connected_voice_channel = None;

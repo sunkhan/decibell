@@ -21,7 +21,8 @@ use gpui_wgpu::{
 use super::slots::{COLOR_LAYER, HostBuffer, SLOT_COUNT, SlotRing, Work, barrier, read_luma_row};
 use super::{GpuDevice, LIVE_PLANES, classify, surface_color};
 use crate::decode::{
-    Chroma, DecodeError, DecodeResult, FrameCx, LumaRow, SwPicture, Uploader, narrow_row, widen_row,
+    Chroma, DecodeError, DecodeResult, FrameCx, LumaRow, SwPicture, Uploader, interleave_uv_row,
+    narrow_row, widen_row,
 };
 
 pub(crate) struct VulkanUploader {
@@ -136,11 +137,7 @@ impl VulkanUploader {
             }
             Chroma::Planar(u, v) if source_sample == 1 => {
                 for (y, out) in chroma.chunks_exact_mut(chroma_row).enumerate() {
-                    let (u, v) = (u.row(y, half), v.row(y, half));
-                    for ((pair, u), v) in out.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
-                        pair[0] = *u;
-                        pair[1] = *v;
-                    }
+                    interleave_uv_row(out, u.row(y, half), v.row(y, half));
                 }
             }
             Chroma::Planar(u, v) => {
@@ -432,11 +429,7 @@ impl WgpuUploader {
             Chroma::Planar(u, v) => {
                 let half = chroma_width as usize;
                 for (y, out) in self.chroma_scratch.chunks_exact_mut(half * 2).enumerate() {
-                    let (u, v) = (u.row(y, half), v.row(y, half));
-                    for ((pair, u), v) in out.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
-                        pair[0] = *u;
-                        pair[1] = *v;
-                    }
+                    interleave_uv_row(out, u.row(y, half), v.row(y, half));
                 }
                 write(
                     &slot.chroma,

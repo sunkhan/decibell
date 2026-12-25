@@ -212,7 +212,7 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                 .live
                 .voice
                 .annotations
-                .update(cx, |a, _| a.allow_sync_reply(p.from_uid, now));
+                .update(cx, |a, _| a.allow_sync_reply(me, p.from_uid, now));
             if !allowed_now {
                 return;
             }
@@ -225,11 +225,16 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                     cx,
                 );
             }
+            let max_chunk_bytes = if model.live.voice.session.read(cx).call_peer.is_some() {
+                decibell_core::annotations::SYNC_CHUNK_P2P_BYTES
+            } else {
+                decibell_core::annotations::SYNC_CHUNK_COMMUNITY_BYTES
+            };
             let chunks = model
                 .live
                 .voice
                 .annotations
-                .update(cx, |a, _| a.sync_messages(me, now));
+                .update(cx, |a, _| a.sync_messages(me, now, max_chunk_bytes));
             for chunk_msg in chunks {
                 dispatch(me, p.from_uid, chunk_msg.encode(), None, cx);
             }
@@ -237,11 +242,27 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
         }
 
         if !permitted {
-            if blocked {
+            // Rate-limit revocation replies so blocked or non-friend watchers cannot
+            // amplify host outbound traffic; send both a unicast revocation (which also
+            // populates the server's `blocked_annotators`) and a broadcast `ClearUser`
+            // to purge any marks that leaked to other watchers before the server blocked them.
+            let should_enforce = model
+                .live
+                .voice
+                .annotations
+                .update(cx, |a, _| a.allow_deny_reply(me, p.from_uid, Instant::now()));
+            if should_enforce {
                 dispatch(
                     me,
                     p.from_uid,
                     AnnotationMsg::PermissionState { allowed: false }.encode(),
+                    None,
+                    cx,
+                );
+                dispatch(
+                    me,
+                    0,
+                    AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
                     None,
                     cx,
                 );

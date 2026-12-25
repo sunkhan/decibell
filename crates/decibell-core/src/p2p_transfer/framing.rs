@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -267,29 +267,29 @@ enum DiskCmd {
 struct DiskWorker {
     tx: Option<mpsc::SyncSender<DiskCmd>>,
     free_rx: mpsc::Receiver<Vec<u8>>,
+    abort_flag: Arc<AtomicBool>,
     err_flag: Arc<AtomicBool>,
     err_msg: Arc<Mutex<Option<String>>>,
-    flushed_item: Arc<AtomicU32>,
-    flushed_offset: Arc<AtomicU64>,
+    flushed_pos: Arc<Mutex<(u32, u64)>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DiskWorker {
-    fn spawn(initial_item: u32, initial_offset: u64) -> Self {
+    fn spawn(initial_item: u32, initial_offset: u64) -> Result<Self, TransportError> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DiskCmd>(DISK_QUEUE_DEPTH);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(DISK_QUEUE_DEPTH + 2);
         for _ in 0..(DISK_QUEUE_DEPTH + 2) {
             let _ = free_tx.send(Vec::with_capacity(IO_BUF_SIZE));
         }
+        let abort_flag = Arc::new(AtomicBool::new(false));
         let err_flag = Arc::new(AtomicBool::new(false));
         let err_msg = Arc::new(Mutex::new(None));
-        let flushed_item = Arc::new(AtomicU32::new(initial_item));
-        let flushed_offset = Arc::new(AtomicU64::new(initial_offset));
+        let flushed_pos = Arc::new(Mutex::new((initial_item, initial_offset)));
 
+        let af = abort_flag.clone();
         let ef = err_flag.clone();
         let em = err_msg.clone();
-        let fi = flushed_item.clone();
-        let fo = flushed_offset.clone();
+        let fp = flushed_pos.clone();
 
         let handle = std::thread::Builder::new()
             .name("p2p-disk-wr".into())
@@ -303,8 +303,16 @@ impl DiskWorker {
                     }
                     ef.store(true, Ordering::Release);
                 };
+                let set_pos = |item: u32, off: u64| {
+                    if let Ok(mut guard) = fp.lock() {
+                        *guard = (item, off);
+                    }
+                };
 
                 while let Ok(cmd) = cmd_rx.recv() {
+                    if af.load(Ordering::Acquire) {
+                        break;
+                    }
                     if ef.load(Ordering::Acquire) {
                         if let DiskCmd::WriteChunk(buf) = cmd {
                             let _ = free_tx.try_send(buf);
@@ -344,6 +352,10 @@ impl DiskWorker {
                                                 let mut left = start_offset;
                                                 let mut ok = true;
                                                 while left > 0 {
+                                                    if af.load(Ordering::Acquire) {
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                     let want = (left as usize).min(tmp.len());
                                                     match pf.read(&mut tmp[..want]) {
                                                         Ok(0) => {
@@ -375,8 +387,7 @@ impl DiskWorker {
                                     ctx
                                 }
                             };
-                            fi.store(item_idx, Ordering::Relaxed);
-                            fo.store(start_offset, Ordering::Relaxed);
+                            set_pos(item_idx, start_offset);
                             active = Some((
                                 item_idx,
                                 rel_path,
@@ -388,13 +399,13 @@ impl DiskWorker {
                             ));
                         }
                         DiskCmd::WriteChunk(buf) => {
-                            if let Some((_, _, _, _, ref mut file, ref mut hasher, ref mut off)) = active {
+                            if let Some((item_idx, _, _, _, ref mut file, ref mut hasher, ref mut off)) = active {
                                 if let Err(e) = file.write_all(&buf) {
                                     fail(format!("Disk write failed: {e}"));
                                 } else {
                                     hasher.update(&buf);
                                     *off += buf.len() as u64;
-                                    fo.store(*off, Ordering::Relaxed);
+                                    set_pos(item_idx, *off);
                                 }
                             }
                             let _ = free_tx.try_send(buf);
@@ -419,8 +430,7 @@ impl DiskWorker {
                                 fail(format!("Finalize file failed: {e}"));
                                 continue;
                             }
-                            fi.store(item_idx.saturating_add(1), Ordering::Relaxed);
-                            fo.store(0, Ordering::Relaxed);
+                            set_pos(item_idx.saturating_add(1), 0);
                         }
                     }
                 }
@@ -428,17 +438,17 @@ impl DiskWorker {
                     let _ = file.flush();
                 }
             })
-            .expect("spawn p2p disk writer thread");
+            .map_err(|e| TransportError::Io(format!("Failed to spawn disk writer thread: {e}")))?;
 
-        Self {
+        Ok(Self {
             tx: Some(cmd_tx),
             free_rx,
+            abort_flag,
             err_flag,
             err_msg,
-            flushed_item,
-            flushed_offset,
+            flushed_pos,
             handle: Some(handle),
-        }
+        })
     }
 
     fn take_error(&self) -> Option<TransportError> {
@@ -477,27 +487,36 @@ impl DiskWorker {
     fn flush_and_join(mut self) -> Result<(u32, u64), TransportError> {
         self.tx.take();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            h.join()
+                .map_err(|_| TransportError::Io("Disk writer panicked".into()))?;
         }
         if let Some(err) = self.take_error() {
             return Err(err);
         }
-        Ok((
-            self.flushed_item.load(Ordering::Relaxed),
-            self.flushed_offset.load(Ordering::Relaxed),
-        ))
+        Ok(self.flushed_pos())
+    }
+
+    fn cancel_and_join(mut self) -> Result<(u32, u64), TransportError> {
+        self.abort_flag.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            h.join()
+                .map_err(|_| TransportError::Io("Disk writer panicked".into()))?;
+        }
+        Ok(self.flushed_pos())
     }
 
     fn flushed_pos(&self) -> (u32, u64) {
-        (
-            self.flushed_item.load(Ordering::Relaxed),
-            self.flushed_offset.load(Ordering::Relaxed),
-        )
+        self.flushed_pos
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((0, 0))
     }
 }
 
 impl Drop for DiskWorker {
     fn drop(&mut self) {
+        self.abort_flag.store(true, Ordering::Release);
         self.tx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -507,17 +526,15 @@ impl Drop for DiskWorker {
 
 fn finalize_part_with_retry(part_path: &Path, final_path: &Path) -> std::io::Result<()> {
     let mut last_err = None;
-    for attempt in 0..5u32 {
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-        }
+    for attempt in 0..10u32 {
         match fs::rename(part_path, final_path) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied;
+                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
                 last_err = Some(e);
-                if retryable && attempt < 4 {
-                    std::thread::sleep(Duration::from_millis(40));
+                if retryable && attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
                 break;
@@ -627,7 +644,7 @@ pub fn run_receiver_stream(
 
     // Decouple disk writes, SHA-256 hashing, and Defender-scanned renames onto a dedicated
     // bounded worker so UDP receive stays drained and SO_RCVBUF never overflows.
-    let disk = DiskWorker::spawn(expected_next_idx as u32, req_offset);
+    let disk = DiskWorker::spawn(expected_next_idx as u32, req_offset)?;
 
     // 3. Receive records until REC_BATCH_END.
     let res = (|| -> Result<(), TransportError> {
@@ -771,7 +788,11 @@ pub fn run_receiver_stream(
             Ok(manifest)
         }
         Err(err) => {
-            let flushed = disk.flush_and_join();
+            let flushed = if matches!(err, TransportError::PeerAborted(_)) {
+                disk.cancel_and_join()
+            } else {
+                disk.flush_and_join()
+            };
             if let Ok((final_idx, final_off)) = flushed {
                 on_progress(ProgressUpdate {
                     transferred_bytes: completed_bytes.min(total_bytes),

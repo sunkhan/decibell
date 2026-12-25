@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub use decibell_core::annotations::{
-    AnnotationMsg, MAX_STROKE_POINTS, MAX_TEXT_BYTES, SYNC_CHUNK_TARGET_BYTES, StrokeKind,
-    SyncSnapshotItem, SyncSnapshotShape, pack_sync_snapshots,
+    AnnotationMsg, MAX_STROKE_POINTS, MAX_TEXT_BYTES, SYNC_CHUNK_COMMUNITY_BYTES,
+    SYNC_CHUNK_P2P_BYTES, SYNC_CHUNK_TARGET_BYTES, StrokeKind, SyncSnapshotItem, SyncSnapshotShape,
+    pack_sync_snapshots,
 };
 use gpui::{Context, Task};
 
@@ -258,8 +259,11 @@ pub struct Annotations {
     /// Optional swatch override (`None` = deterministic per-UID color).
     pub color_override: Option<u8>,
     next_item_id: u32,
-    /// Per-watcher `RequestSync` cooldown timestamps on the stream host.
-    sync_cooldowns: HashMap<Uid, Instant>,
+    /// Per-(stream_owner, watcher) `RequestSync` cooldown timestamps on the stream host.
+    sync_cooldowns: HashMap<(Uid, Uid), Instant>,
+    /// Per-(stream_owner, watcher) denial reply cooldown timestamps so blocked/unauthorized
+    /// watchers cannot trigger reply amplification on the host.
+    deny_cooldowns: HashMap<(Uid, Uid), Instant>,
     /// Single one-shot wakeup timer for the earliest fade-start or expiry across all boards.
     expiry_deadline: Option<Instant>,
     _expiry_timer: Option<Task<()>>,
@@ -275,6 +279,7 @@ impl Default for Annotations {
             color_override: None,
             next_item_id: 1,
             sync_cooldowns: HashMap::new(),
+            deny_cooldowns: HashMap::new(),
             expiry_deadline: None,
             _expiry_timer: None,
         }
@@ -446,10 +451,13 @@ impl Annotations {
                     .iter_mut()
                     .find(|it| it.id == *id && it.author_uid == from_uid)
                 {
+                    // Never allow an out-of-order in-flight `finished: false` packet to
+                    // overwrite a finalized stroke's geometry or refresh its expiry timestamp.
+                    if existing.finished && !*finished {
+                        return;
+                    }
                     existing.color = c;
                     existing.pinned = *pinned;
-                    // Never allow an out-of-order in-flight `finished: false` packet to
-                    // revert an already-finalized stroke back to unfinished.
                     existing.finished = existing.finished || *finished;
                     existing.updated_at = now;
                     existing.shape = AnnotationShape::Stroke {
@@ -678,18 +686,18 @@ impl Annotations {
             self._expiry_timer = None;
             return;
         };
-        // Avoid respawning an identical or already-earlier timer on 30 Hz laser/stroke ticks.
+        let fire_at = deadline.max(now) + Duration::from_millis(16);
+        // Avoid respawning an already-pending timer on 30–80 Hz laser/stroke ticks (even
+        // when `deadline <= now` during an active fade, preventing timer starvation).
         if let Some(cur) = self.expiry_deadline
             && self._expiry_timer.is_some()
-            && cur <= deadline
+            && cur <= fire_at
             && cur > now
         {
             return;
         }
-        self.expiry_deadline = Some(deadline);
-        let delay = deadline
-            .saturating_duration_since(now)
-            .saturating_add(Duration::from_millis(16));
+        self.expiry_deadline = Some(fire_at);
+        let delay = fire_at.saturating_duration_since(now);
         self._expiry_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
@@ -746,10 +754,11 @@ impl Annotations {
         has_item || has_laser
     }
 
-    /// Enforce a per-watcher cooldown on host `RequestSync` replies so a spamming
-    /// watcher cannot trigger repeated board snapshot floods.
-    pub fn allow_sync_reply(&mut self, requester: Uid, now: Instant) -> bool {
-        if let Some(&last) = self.sync_cooldowns.get(&requester)
+    /// Enforce a per-(stream_owner, watcher) cooldown on host `RequestSync` replies so a
+    /// spamming watcher cannot trigger repeated board snapshot floods.
+    pub fn allow_sync_reply(&mut self, owner: Uid, requester: Uid, now: Instant) -> bool {
+        let key = (owner, requester);
+        if let Some(&last) = self.sync_cooldowns.get(&key)
             && now.saturating_duration_since(last) < SYNC_COOLDOWN
         {
             return false;
@@ -758,15 +767,38 @@ impl Annotations {
             self.sync_cooldowns
                 .retain(|_, &mut t| now.saturating_duration_since(t) < SYNC_COOLDOWN);
         }
-        self.sync_cooldowns.insert(requester, now);
+        self.sync_cooldowns.insert(key, now);
+        true
+    }
+
+    /// Enforce a per-(stream_owner, watcher) cooldown on host denial/revocation replies
+    /// (`PermissionState { allowed: false }` + `ClearUser`) so blocked or non-friend
+    /// watchers cannot amplify host outbound traffic.
+    pub fn allow_deny_reply(&mut self, owner: Uid, requester: Uid, now: Instant) -> bool {
+        let key = (owner, requester);
+        if let Some(&last) = self.deny_cooldowns.get(&key)
+            && now.saturating_duration_since(last) < SYNC_COOLDOWN
+        {
+            return false;
+        }
+        if self.deny_cooldowns.len() >= 256 {
+            self.deny_cooldowns
+                .retain(|_, &mut t| now.saturating_duration_since(t) < SYNC_COOLDOWN);
+        }
+        self.deny_cooldowns.insert(key, now);
         true
     }
 
     /// Pack all currently visible finished items on `owner`'s board (authored by
     /// the host or any viewer, both pinned and still-visible non-pinned) into
-    /// 1–3 [`AnnotationMsg::SyncSnapshot`] chunks preserving original author UIDs,
-    /// item IDs, and remaining fade lifetimes.
-    pub fn sync_messages(&mut self, owner: Uid, now: Instant) -> Vec<AnnotationMsg> {
+    /// [`AnnotationMsg::SyncSnapshot`] chunks sized for the active transport
+    /// (`SYNC_CHUNK_P2P_BYTES` in DM calls, `SYNC_CHUNK_COMMUNITY_BYTES` in voice channels).
+    pub fn sync_messages(
+        &mut self,
+        owner: Uid,
+        now: Instant,
+        max_body_bytes: usize,
+    ) -> Vec<AnnotationMsg> {
         let Some(board) = self.boards.get_mut(&owner) else {
             return Vec::new();
         };
@@ -809,12 +841,13 @@ impl Annotations {
                 })
             })
             .collect();
-        pack_sync_snapshots(items, SYNC_CHUNK_TARGET_BYTES)
+        pack_sync_snapshots(items, max_body_bytes)
     }
 
     pub fn clear_stream(&mut self, owner: Uid, focused: Option<Uid>, cx: &mut Context<Self>) {
         let had = self.boards.remove(&owner).is_some();
-        self.sync_cooldowns.clear();
+        self.sync_cooldowns.retain(|&(o, _), _| o != owner);
+        self.deny_cooldowns.retain(|&(o, _), _| o != owner);
         let deactivated = focused == Some(owner) && self.active;
         if deactivated {
             self.active = false;
@@ -828,9 +861,14 @@ impl Annotations {
     }
 
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        if !self.boards.is_empty() || self.active || !self.sync_cooldowns.is_empty() {
+        if !self.boards.is_empty()
+            || self.active
+            || !self.sync_cooldowns.is_empty()
+            || !self.deny_cooldowns.is_empty()
+        {
             self.boards.clear();
             self.sync_cooldowns.clear();
+            self.deny_cooldowns.clear();
             self.active = false;
             self.expiry_deadline = None;
             self._expiry_timer = None;
@@ -1016,7 +1054,7 @@ mod tests {
             },
         });
 
-        let synced = store.sync_messages(10, t0 + Duration::from_secs(2));
+        let synced = store.sync_messages(10, t0 + Duration::from_secs(2), SYNC_CHUNK_P2P_BYTES);
         assert_eq!(synced.len(), 1, "3 small items pack into 1 SyncSnapshot chunk");
         let AnnotationMsg::SyncSnapshot { items } = &synced[0] else {
             panic!("expected SyncSnapshot");
@@ -1029,20 +1067,27 @@ mod tests {
         assert!((items[2].remaining_ms as i32 - 5000).abs() <= 20);
 
         // Idempotent across repeated sync requests at the same timestamp.
-        assert_eq!(store.sync_messages(10, t0 + Duration::from_secs(2)), synced);
+        assert_eq!(
+            store.sync_messages(10, t0 + Duration::from_secs(2), SYNC_CHUNK_P2P_BYTES),
+            synced
+        );
         // After FADE_HOLD + FADE_OUT, only the two pinned items remain.
-        let after_fade = store.sync_messages(10, t0 + FADE_HOLD + FADE_OUT + Duration::from_secs(1));
+        let after_fade = store.sync_messages(
+            10,
+            t0 + FADE_HOLD + FADE_OUT + Duration::from_secs(1),
+            SYNC_CHUNK_COMMUNITY_BYTES,
+        );
         assert_eq!(after_fade.len(), 1);
         let AnnotationMsg::SyncSnapshot { items: pinned_only } = &after_fade[0] else {
             panic!("expected SyncSnapshot");
         };
         assert_eq!(pinned_only.len(), 2);
 
-        // Per-watcher RequestSync cooldown blocks repeat syncs for SYNC_COOLDOWN.
-        assert!(store.allow_sync_reply(44, t0));
-        assert!(!store.allow_sync_reply(44, t0 + Duration::from_secs(1)));
-        assert!(store.allow_sync_reply(55, t0 + Duration::from_secs(1)));
-        assert!(store.allow_sync_reply(44, t0 + SYNC_COOLDOWN));
+        // Per-(owner, watcher) RequestSync cooldown blocks repeat syncs for SYNC_COOLDOWN.
+        assert!(store.allow_sync_reply(10, 44, t0));
+        assert!(!store.allow_sync_reply(10, 44, t0 + Duration::from_secs(1)));
+        assert!(store.allow_sync_reply(10, 55, t0 + Duration::from_secs(1)));
+        assert!(store.allow_sync_reply(10, 44, t0 + SYNC_COOLDOWN));
     }
 
     #[test]

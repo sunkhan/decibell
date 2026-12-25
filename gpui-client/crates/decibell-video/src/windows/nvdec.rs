@@ -24,10 +24,11 @@ use crate::hub::StreamTarget;
 use crate::packet::Packet;
 use crate::stats::Counters;
 
-// Minimal kernel32 FFI for dynamic nvcuda.dll loading (avoids requiring Win32_System_LibraryLoader).
+// Minimal kernel32 FFI for dynamic nvcuda.dll loading restricted to System32.
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> c_int;
 }
@@ -46,6 +47,7 @@ const CUDA_SUCCESS: CuResult = 0;
 const CU_MEMORYTYPE_DEVICE: c_uint = 2;
 const CU_MEMORYTYPE_ARRAY: c_uint = 3;
 const CU_GRAPHICS_REGISTER_FLAGS_NONE: c_uint = 0;
+const CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD: c_uint = 2;
 
 /// `AVCUDADeviceContext` from `libavutil/hwcontext_cuda.h` (FFmpeg 8.0).
 #[repr(C)]
@@ -168,6 +170,7 @@ struct NvCudaLib {
     cu_mem_alloc: unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult,
     cu_mem_free: unsafe extern "system" fn(CuDevicePtr) -> CuResult,
     cu_memcpy_2d_async: unsafe extern "system" fn(*const CudaMemcpy2D, CuStream) -> CuResult,
+    cu_stream_synchronize: unsafe extern "system" fn(CuStream) -> CuResult,
     cu_module_load_data: unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult,
     cu_module_get_function:
         unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
@@ -187,6 +190,8 @@ struct NvCudaLib {
     ) -> CuResult,
     cu_graphics_d3d11_register_resource:
         unsafe extern "system" fn(*mut CuGraphicsResource, *mut c_void, c_uint) -> CuResult,
+    cu_graphics_resource_set_map_flags:
+        Option<unsafe extern "system" fn(CuGraphicsResource, c_uint) -> CuResult>,
     cu_graphics_unregister_resource: unsafe extern "system" fn(CuGraphicsResource) -> CuResult,
     cu_graphics_map_resources:
         unsafe extern "system" fn(c_uint, *mut CuGraphicsResource, CuStream) -> CuResult,
@@ -204,7 +209,11 @@ impl NvCudaLib {
     fn load() -> Result<&'static Self, String> {
         static LIB: OnceLock<Result<NvCudaLib, String>> = OnceLock::new();
         LIB.get_or_init(|| unsafe {
-            let module = LoadLibraryA(c"nvcuda.dll".as_ptr());
+            let module = LoadLibraryExA(
+                c"nvcuda.dll".as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if module.is_null() {
                 return Err("nvcuda.dll could not be loaded (no NVIDIA driver)".into());
             }
@@ -221,6 +230,14 @@ impl NvCudaLib {
                     std::mem::transmute(ptr)
                 }};
             }
+            let set_map_flags_ptr = {
+                let p = GetProcAddress(module, c"cuGraphicsResourceSetMapFlags_v2".as_ptr());
+                if p.is_null() {
+                    GetProcAddress(module, c"cuGraphicsResourceSetMapFlags".as_ptr())
+                } else {
+                    p
+                }
+            };
             let lib = NvCudaLib {
                 _module: module,
                 cu_init: sym!(c"cuInit"),
@@ -230,11 +247,14 @@ impl NvCudaLib {
                 cu_mem_alloc: sym!(c"cuMemAlloc_v2"),
                 cu_mem_free: sym!(c"cuMemFree_v2"),
                 cu_memcpy_2d_async: sym!(c"cuMemcpy2DAsync_v2"),
+                cu_stream_synchronize: sym!(c"cuStreamSynchronize"),
                 cu_module_load_data: sym!(c"cuModuleLoadData"),
                 cu_module_get_function: sym!(c"cuModuleGetFunction"),
                 cu_module_unload: sym!(c"cuModuleUnload"),
                 cu_launch_kernel: sym!(c"cuLaunchKernel"),
                 cu_graphics_d3d11_register_resource: sym!(c"cuGraphicsD3D11RegisterResource"),
+                cu_graphics_resource_set_map_flags: (!set_map_flags_ptr.is_null())
+                    .then(|| std::mem::transmute(set_map_flags_ptr)),
                 cu_graphics_unregister_resource: sym!(c"cuGraphicsUnregisterResource"),
                 cu_graphics_map_resources: sym!(c"cuGraphicsMapResources"),
                 cu_graphics_unmap_resources: sym!(c"cuGraphicsUnmapResources"),
@@ -279,6 +299,9 @@ pub(crate) struct WinCudaDevice {
     hw_device: *mut ff::AVBufferRef,
     ctx: CuContext,
     stream: CuStream,
+    /// Owning D3D11 device identity (`None` in standalone adapter tests). Prevents reusing a
+    /// TDR-poisoned or wrong-adapter CUDA context across device loss or adapter switches.
+    d3d_device: Option<gpui_windows::windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     uv_kernel: Mutex<Option<UvKernel>>,
 }
 
@@ -287,7 +310,10 @@ unsafe impl Send for WinCudaDevice {}
 unsafe impl Sync for WinCudaDevice {}
 
 impl WinCudaDevice {
-    pub fn open_for_adapter(adapter: *mut c_void) -> DecodeResult<Arc<Self>> {
+    pub fn open_for_adapter(
+        adapter: *mut c_void,
+        d3d_device: Option<gpui_windows::windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    ) -> DecodeResult<Arc<Self>> {
         let lib = NvCudaLib::load().map_err(DecodeError::decoder)?;
         let mut ordinal: CuDevice = -1;
         // Safety: `adapter` is a live `IDXGIAdapter*` from GPUI's `D3d11Devices`.
@@ -325,12 +351,43 @@ impl WinCudaDevice {
             hw_device,
             ctx,
             stream,
+            d3d_device,
             uv_kernel: Mutex::new(None),
         }))
     }
 
     pub fn open(device: &GpuDevice) -> DecodeResult<Arc<Self>> {
-        Self::open_for_adapter(device.devices.adapter.as_raw())
+        Self::open_for_adapter(
+            device.devices.adapter.as_raw(),
+            Some(device.device().clone()),
+        )
+    }
+
+    pub fn matches_device(
+        &self,
+        d3d: &gpui_windows::windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    ) -> bool {
+        self.d3d_device.as_ref().is_some_and(|owned| owned == d3d)
+    }
+
+    /// Blocks (sleeping via `CU_CTX_SCHED_BLOCKING_SYNC`) until every queued CUDA copy and
+    /// PTX kernel on `self.stream` has completed. Must be called *after* releasing
+    /// `GpuDevice::lock()` and *before* unmapping the decoded CUVID frame (`unref_frame()`).
+    pub fn sync_stream(&self) -> DecodeResult<()> {
+        let lib = self.lib;
+        unsafe {
+            let r = (lib.cu_ctx_push_current)(self.ctx);
+            if r != CUDA_SUCCESS {
+                return Err(cu_err("cuCtxPushCurrent (sync)", r));
+            }
+            let sync = (lib.cu_stream_synchronize)(self.stream);
+            let mut dummy: CuContext = std::ptr::null_mut();
+            let _ = (lib.cu_ctx_pop_current)(&mut dummy);
+            if sync != CUDA_SUCCESS {
+                return Err(cu_err("cuStreamSynchronize", sync));
+            }
+        }
+        Ok(())
     }
 
     /// Ensures the embedded PTX 4:4:4 UV-interleave kernel is loaded on `self.ctx`.
@@ -380,12 +437,14 @@ impl Drop for WinCudaDevice {
 /// `cuMemcpy2DAsync` / PTX unpack straight into VRAM.
 struct WinCudaSlots {
     // Field order is drop order: registered CUDA resources & scratch are freed in `Drop`
-    // while `ring` (D3D11 textures) and `cuda` (CUDA context) are still alive.
+    // while `ring` (D3D11 textures), `cuda` (CUDA context), and `device` (context lock)
+    // are still alive.
     resources: Vec<[CuGraphicsResource; 2]>,
     uv_scratch: CuDevicePtr,
     uv_pitch: usize,
     ring: SlotRing,
     cuda: Arc<WinCudaDevice>,
+    device: Arc<GpuDevice>,
 }
 
 // Safety: CUDA handles used by one decoder thread.
@@ -407,6 +466,7 @@ impl WinCudaSlots {
             uv_pitch: 0,
             ring,
             cuda: cuda.clone(),
+            device: device.clone(),
         };
         let lib = cuda.lib;
         let _held = device.lock();
@@ -452,6 +512,10 @@ impl WinCudaSlots {
                         let _ = (lib.cu_graphics_unregister_resource)(luma_res);
                         return Err(cu_err("cuGraphicsD3D11RegisterResource (chroma)", r));
                     }
+                    if let Some(set_flags) = lib.cu_graphics_resource_set_map_flags {
+                        let _ = set_flags(luma_res, CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD);
+                        let _ = set_flags(chroma_res, CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD);
+                    }
                     slots.resources.push([luma_res, chroma_res]);
                 }
                 Ok(())
@@ -467,6 +531,11 @@ impl WinCudaSlots {
 impl Drop for WinCudaSlots {
     fn drop(&mut self) {
         let lib = self.cuda.lib;
+        // Wait for any queued work on `cuda.stream` before touching D3D11 interop, then hold
+        // the shared D3D11 immediate context lock around `cuGraphicsUnregisterResource` so
+        // GPUI's main render thread cannot race D3D11 interop teardown.
+        let _ = self.cuda.sync_stream();
+        let _held = self.device.lock();
         unsafe {
             let mut dummy: CuContext = std::ptr::null_mut();
             if (lib.cu_ctx_push_current)(self.cuda.ctx) != CUDA_SUCCESS {
@@ -552,6 +621,7 @@ impl WinNvdecDecoder {
             )));
         }
         let (width, height) = (info.width, info.height);
+        let nv12_chroma_bytes = width.div_ceil(2) * 2;
         let missing = if is_444 {
             info.data[0].is_null()
                 || info.data[1].is_null()
@@ -559,11 +629,16 @@ impl WinNvdecDecoder {
                 || info.linesize[0] <= 0
                 || info.linesize[1] <= 0
                 || info.linesize[2] <= 0
+                || (info.linesize[0] as u32) < width
+                || (info.linesize[1] as u32) < width
+                || (info.linesize[2] as u32) < width
         } else {
             info.data[0].is_null()
                 || info.data[1].is_null()
                 || info.linesize[0] <= 0
                 || info.linesize[1] <= 0
+                || (info.linesize[0] as u32) < width
+                || (info.linesize[1] as u32) < nv12_chroma_bytes
         };
         if width == 0 || height == 0 || missing {
             return Err(DecodeError::decoder("the NVDEC decoder returned an empty picture"));
@@ -614,6 +689,11 @@ impl WinNvdecDecoder {
                 uv_pitch,
             )?;
         }
+        // Synchronize `cuda.stream` *after* releasing `self.device.lock()` (so GPUI's render
+        // thread is never stalled) and *before* publishing the slot or calling `unref_frame()`
+        // (`cuvidUnmapVideoFrame64`), guaranteeing the decoded CUVID surface is never unmapped
+        // while `cuMemcpy2DAsync` / `interleave_uv_444` is still reading it in VRAM.
+        self.cuda.sync_stream()?;
         if self.device.lost() {
             return Err(DecodeError::device_lost(
                 "the renderer's GPU device was removed",
@@ -915,7 +995,7 @@ mod tests {
         let (d3d, ctx) = (d3d.unwrap(), ctx.unwrap());
         let dxgi: IDXGIDevice = d3d.cast().expect("IDXGIDevice");
         let adapter: IDXGIAdapter = unsafe { dxgi.GetAdapter() }.expect("IDXGIAdapter");
-        let cuda = match WinCudaDevice::open_for_adapter(adapter.as_raw()) {
+        let cuda = match WinCudaDevice::open_for_adapter(adapter.as_raw(), Some(d3d.clone())) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("skipping Windows NVDEC E2E test (not NVIDIA/CUDA): {err}");
@@ -1047,6 +1127,7 @@ mod tests {
 
         copy_cuda_frame_to_d3d11(&cuda, &info, true, &mut res_pair, uv_scratch, uv_pitch)
             .expect("zero-copy CUDA 4:4:4 -> D3D11 R8+R8G8");
+        cuda.sync_stream().expect("cuStreamSynchronize");
 
         let got_y = readback(&d3d, &ctx, &luma_tex, DXGI_FORMAT_R8_UNORM, width, height, 1);
         let got_uv = readback(&d3d, &ctx, &chroma_tex, DXGI_FORMAT_R8G8_UNORM, width, height, 2);

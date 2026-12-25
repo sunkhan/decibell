@@ -444,6 +444,11 @@ fn find_hevc_sps_annexb(data: &[u8]) -> Option<&[u8]> {
                 if nal_type == 33 {
                     return Some(&data[nal_start..end]);
                 }
+                // Parameter sets always precede VCL slice NALs (`nal_type < 32`) in Annex B
+                // access units; stop early so keyframes without an inline SPS stay O(1).
+                if nal_type < 32 {
+                    return None;
+                }
                 i = end;
                 continue;
             }

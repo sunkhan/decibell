@@ -264,7 +264,9 @@ impl CudaSlots {
         };
         for index in 0..slots.ring.slots().len() {
             let memory = slots.ring.slots()[index].memory;
-            let mut planes = [DbvCudaPlane::default(); 2];
+            // Push the slot entry first so any partial error (including `get_memory_fd` on
+            // the chroma plane) is cleaned up by `CudaSlots::drop` without leaking luma.
+            slots.planes.push([DbvCudaPlane::default(); 2]);
             for (plane, (width, height, channels)) in
                 [(width, height, 1), (chroma_width, chroma_height, 2)]
                     .into_iter()
@@ -289,7 +291,7 @@ impl CudaSlots {
                         width as c_int,
                         height as c_int,
                         channels,
-                        &mut planes[plane],
+                        &mut slots.planes[index][plane],
                         err,
                         err_len,
                     )
@@ -300,14 +302,11 @@ impl CudaSlots {
                         // Safety: ours, open.
                         unsafe { libc::close(fd) };
                     }
-                    // The planes imported so far go with `slots`.
-                    slots.planes.push(planes);
                     return Err(DecodeError::decoder(format!(
                         "NVDEC: importing a {width}x{height} image into CUDA: {message}"
                     )));
                 }
             }
-            slots.planes.push(planes);
         }
         Ok(slots)
     }
@@ -477,6 +476,7 @@ impl NvdecDecoder {
             )));
         }
         let (width, height) = (info.width, info.height);
+        let nv12_chroma_bytes = width.div_ceil(2) * 2;
         let missing_planes = if is_444 {
             info.data[0].is_null()
                 || info.data[1].is_null()
@@ -484,11 +484,16 @@ impl NvdecDecoder {
                 || info.linesize[0] <= 0
                 || info.linesize[1] <= 0
                 || info.linesize[2] <= 0
+                || (info.linesize[0] as u32) < width
+                || (info.linesize[1] as u32) < width
+                || (info.linesize[2] as u32) < width
         } else {
             info.data[0].is_null()
                 || info.data[1].is_null()
                 || info.linesize[0] <= 0
                 || info.linesize[1] <= 0
+                || (info.linesize[0] as u32) < width
+                || (info.linesize[1] as u32) < nv12_chroma_bytes
         };
         if width == 0 || height == 0 || missing_planes {
             return Err(DecodeError::decoder("the decoder returned an empty picture"));

@@ -204,6 +204,9 @@ pub async fn shutdown() -> Result<(), CoreError> {
         crate::activity::stop();
         crate::presence::reset();
         media::watched_streams_clear();
+        crate::remote_input::set_udp_transport(None);
+        crate::api::annotations::set_p2p_udp_transport(None);
+        crate::api::annotations::set_community_transport(None);
 
         // Drop in reverse start-up order: media engines first (they may
         // still be pushing packets through the voice socket), then voice

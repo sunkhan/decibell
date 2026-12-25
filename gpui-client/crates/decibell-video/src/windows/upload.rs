@@ -19,7 +19,9 @@ use gpui_windows::windows::Win32::Graphics::Dxgi::Common::{
 
 use super::slots::{SlotRing, SlotTextures, read_luma_row};
 use super::{GpuDevice, classify, d3d_error, surface_color};
-use crate::decode::{Chroma, DecodeError, DecodeResult, FrameCx, SwPicture, Uploader};
+use crate::decode::{
+    Chroma, DecodeError, DecodeResult, FrameCx, SwPicture, Uploader, interleave_uv_row,
+};
 
 struct DynamicUploadPair {
     luma: ID3D11Texture2D,
@@ -102,10 +104,11 @@ impl D3d11Uploader {
         {
             self.slots = None;
             self.upload = None;
-            self.slots = Some(SlotRing::new(&self.device, width, height, color, false, chroma_full)?);
+            let new_slots = SlotRing::new(&self.device, width, height, color, false, chroma_full)?;
             let luma = dynamic_texture(&self.device, DXGI_FORMAT_R8_UNORM, width, height)?;
             let chroma =
                 dynamic_texture(&self.device, DXGI_FORMAT_R8G8_UNORM, chroma_width, chroma_height)?;
+            self.slots = Some(new_slots);
             self.upload = Some(DynamicUploadPair { luma, chroma });
         }
         let Some(slot) = self.slots.as_mut().and_then(|slots| slots.free(color)) else {
@@ -185,52 +188,59 @@ impl D3d11Uploader {
         //    GPUI's render thread runs unblocked.
         let luma_pitch = luma_map.RowPitch as usize;
         let chroma_pitch = chroma_map.RowPitch as usize;
-        if luma_pitch >= luma_row && chroma_pitch >= chroma_row && !luma_map.pData.is_null() && !chroma_map.pData.is_null() {
-            // Safety: `Map` succeeded on `height` / `chroma_height` rows of `RowPitch` bytes.
+        if luma_pitch < luma_row
+            || chroma_pitch < chroma_row
+            || luma_map.pData.is_null()
+            || chroma_map.pData.is_null()
+        {
+            let _held = self.device.lock();
+            let context = self.device.context();
             unsafe {
-                let luma_dst = std::slice::from_raw_parts_mut(
-                    luma_map.pData.cast::<u8>(),
-                    luma_pitch * height as usize,
-                );
-                if picture.luma.stride == luma_pitch && luma_pitch == luma_row {
-                    let bytes = luma_row * height as usize;
-                    luma_dst[..bytes].copy_from_slice(&picture.luma.bytes[..bytes]);
-                } else {
-                    for y in 0..height as usize {
-                        let dst = &mut luma_dst[y * luma_pitch..y * luma_pitch + luma_row];
-                        dst.copy_from_slice(picture.luma.row(y, luma_row));
-                    }
+                context.Unmap(&upload.luma, 0);
+                context.Unmap(&upload.chroma, 0);
+            }
+            return Err(DecodeError::decoder(
+                "Map returned an invalid pitch or null pointer for upload textures",
+            ));
+        }
+        // Safety: `Map` succeeded on `height` / `chroma_height` rows of `RowPitch` bytes.
+        unsafe {
+            let luma_dst = std::slice::from_raw_parts_mut(
+                luma_map.pData.cast::<u8>(),
+                luma_pitch * height as usize,
+            );
+            if picture.luma.stride == luma_pitch && luma_pitch == luma_row {
+                let bytes = luma_row * height as usize;
+                luma_dst[..bytes].copy_from_slice(&picture.luma.bytes[..bytes]);
+            } else {
+                for y in 0..height as usize {
+                    let dst = &mut luma_dst[y * luma_pitch..y * luma_pitch + luma_row];
+                    dst.copy_from_slice(picture.luma.row(y, luma_row));
                 }
+            }
 
-                let chroma_dst = std::slice::from_raw_parts_mut(
-                    chroma_map.pData.cast::<u8>(),
-                    chroma_pitch * chroma_height as usize,
-                );
-                match &picture.chroma {
-                    Chroma::Interleaved(plane) => {
-                        if plane.stride == chroma_pitch && chroma_pitch == chroma_row {
-                            let bytes = chroma_row * chroma_height as usize;
-                            chroma_dst[..bytes].copy_from_slice(&plane.bytes[..bytes]);
-                        } else {
-                            for y in 0..chroma_height as usize {
-                                let dst =
-                                    &mut chroma_dst[y * chroma_pitch..y * chroma_pitch + chroma_row];
-                                dst.copy_from_slice(plane.row(y, chroma_row));
-                            }
-                        }
-                    }
-                    Chroma::Planar(u, v) => {
+            let chroma_dst = std::slice::from_raw_parts_mut(
+                chroma_map.pData.cast::<u8>(),
+                chroma_pitch * chroma_height as usize,
+            );
+            match &picture.chroma {
+                Chroma::Interleaved(plane) => {
+                    if plane.stride == chroma_pitch && chroma_pitch == chroma_row {
+                        let bytes = chroma_row * chroma_height as usize;
+                        chroma_dst[..bytes].copy_from_slice(&plane.bytes[..bytes]);
+                    } else {
                         for y in 0..chroma_height as usize {
                             let dst =
                                 &mut chroma_dst[y * chroma_pitch..y * chroma_pitch + chroma_row];
-                            let (u_row, v_row) = (u.row(y, half), v.row(y, half));
-                            for ((pair, u_px), v_px) in
-                                dst.as_chunks_mut::<2>().0.iter_mut().zip(u_row).zip(v_row)
-                            {
-                                pair[0] = *u_px;
-                                pair[1] = *v_px;
-                            }
+                            dst.copy_from_slice(plane.row(y, chroma_row));
                         }
+                    }
+                }
+                Chroma::Planar(u, v) => {
+                    for y in 0..chroma_height as usize {
+                        let dst =
+                            &mut chroma_dst[y * chroma_pitch..y * chroma_pitch + chroma_row];
+                        interleave_uv_row(dst, u.row(y, half), v.row(y, half));
                     }
                 }
             }

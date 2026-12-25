@@ -595,6 +595,24 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 pm.kind.as_str()
             );
 
+            // Bind the P2P annotation transport BEFORE `VoiceEngine::start_p2p` spawns the
+            // media receive thread so early reliable annotation packets are never dropped.
+            {
+                let s = state_arc.lock().await;
+                let still_ours = s.active_call.as_ref().map(|a| a.call_id == call_id).unwrap_or(false);
+                if stop.load(Ordering::Relaxed) || !still_ours || s.voice_engine.is_some() {
+                    return;
+                }
+                if let Some(peer_uid) = s.active_call.as_ref().map(|a| a.peer_uid) {
+                    crate::api::annotations::set_p2p_udp_transport(Some((
+                        media.clone(),
+                        s.uid,
+                        peer_uid,
+                    )));
+                }
+            }
+
+            let media_for_cleanup = media.clone();
             let mut engine = match VoiceEngine::start_p2p(
                 voice.clone(),
                 media,
@@ -606,6 +624,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
             ) {
                 Ok(e) => e,
                 Err(e) => {
+                    crate::api::annotations::clear_p2p_udp_transport_if(&media_for_cleanup);
                     let mut s = state_arc.lock().await;
                     if s.active_call.as_ref().map(|a| a.call_id == call_id).unwrap_or(false) {
                         s.active_call = None;
@@ -626,6 +645,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 if stop.load(Ordering::Relaxed) || !still_ours || s.voice_engine.is_some() {
                     // call_end raced us (or a channel join slipped in): tear the
                     // fresh engine straight back down.
+                    crate::api::annotations::clear_p2p_udp_transport_if(&media_for_cleanup);
                     drop(s);
                     crate::api::voice::stop_voice_engine_background(Some(engine));
                     return;
@@ -633,13 +653,6 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 // The user's mute and deafen, as join_voice_channel hands them.
                 engine.set_mic(s.voice_mic);
                 crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
-                if let Some(peer_uid) = s.active_call.as_ref().map(|a| a.peer_uid) {
-                    crate::api::annotations::set_p2p_udp_transport(Some((
-                        engine.media_socket(),
-                        s.uid,
-                        peer_uid,
-                    )));
-                }
                 let is_muted = s.voice_mic.muted();
                 let is_deafened = s.voice_mic.deafened();
                 s.voice_engine = Some(engine);

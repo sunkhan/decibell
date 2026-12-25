@@ -1720,6 +1720,8 @@ message StartStreamRequest {
   bool annotations_enabled = 11;
   // True when only accepted friends may annotate this stream.
   bool annotations_friends_only = 12;
+  // Optional initial list of account UIDs blocked from annotating this stream (capped at 256).
+  repeated int64 blocked_annotators = 13;
 }
 
 message StopStreamRequest {
