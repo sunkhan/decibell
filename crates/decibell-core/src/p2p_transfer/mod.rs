@@ -32,8 +32,9 @@ use crate::state::{self, AppState};
 
 use framing::{run_receiver_stream, run_sender_stream, ReceiverSpec};
 use manifest::{
-    conflicts_with_reserved, normalize_path_key, sanitize_remote_rel_path, scan_local_paths,
-    unique_dest_path_avoiding, with_part, BatchManifest, LocalBatch, MAX_OFFER_PREVIEW_ITEMS,
+    conflicts_with_reserved, dest_dir_inside_reserved, normalize_path_key,
+    sanitize_remote_rel_path, scan_local_paths, unique_dest_path_avoiding, with_part,
+    BatchManifest, LocalBatch, MAX_OFFER_PREVIEW_ITEMS,
 };
 use transport::{
     CtrlMessage, ReliableReceiver, ReliableSender, TransportError, CTRL_ABORT, CTRL_PAUSE,
@@ -269,8 +270,11 @@ impl P2pTransferManager {
         self.download_limit_bps.store(download_bps, Ordering::Relaxed);
     }
 
-    /// Tear down all active workers and clear state (called on logout).
+    /// Tear down all active workers, schedule `.part` cleanup for every incomplete receiver
+    /// transfer (active, paused, resumable-failed, reconnecting, or pending-delete), and
+    /// clear state (called on logout).
     pub fn shutdown_all(&mut self) {
+        let mut to_clean: Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)> = Vec::new();
         for entry in self.entries.values_mut() {
             if let Some(active) = entry.active.take() {
                 if let Some(sock) = active.sock {
@@ -285,11 +289,38 @@ impl P2pTransferManager {
                 active.abort.store(true, Ordering::Release);
                 active.stop.store(true, Ordering::Release);
             }
+            if entry.snapshot.direction == TransferDirection::Receive
+                && entry.snapshot.state != TransferState::Done
+            {
+                let mut parts = Vec::new();
+                if let Some(p) = entry.pending_delete_part.take() {
+                    parts.push(p);
+                }
+                if let Some(p) = current_part_path(entry) {
+                    if !parts.contains(&p) {
+                        parts.push(p);
+                    }
+                }
+                for p in parts {
+                    to_clean.push((p, entry.worker_lock.clone()));
+                }
+            }
             entry.pending_handshake = None;
             entry.outbound_resume_epoch = None;
         }
         self.entries.clear();
         self.privacy_enabled = true;
+        if !to_clean.is_empty() {
+            crate::rt::spawn(async move {
+                for (path, wl) in to_clean {
+                    let _ = wl.lock().await;
+                    let _ = crate::rt::spawn_blocking(move || {
+                        let _ = std::fs::remove_file(path);
+                    })
+                    .await;
+                }
+            });
+        }
     }
 }
 
@@ -703,6 +734,11 @@ pub async fn accept_offer(
                         .into(),
                 );
             }
+        } else if dest_dir_inside_reserved(&dest_dir, &reserved_dests) {
+            return Err(
+                "Destination folder is inside another active or resumable transfer's folder"
+                    .into(),
+            );
         }
         let remote_pub = entry
             .pending_offer_pub
@@ -2438,7 +2474,11 @@ async fn spawn_receiver_worker(
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
     let stop_finish = stop.clone();
-    let dest_info = Some((spec.dest_root.clone(), spec.is_folder));
+    let dest_info = Some((
+        spec.dest_root.clone(),
+        spec.is_folder,
+        spec.resume_part_path.clone(),
+    ));
     crate::rt::spawn(async move {
         let worker_guard = worker_lock.lock_owned().await;
         if stop.load(Ordering::Relaxed) {
@@ -2625,7 +2665,7 @@ async fn finish_worker(
     outcome: Result<Result<(), TransportError>, tokio::task::JoinError>,
     received_manifest: Option<BatchManifest>,
     final_pos: Option<(u32, u64, u64)>,
-    dest_info: Option<(PathBuf, bool)>,
+    dest_info: Option<(PathBuf, bool, Option<PathBuf>)>,
     worker_guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     let mut send_complete = false;
@@ -2641,7 +2681,7 @@ async fn finish_worker(
             // Entry was already removed (e.g., Cancel -> immediate Remove/Clear or logout)
             // while the receiver worker was exiting: clean up any leftover `.part` file.
             if !matches!(outcome, Ok(Ok(()))) {
-                if let Some((dest_root, is_folder)) = dest_info {
+                if let Some((dest_root, is_folder, resume_part)) = dest_info {
                     let idx = final_pos.map_or(0, |(i, _, _)| i);
                     let orphaned = part_path_for(
                         TransferDirection::Receive,
@@ -2649,7 +2689,8 @@ async fn finish_worker(
                         is_folder,
                         received_manifest.as_ref(),
                         idx,
-                    );
+                    )
+                    .or(resume_part);
                     drop(worker_guard);
                     drop(s);
                     if let Some(p) = orphaned {
@@ -2719,13 +2760,18 @@ async fn finish_worker(
         if matches!(outcome, Ok(Err(TransportError::Stopped))) {
             return;
         }
-        // Ignore exits from superseded workers (e.g. a slow-exiting prior epoch).
+        // Ignore exits from superseded workers (e.g. a slow-exiting prior epoch),
+        // except allow a completed transfer (`Ok(Ok(()))`) from the current epoch to
+        // finalize `Paused -> Done` if Pause raced right after the stream finished.
+        let completed_current = matches!(outcome, Ok(Ok(())))
+            && entry.resume_epoch == epoch
+            && !entry.snapshot.state.is_terminal();
         let is_current = entry.resume_epoch == epoch
             && entry
                 .active
                 .as_ref()
                 .is_some_and(|a| Arc::ptr_eq(&a.stop, &worker_stop));
-        if !is_current {
+        if !is_current && !completed_current {
             return;
         }
         entry.active = None;
@@ -2734,6 +2780,7 @@ async fn finish_worker(
                 clear_entry_payloads(entry);
                 entry.snapshot.state = TransferState::Done;
                 entry.snapshot.resumable = false;
+                entry.snapshot.paused_by_peer = false;
                 entry.snapshot.transferred_bytes = entry.snapshot.total_bytes;
                 entry.snapshot.speed_bps = 0.0;
                 entry.snapshot.eta_s = 0;

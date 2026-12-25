@@ -799,8 +799,10 @@ fn for_each_nal_for_codec<'a, E>(
     }
     if is_annex_b(data) {
         for_each_annex_b_nal(data, f)
-    } else {
+    } else if has_any_length_prefixed_nal(data) {
         for_each_length_prefixed_nal(data, f)
+    } else {
+        for_each_annex_b_nal(data, f)
     }
 }
 

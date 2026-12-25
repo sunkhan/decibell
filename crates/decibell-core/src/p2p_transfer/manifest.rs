@@ -479,6 +479,25 @@ pub fn conflicts_with_reserved(candidate: &Path, reserved: &[PathBuf]) -> bool {
     false
 }
 
+/// True when a parent destination directory `dest_dir` is equal to or nested inside any
+/// normalized active/resumable transfer destination (or its `.part` path) in `reserved`.
+/// Allows normal sibling downloads into a shared parent folder like `Downloads`.
+pub fn dest_dir_inside_reserved(dest_dir: &Path, reserved: &[PathBuf]) -> bool {
+    let nd = normalize_path_key(dest_dir);
+    if nd.as_os_str().is_empty() {
+        return false;
+    }
+    for nr in reserved {
+        if nr.as_os_str().is_empty() {
+            continue;
+        }
+        if nd == *nr || nd.starts_with(nr) || nd.starts_with(with_part(nr)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reserve a non-colliding path inside `dir` for a file or folder named `raw_name`.
 pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf {
     unique_dest_path_avoiding(dir, raw_name, is_folder, &[])

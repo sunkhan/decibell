@@ -525,7 +525,7 @@ impl DiskWorker {
     fn flush_and_join_with_keepalive(
         mut self,
         rx: &mut ReliableReceiver,
-    ) -> Result<(u32, u64), TransportError> {
+    ) -> ((u32, u64), Result<(), TransportError>) {
         self.tx.take();
         loop {
             match self.done_rx.recv_timeout(Duration::from_millis(200)) {
@@ -535,24 +535,38 @@ impl DiskWorker {
                 }
             }
         }
-        if let Some(h) = self.handle.take() {
+        let join_err = if let Some(h) = self.handle.take() {
             h.join()
-                .map_err(|_| TransportError::Io("Disk writer panicked".into()))?;
-        }
-        if let Some(err) = self.take_error() {
-            return Err(err);
-        }
-        Ok(self.flushed_pos())
+                .err()
+                .map(|_| TransportError::Io("Disk writer panicked".into()))
+        } else {
+            None
+        };
+        let pos = self.flushed_pos();
+        let res = if let Some(err) = self.take_error().or(join_err) {
+            Err(err)
+        } else {
+            Ok(())
+        };
+        (pos, res)
     }
 
-    fn cancel_and_join(mut self) -> Result<(u32, u64), TransportError> {
+    fn cancel_and_join(mut self) -> ((u32, u64), Result<(), TransportError>) {
         self.abort_flag.store(true, Ordering::Release);
         self.tx.take();
-        if let Some(h) = self.handle.take() {
+        let join_err = if let Some(h) = self.handle.take() {
             h.join()
-                .map_err(|_| TransportError::Io("Disk writer panicked".into()))?;
-        }
-        Ok(self.flushed_pos())
+                .err()
+                .map(|_| TransportError::Io("Disk writer panicked".into()))
+        } else {
+            None
+        };
+        let pos = self.flushed_pos();
+        let res = match join_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        (pos, res)
     }
 
     fn flushed_pos(&self) -> (u32, u64) {
@@ -826,10 +840,10 @@ pub fn run_receiver_stream(
     })();
 
     // Always flush and join the disk worker so `.part` reflects exact flushed offsets even on
-    // pause/stop/error, and report the final flushed position before returning!
+    // pause/stop/error, and ALWAYS report the final flushed position before returning!
     match res {
         Ok(()) => {
-            let (final_idx, final_off) = disk.flush_and_join_with_keepalive(rx)?;
+            let ((final_idx, final_off), disk_res) = disk.flush_and_join_with_keepalive(rx);
             on_progress(ProgressUpdate {
                 transferred_bytes: completed_bytes.min(total_bytes),
                 total_bytes,
@@ -837,28 +851,27 @@ pub fn run_receiver_stream(
                 current_item_offset: final_off,
                 item_changed: true,
             });
+            disk_res?;
             rx.send_batch_complete();
             Ok(manifest)
         }
         Err(err) => {
             let is_abort = matches!(err, TransportError::PeerAborted(_))
                 || spec.abort.as_ref().is_some_and(|a| a.load(Ordering::Acquire));
-            let flushed = if is_abort {
+            let ((final_idx, final_off), disk_res) = if is_abort {
                 disk.cancel_and_join()
             } else {
                 disk.flush_and_join_with_keepalive(rx)
             };
-            match flushed {
-                Ok((final_idx, final_off)) => {
-                    on_progress(ProgressUpdate {
-                        transferred_bytes: completed_bytes.min(total_bytes),
-                        total_bytes,
-                        current_item_index: final_idx,
-                        current_item_offset: final_off,
-                        item_changed: true,
-                    });
-                    Err(err)
-                }
+            on_progress(ProgressUpdate {
+                transferred_bytes: completed_bytes.min(total_bytes),
+                total_bytes,
+                current_item_index: final_idx,
+                current_item_offset: final_off,
+                item_changed: true,
+            });
+            match disk_res {
+                Ok(()) => Err(err),
                 Err(disk_err) => {
                     // Surface real disk/SHA-256 failures instead of hiding them behind
                     // a concurrent `Stopped` or `Timeout` so the cursor cannot advance past
