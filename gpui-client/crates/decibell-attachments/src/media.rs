@@ -23,12 +23,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Attachments, Error};
 
-/// Plaintext the pump keeps ahead of the reader.
+/// Plaintext the pump keeps ahead of the reader per active stream slot.
 pub const READ_AHEAD_BYTES: usize = 256 * 1024;
 const PIECE: usize = 64 * 1024;
 const PIECES: usize = READ_AHEAD_BYTES / PIECE;
 /// A forward seek this short reads through instead of re-requesting.
 const SKIP_THROUGH: u64 = 256 * 1024;
+/// Concurrent sequential stream slots kept per [`MediaReader`] (LRU).
+/// Two slots let a demuxer reading a non-interleaved MP4 (video at the front, audio at the end)
+/// keep both cursors flowing over 2 persistent HTTPS streams instead of tearing down and
+/// re-handshaking TLS on every 20 ms video/audio alternation. Interleaved files only ever open
+/// one slot.
+const STREAM_SLOTS: usize = 2;
 
 /// What every [`MediaReader`] of this process has pulled so far (self-tests and measurements:
 /// that a player reads by range, and how much of a sealed file a seek opens). Four relaxed
@@ -83,6 +89,44 @@ impl Drop for Pump {
     }
 }
 
+struct StreamSlot {
+    pump: Option<Pump>,
+    /// The piece currently buffered in memory and the file byte offset it starts at.
+    cur: Vec<u8>,
+    cur_start: u64,
+    cur_pos: usize,
+    /// File byte offset of the next byte `pump` will deliver (always `cur_start + cur.len()`).
+    pump_pos: u64,
+    last_used: u64,
+}
+
+impl StreamSlot {
+    fn new(start: u64, tick: u64) -> Self {
+        Self {
+            pump: None,
+            cur: Vec::new(),
+            cur_start: start,
+            cur_pos: 0,
+            pump_pos: start,
+            last_used: tick,
+        }
+    }
+
+    /// Returns the number of bytes to skip if this slot can serve `target` without opening a
+    /// new HTTP request (`Some(0)` if `target` is already inside `cur` or right at the cursor).
+    fn skip_distance(&self, target: u64) -> Option<u64> {
+        let cur_end = self.cur_start + self.cur.len() as u64;
+        if !self.cur.is_empty() && target >= self.cur_start && target < cur_end {
+            return Some(0);
+        }
+        let cursor = self.cur_start + self.cur_pos as u64;
+        if self.pump.is_some() && target >= cursor && target - cursor <= SKIP_THROUGH {
+            return Some(target - cursor);
+        }
+        None
+    }
+}
+
 /// Seekable plaintext of one attachment.
 pub struct MediaReader {
     svc: Arc<Attachments>,
@@ -90,20 +134,23 @@ pub struct MediaReader {
     id: i64,
     size: Option<u64>,
     pos: u64,
-    pump: Option<Pump>,
-    /// The piece being read and how far into it.
-    cur: Vec<u8>,
-    cur_pos: usize,
-    /// Bytes of the stream still to pass over before `pos` (a short forward seek):
-    /// `pos` = the stream's next byte + `pending_skip`.
-    pending_skip: u64,
+    slots: [Option<StreamSlot>; STREAM_SLOTS],
+    tick: u64,
 }
 
 impl MediaReader {
     /// A reader at byte 0. The size is learned from the key (sealed) or the first response.
     pub fn new(svc: Arc<Attachments>, server_id: &str, id: i64) -> Self {
         let size = svc.key(server_id, id).map(|k| k.size_bytes);
-        Self { svc, server_id: server_id.to_string(), id, size, pos: 0, pump: None, cur: Vec::new(), cur_pos: 0, pending_skip: 0 }
+        Self {
+            svc,
+            server_id: server_id.to_string(),
+            id,
+            size,
+            pos: 0,
+            slots: std::array::from_fn(|_| None),
+            tick: 0,
+        }
     }
 
     /// Plaintext size, once known (sealed: at once; plain: after the first read or
@@ -121,39 +168,69 @@ impl MediaReader {
         if let Some(s) = self.size {
             return Ok(s);
         }
-        self.ensure_pump().await?;
+        let (idx, _) = self.select_or_alloc_slot(self.pos);
+        self.ensure_slot_pump(idx).await?;
         self.size.ok_or(Error::Invalid("the server did not say how big the file is"))
     }
 
-    /// Move to `pos`. Cheap: nothing is requested until the next read. A short forward move
-    /// reads through what is (nearly) here; anything else re-requests from `pos`.
+    /// Move to `pos`. Cheap: nothing is requested until the next read. Kept stream slots
+    /// remain alive so alternating between two file regions (e.g. non-interleaved MP4 video
+    /// and audio) reuses existing connections without re-handshaking TLS.
     pub fn seek(&mut self, pos: u64) {
-        if pos == self.pos {
-            return;
-        }
-        let stream_pos = self.pos - self.pending_skip;
-        if pos >= stream_pos && pos - stream_pos <= SKIP_THROUGH && (self.pump.is_some() || self.cur_pos < self.cur.len()) {
-            self.pending_skip = pos - stream_pos;
-            self.pos = pos;
-            return;
-        }
-        self.restart_at(pos);
-    }
-
-    fn restart_at(&mut self, pos: u64) {
-        self.pump = None;
-        self.cur.clear();
-        self.cur_pos = 0;
         self.pos = pos;
-        self.pending_skip = 0;
     }
 
-    async fn ensure_pump(&mut self) -> Result<(), Error> {
-        if self.pump.is_some() {
-            return Ok(());
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Pick the best existing slot covering `target`, or allocate/evict the LRU slot at `target`.
+    /// Returns `(slot_index, reused_existing)`.
+    fn select_or_alloc_slot(&mut self, target: u64) -> (usize, bool) {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(s) = slot {
+                if let Some(dist) = s.skip_distance(target) {
+                    if best.is_none_or(|(_, bd)| dist < bd) {
+                        best = Some((i, dist));
+                    }
+                }
+            }
         }
+        let tick = self.next_tick();
+        if let Some((idx, _)) = best {
+            if let Some(s) = self.slots[idx].as_mut() {
+                s.last_used = tick;
+            }
+            return (idx, true);
+        }
+        let evict_idx = self
+            .slots
+            .iter()
+            .position(|s| s.is_none())
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.as_ref().map_or(0, |s| s.last_used))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        self.slots[evict_idx] = Some(StreamSlot::new(target, tick));
+        (evict_idx, false)
+    }
+
+    async fn ensure_slot_pump(&mut self, idx: usize) -> Result<(), Error> {
+        let start_pos = {
+            let slot = self.slots[idx].as_ref().expect("slot");
+            if slot.pump.is_some() {
+                return Ok(());
+            }
+            slot.pump_pos
+        };
         let stop = CancellationToken::new();
-        let mut stream = self.svc.open(&self.server_id, self.id, self.pos, None, Some(stop.clone())).await?;
+        let mut stream = self.svc.open(&self.server_id, self.id, start_pos, None, Some(stop.clone())).await?;
         if let Some(total) = stream.total() {
             self.size = Some(total);
         }
@@ -166,7 +243,7 @@ impl MediaReader {
         RANGES.fetch_add(1, Ordering::Relaxed);
         // For the totals: where the next piece starts and the sealed chunk last counted.
         let chunk_bytes = self.svc.key(&self.server_id, self.id).map(|k| k.chunk_bytes).filter(|c| *c > 0);
-        let (mut at, mut counted) = (self.pos, None::<u64>);
+        let (mut at, mut counted) = (start_pos, None::<u64>);
         self.svc.rt.spawn(async move {
             let mut piece = match free_rx.recv().await {
                 Some(p) => p,
@@ -217,7 +294,9 @@ impl MediaReader {
                 }
             }
         });
-        self.pump = Some(Pump { rx, free: free_tx, stop });
+        if let Some(slot) = self.slots[idx].as_mut() {
+            slot.pump = Some(Pump { rx, free: free_tx, stop });
+        }
         Ok(())
     }
 
@@ -226,44 +305,64 @@ impl MediaReader {
         if buf.is_empty() || self.size.is_some_and(|s| self.pos >= s) {
             return Ok(0);
         }
+        let (idx, mut reused) = self.select_or_alloc_slot(self.pos);
         loop {
-            if self.cur_pos < self.cur.len() {
-                if self.pending_skip > 0 {
-                    let n = (self.pending_skip as usize).min(self.cur.len() - self.cur_pos);
-                    self.cur_pos += n;
-                    self.pending_skip -= n as u64;
-                    continue;
+            // Fast path: `self.pos` is already inside this slot's buffered piece.
+            if let Some(slot) = self.slots[idx].as_mut() {
+                let cur_end = slot.cur_start + slot.cur.len() as u64;
+                if !slot.cur.is_empty() && self.pos >= slot.cur_start && self.pos < cur_end {
+                    slot.cur_pos = (self.pos - slot.cur_start) as usize;
+                    let n = buf.len().min(slot.cur.len() - slot.cur_pos);
+                    buf[..n].copy_from_slice(&slot.cur[slot.cur_pos..slot.cur_pos + n]);
+                    slot.cur_pos += n;
+                    self.pos += n as u64;
+                    READ.fetch_add(n as u64, Ordering::Relaxed);
+                    return Ok(n);
                 }
-                let n = buf.len().min(self.cur.len() - self.cur_pos);
-                buf[..n].copy_from_slice(&self.cur[self.cur_pos..self.cur_pos + n]);
-                self.cur_pos += n;
-                self.pos += n as u64;
-                READ.fetch_add(n as u64, Ordering::Relaxed);
-                return Ok(n);
             }
-            if self.pump.is_none() {
-                // A new request starts exactly at `pos`.
-                self.pending_skip = 0;
-            }
-            self.ensure_pump().await?;
-            let pump = self.pump.as_mut().expect("pump");
-            // Hand the spent piece back for reuse.
-            if self.cur.capacity() > 0 {
-                let mut spent = std::mem::take(&mut self.cur);
-                spent.clear();
-                let _ = pump.free.try_send(spent);
-            }
-            self.cur_pos = 0;
-            match pump.rx.recv().await {
-                Some(Ok(piece)) => self.cur = piece,
+            self.ensure_slot_pump(idx).await?;
+            let recv = {
+                let slot = self.slots[idx].as_mut().expect("slot");
+                let pump = slot.pump.as_mut().expect("pump");
+                if slot.cur.capacity() > 0 {
+                    let mut spent = std::mem::take(&mut slot.cur);
+                    spent.clear();
+                    let _ = pump.free.try_send(spent);
+                }
+                slot.cur_start = slot.pump_pos;
+                slot.cur_pos = 0;
+                pump.rx.recv().await
+            };
+            match recv {
+                Some(Ok(piece)) => {
+                    let slot = self.slots[idx].as_mut().expect("slot");
+                    slot.cur_start = slot.pump_pos;
+                    slot.pump_pos += piece.len() as u64;
+                    slot.cur = piece;
+                    slot.cur_pos = 0;
+                }
                 Some(Err(e)) => {
-                    self.pump = None;
+                    if reused {
+                        // A parked slot whose server keep-alive timed out after 30 s:
+                        // transparently reopen once at `self.pos`.
+                        let tick = self.next_tick();
+                        self.slots[idx] = Some(StreamSlot::new(self.pos, tick));
+                        reused = false;
+                        continue;
+                    }
+                    self.slots[idx] = None;
                     return Err(e);
                 }
                 None => {
-                    // End of the body: the end of the file.
-                    self.pump = None;
-                    self.pending_skip = 0;
+                    if let Some(slot) = self.slots[idx].as_mut() {
+                        slot.pump = None;
+                    }
+                    if reused && self.size.is_some_and(|s| self.pos < s) {
+                        let tick = self.next_tick();
+                        self.slots[idx] = Some(StreamSlot::new(self.pos, tick));
+                        reused = false;
+                        continue;
+                    }
                     if self.size.is_none() {
                         self.size = Some(self.pos);
                     }

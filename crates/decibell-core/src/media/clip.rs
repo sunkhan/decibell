@@ -25,6 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use super::clip_annotations::{
+    self, AnnotationTimeline, ClipAnnotationEvent, ClipAnnotatorInfo, compute_annotators,
+    slice_annotations_for_trim,
+};
 use super::codec::{
     OpusDecoder, OpusEncoder, StereoOpusDecoder, StereoOpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE,
     SAMPLE_RATE, STEREO_FRAME_SAMPLES,
@@ -40,6 +44,10 @@ pub const MAX_STREAM_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RECENT_CLIPS: usize = 3;
 /// Gap threshold (ms) below which adjacent speech packets merge into one timeline activity span.
 const SPEECH_SPAN_MERGE_GAP_MS: u64 = 350;
+/// Maximum number of annotation events kept per rolling stream buffer (~10 min / <512 KiB).
+const MAX_STREAM_ANNOTATIONS: usize = 2048;
+/// Retention window for stream annotations (10 min so pinned drawings drawn before clip start survive).
+const ANNOTATION_RETENTION_US: i64 = 10 * 60 * 1_000_000;
 /// Stereo Opus bitrate for mixed clip audio tracks.
 const CLIP_AUDIO_BITRATE_BPS: i32 = 192_000;
 
@@ -123,6 +131,9 @@ pub struct SavedClipInfo {
     /// Keyframe timestamps in ms relative to clip start (for Trimmer visual indicators).
     pub keyframe_ms: Vec<u64>,
     pub speakers: Vec<ClipSpeakerInfo>,
+    /// Participants who drew annotations visible during this clip (for per-user toggles).
+    #[serde(default)]
+    pub annotators: Vec<ClipAnnotatorInfo>,
 }
 
 /// Metadata for importing a server-frozen `.dcdvr` clip into the local Clip Trimmer.
@@ -150,6 +161,13 @@ pub struct ExportEditedClipRequest {
     pub include_voice: bool,
     /// Speaker UIDs explicitly muted in the Trimmer.
     pub muted_speaker_uids: Vec<i64>,
+    /// When `true` and visible annotations exist in `[start_ms, end_ms]`, burns active
+    /// stream annotations into the exported MP4 video frames.
+    #[serde(default)]
+    pub include_annotations: bool,
+    /// Annotator UIDs explicitly hidden in the Trimmer.
+    #[serde(default)]
+    pub hidden_annotator_uids: Vec<i64>,
     /// Track layout (`Single` when sharing to chat, or user choice when saving to disk).
     pub export_tracks: ClipExportTracks,
     /// Optional explicit destination path. When `None`, overwrites the clip's file in place
@@ -219,6 +237,7 @@ struct StreamBuffer {
     param_fingerprint: Option<Vec<u8>>,
     total_video_bytes: usize,
     stream_audio: VecDeque<BufferedOpusPacket>,
+    annotations: VecDeque<ClipAnnotationEvent>,
 }
 
 impl StreamBuffer {
@@ -237,6 +256,21 @@ impl StreamBuffer {
             param_fingerprint: None,
             total_video_bytes: 0,
             stream_audio: VecDeque::new(),
+            annotations: VecDeque::new(),
+        }
+    }
+
+    fn push_annotation(&mut self, pts_us: i64, from_uid: i64, body: &[u8]) {
+        self.annotations.push_back(ClipAnnotationEvent {
+            pts_us,
+            from_uid,
+            body: body.to_vec(),
+        });
+        let cutoff = pts_us - ANNOTATION_RETENTION_US;
+        while self.annotations.len() > MAX_STREAM_ANNOTATIONS
+            || self.annotations.front().is_some_and(|a| a.pts_us < cutoff)
+        {
+            self.annotations.pop_front();
         }
     }
 
@@ -410,13 +444,15 @@ struct VoicePeerBuffer {
     packets: VecDeque<BufferedOpusPacket>,
 }
 
-/// Compact per-clip audio state kept in LRU (video lives on disk in the saved MP4!).
+/// Compact per-clip audio & vector annotation state kept in LRU (video lives on disk!).
 struct RecentClipData {
     info: SavedClipInfo,
     /// Relative stream audio Opus packets (pts_us relative to clip start `0`).
     stream_audio: Vec<BufferedOpusPacket>,
     /// Relative per-speaker voice Opus packets (pts_us relative to clip start `0`).
     voice_by_uid: BTreeMap<i64, Vec<BufferedOpusPacket>>,
+    /// Relative stream annotation events (may include `pts_us < 0` for pre-clip pinned items).
+    annotations: Vec<ClipAnnotationEvent>,
 }
 
 /// Snapshot taken quickly under the recorder locks so muxing & Opus mixing run lock-free on a
@@ -435,6 +471,8 @@ struct ClipSnapshot {
     stream_audio: Vec<BufferedOpusPacket>,
     voice_by_uid: BTreeMap<i64, Vec<BufferedOpusPacket>>,
     speakers: Vec<ClipSpeakerInfo>,
+    annotations: Vec<ClipAnnotationEvent>,
+    annotators: Vec<ClipAnnotatorInfo>,
     settings: ClipSettings,
 }
 
@@ -1099,6 +1137,34 @@ impl ClipRecorder {
     }
 
     /// Whether a given source currently has at least one buffered keyframe ready to clip.
+    /// Record an inbound or outbound live stream annotation for any actively buffered stream
+    /// (local clipping hot path — lock-free immediate return when disabled or idle).
+    pub fn record_annotation(&self, stream_owner_uid: i64, from_uid: i64, body: &[u8]) {
+        if !is_enabled() || body.is_empty() || from_uid <= 0 {
+            return;
+        }
+        let active = self.active_streams.load(Ordering::Relaxed);
+        if active == 0 {
+            return;
+        }
+        let ts = now_us();
+        let own_uid = self.own_uid.load(Ordering::Relaxed);
+        if (active & ACTIVE_BIT_OWN) != 0
+            && (stream_owner_uid == 0 || (own_uid > 0 && stream_owner_uid == own_uid))
+        {
+            if let Some(buf) = self.own_stream.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                buf.push_annotation(ts, from_uid, body);
+            }
+        }
+        if (active & ACTIVE_BIT_FOCUSED) != 0 && stream_owner_uid > 0 {
+            if let Some(buf) = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if buf.streamer_uid == stream_owner_uid {
+                    buf.push_annotation(ts, from_uid, body);
+                }
+            }
+        }
+    }
+
     pub fn has_buffer(&self, kind: ClipSourceKind) -> bool {
         if !is_enabled() {
             return false;
@@ -1189,14 +1255,16 @@ impl ClipRecorder {
             export_tracks: snapshot.settings.export_tracks,
             keyframe_ms: snapshot.keyframe_ms,
             speakers: snapshot.speakers,
+            annotators: snapshot.annotators,
         };
 
-        // Store only the separated Opus audio tracks in the recent LRU (video stays on disk!).
+        // Store only the separated Opus audio tracks & compact vector annotations in the LRU.
         let mut recent = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
         recent.push_back(RecentClipData {
             info: info.clone(),
             stream_audio: snapshot.stream_audio,
             voice_by_uid: snapshot.voice_by_uid,
+            annotations: snapshot.annotations,
         });
         while recent.len() > MAX_RECENT_CLIPS {
             recent.pop_front();
@@ -1214,6 +1282,16 @@ impl ClipRecorder {
             .map(|c| c.info.clone())
     }
 
+    /// Fetch the recorded annotation timeline for a recent clip (for Trimmer live preview).
+    pub fn recent_clip_annotations(&self, clip_id: u64) -> Vec<ClipAnnotationEvent> {
+        let recent = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
+        recent
+            .iter()
+            .find(|c| c.info.clip_id == clip_id)
+            .map(|c| c.annotations.clone())
+            .unwrap_or_default()
+    }
+
     /// List recently saved clips in reverse chronological order.
     pub fn list_recent_clips(&self) -> Vec<SavedClipInfo> {
         let recent = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
@@ -1224,7 +1302,7 @@ impl ClipRecorder {
     /// saved MP4 on disk and mixing only the unmuted speakers from the cached Opus tracks).
     pub fn export_edited_clip(&self, req: &ExportEditedClipRequest) -> Result<ExportEditedClipResult, String> {
         let _export_guard = self.export_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (source_path, source_filename, stream_audio, voice_by_uid) = {
+        let (source_path, source_filename, stream_audio, voice_by_uid, annotations) = {
             let recent_list = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
             let recent = recent_list
                 .iter()
@@ -1235,6 +1313,7 @@ impl ClipRecorder {
                 recent.info.filename.clone(),
                 recent.stream_audio.clone(),
                 recent.voice_by_uid.clone(),
+                recent.annotations.clone(),
             )
         };
 
@@ -1325,22 +1404,51 @@ impl ClipRecorder {
             ".{stem}.{}.{temp_seq}.mp4.tmp",
             std::process::id()
         ));
-        let file_size_bytes = match mp4_mux::write_trimmed_mp4(&source_path, &tmp_path, &trimmed, &audio_tracks) {
-            Ok(sz) => sz,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
+        let hidden_ann: HashSet<i64> = req.hidden_annotator_uids.iter().copied().collect();
+        let timeline = if req.include_annotations && !annotations.is_empty() {
+            Some(AnnotationTimeline::from_events(&annotations))
+        } else {
+            None
+        };
+        let burn_in = timeline
+            .as_ref()
+            .is_some_and(|tl| tl.has_visible_content_in_range(actual_start, actual_end, &hidden_ann));
+
+        let (file_size_bytes, out_keyframes) = if burn_in {
+            match clip_annotations::burn_in_annotations_mp4(
+                &source_path,
+                &tmp_path,
+                trimmed.actual_start_us,
+                trimmed.actual_end_us,
+                timeline.as_ref().unwrap(),
+                &hidden_ann,
+                &audio_tracks,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+        } else {
+            match mp4_mux::write_trimmed_mp4(&source_path, &tmp_path, &trimmed, &audio_tracks) {
+                Ok(sz) => (sz, trimmed.keyframe_ms),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
             }
         };
         replace_file_with_retry(&tmp_path, &dest_path)?;
 
         let out_dur_ms = out_dur_us / 1000;
         let updated_clip = if is_inplace_overwrite {
+            let own_uid = self.own_uid.load(Ordering::Relaxed);
             let mut recent_list = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(recent) = recent_list.iter_mut().find(|c| c.info.clip_id == req.clip_id) {
                 recent.info.duration_ms = out_dur_ms;
                 recent.info.file_size_bytes = file_size_bytes;
-                recent.info.keyframe_ms = trimmed.keyframe_ms;
+                recent.info.keyframe_ms = out_keyframes;
                 recent.info.has_stream_audio = req.include_stream_audio && !trimmed_stream.is_empty();
                 recent.info.include_voice_default = req.include_voice;
                 recent.info.export_tracks = layout;
@@ -1354,6 +1462,15 @@ impl ClipRecorder {
                     recent.voice_by_uid = trimmed_voice;
                 } else {
                     recent.voice_by_uid.clear();
+                }
+                if burn_in || !req.include_annotations {
+                    // Either baked permanently into pixels or deliberately stripped.
+                    recent.annotations.clear();
+                    recent.info.annotators.clear();
+                } else {
+                    let sliced = slice_annotations_for_trim(&annotations, actual_start, actual_end, &hidden_ann);
+                    recent.info.annotators = compute_annotators(&sliced, out_dur_ms, own_uid);
+                    recent.annotations = sliced;
                 }
                 let old_speakers = std::mem::take(&mut recent.info.speakers);
                 let mut new_speakers = Vec::with_capacity(old_speakers.len());
@@ -1444,8 +1561,9 @@ impl ClipRecorder {
         use std::io::Read as _;
 
         use super::frame_crypto::{
-            open_audio_with_exporter, open_video_frame_with_exporter, Kind,
-            PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_STREAM_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
+            open_annotation_with_exporter, open_audio_with_exporter, open_video_frame_with_exporter,
+            Kind, PACKET_TYPE_ANNOTATION_SEALED, PACKET_TYPE_AUDIO_SEALED,
+            PACKET_TYPE_STREAM_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
         };
         use super::packet::{UdpAudioPacket, PACKET_TYPE_AUDIO, PACKET_TYPE_STREAM_AUDIO};
         use super::pipeline::{FLAG_NO_CLIP, FLAG_SILENCE, FLAG_STEREO};
@@ -1473,6 +1591,7 @@ impl ClipRecorder {
         let mut voice_by_uid: BTreeMap<i64, Vec<BufferedOpusPacket>> = BTreeMap::new();
         let mut opted_out_uids: HashSet<i64> = HashSet::new();
         let mut silence_break_by_uid: HashMap<i64, Option<u16>> = HashMap::new();
+        let mut annotations: Vec<ClipAnnotationEvent> = Vec::new();
 
         let mut hdr = [0u8; 19];
         let mut raw = Vec::with_capacity(1400);
@@ -1483,11 +1602,17 @@ impl ClipRecorder {
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(format!("Failed reading server clip file: {e}")),
             }
-            let ts_us = i64::from_le_bytes(hdr[0..8].try_into().unwrap()).max(0);
+            // Note: annotation records may carry negative `ts_us` (pre-clip pinned shapes).
+            let ts_us = i64::from_le_bytes(hdr[0..8].try_into().unwrap());
             let pkt_type = hdr[8];
             let sender_uid = i64::from_le_bytes(hdr[9..17].try_into().unwrap());
             let len = u16::from_le_bytes([hdr[17], hdr[18]]) as usize;
-            if len == 0 || len > 1600 {
+            let max_len = if pkt_type == PACKET_TYPE_ANNOTATION_SEALED {
+                16_400
+            } else {
+                1600
+            };
+            if len == 0 || len > max_len {
                 continue;
             }
             raw.resize(len, 0);
@@ -1635,6 +1760,38 @@ impl ClipRecorder {
                         opus: opus_data.to_vec(),
                     });
                 }
+                PACKET_TYPE_ANNOTATION_SEALED => {
+                    // Format: [target_uid: i64 LE][seq: u64 LE][mls_sealed_payload...]
+                    if sender_uid <= 0 || raw.len() < 16 + 4 {
+                        continue;
+                    }
+                    let target_uid = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let seq = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    let sealed = &raw[16..];
+                    let epoch = u32::from_le_bytes(sealed[0..4].try_into().unwrap());
+                    let Some(exporter) = epoch_map.get(&epoch) else {
+                        continue;
+                    };
+                    let sender_str = sender_uid.to_string();
+                    let Some(body) = open_annotation_with_exporter(
+                        exporter,
+                        &sender_str,
+                        sender_uid,
+                        meta.streamer_uid,
+                        target_uid,
+                        seq,
+                        sealed,
+                    ) else {
+                        continue;
+                    };
+                    if !body.is_empty() {
+                        annotations.push(ClipAnnotationEvent {
+                            pts_us: ts_us,
+                            from_uid: sender_uid,
+                            body,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -1659,7 +1816,9 @@ impl ClipRecorder {
             })
             .collect();
         let last_pts_us = norm_frames.last().map_or(0, |f| f.pts_us) as u64;
-        let duration_us = (last_pts_us + 33_333).max(100_000);
+        let duration_us = mp4_mux::compute_video_duration_us(&norm_frames)
+            .max(last_pts_us + 33_333)
+            .max(100_000);
         let duration_ms = duration_us / 1000;
 
         let norm_stream_audio: Vec<BufferedOpusPacket> = stream_audio
@@ -1748,6 +1907,16 @@ impl ClipRecorder {
         };
         replace_file_with_retry(&tmp_path, &dest_path)?;
 
+        let norm_annotations: Vec<ClipAnnotationEvent> = annotations
+            .into_iter()
+            .filter(|a| a.pts_us <= base_us + (duration_us as i64) + 200_000)
+            .map(|mut a| {
+                a.pts_us -= base_us;
+                a
+            })
+            .collect();
+        let annotators = compute_annotators(&norm_annotations, duration_ms, meta.own_uid);
+
         let clip_id = NEXT_CLIP_ID.fetch_add(1, Ordering::Relaxed);
         let info = SavedClipInfo {
             clip_id,
@@ -1769,6 +1938,7 @@ impl ClipRecorder {
             export_tracks: settings.export_tracks,
             keyframe_ms,
             speakers,
+            annotators,
         };
 
         let mut recent = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
@@ -1776,6 +1946,7 @@ impl ClipRecorder {
             info: info.clone(),
             stream_audio: norm_stream_audio,
             voice_by_uid: norm_voice,
+            annotations: norm_annotations,
         });
         while recent.len() > MAX_RECENT_CLIPS {
             recent.pop_front();
@@ -1861,6 +2032,19 @@ impl ClipRecorder {
             })
             .collect();
 
+        let annotations: Vec<ClipAnnotationEvent> = buf
+            .annotations
+            .iter()
+            .filter(|a| a.pts_us <= clip_end_us + 200_000)
+            .map(|a| ClipAnnotationEvent {
+                pts_us: a.pts_us - clip_start_us,
+                from_uid: a.from_uid,
+                body: a.body.clone(),
+            })
+            .collect();
+        let own_uid = self.own_uid.load(Ordering::Relaxed);
+        let annotators = compute_annotators(&annotations, duration_us / 1000, own_uid);
+
         let streamer_uid = buf.streamer_uid;
         let source_label = buf.source_label.clone();
         let width = buf.width;
@@ -1929,6 +2113,8 @@ impl ClipRecorder {
             stream_audio,
             voice_by_uid,
             speakers,
+            annotations,
+            annotators,
             settings,
         })
     }
@@ -2766,6 +2952,8 @@ mod tests {
                 include_stream_audio: false,
                 include_voice: true,
                 muted_speaker_uids: vec![20],
+                include_annotations: false,
+                hidden_annotator_uids: vec![],
                 export_tracks: ClipExportTracks::Triple,
                 dest_path: None,
                 overwrite: false,
@@ -2785,6 +2973,8 @@ mod tests {
                 include_stream_audio: false,
                 include_voice: true,
                 muted_speaker_uids: vec![],
+                include_annotations: false,
+                hidden_annotator_uids: vec![],
                 export_tracks: ClipExportTracks::Single,
                 dest_path: None,
                 overwrite: true,
@@ -2865,7 +3055,7 @@ mod tests {
         use std::io::Write as _;
         use super::super::frame_crypto::{
             AudioSealer, EpochKeys, KeyRing, Kind, seal_video_frame,
-            PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
+            PACKET_TYPE_ANNOTATION_SEALED, PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_VIDEO_SEALED,
         };
         use super::super::packet::UdpAudioPacket;
         use super::super::pipeline::FLAG_NO_CLIP;
@@ -2920,6 +3110,41 @@ mod tests {
         let sealed_no = AudioSealer::new(Kind::Voice).seal(&speaker_optout_ring, 1, &plain_no).unwrap();
         let udp_no = UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, "300", 1, &sealed_no).unwrap();
         write_rec(&mut f, 15_000, PACKET_TYPE_AUDIO_SEALED, 300, &udp_no.to_bytes());
+
+        // MLS-sealed annotations:
+        // 1) Pre-clip pinned arrow by streamer 100 at ts_us = -20_000_000 (20 s before clip start)
+        let pre_body = crate::annotations::AnnotationMsg::StrokeUpdate {
+            id: 1,
+            kind: crate::annotations::StrokeKind::Arrow,
+            pinned: true,
+            finished: true,
+            color: 0,
+            points: vec![(0.1, 0.2), (0.6, 0.4)],
+        }
+        .encode();
+        let sealed_ann_pre = streamer_ring.seal_annotation(100, 100, 0, 1, &pre_body).unwrap();
+        let mut ann_rec_pre = Vec::with_capacity(16 + sealed_ann_pre.len());
+        ann_rec_pre.extend_from_slice(&0i64.to_le_bytes());
+        ann_rec_pre.extend_from_slice(&1u64.to_le_bytes());
+        ann_rec_pre.extend_from_slice(&sealed_ann_pre);
+        write_rec(&mut f, -20_000_000, PACKET_TYPE_ANNOTATION_SEALED, 100, &ann_rec_pre);
+
+        // 2) Mid-clip text callout by viewer 200 at ts_us = 15_000
+        let mid_body = crate::annotations::AnnotationMsg::TextNote {
+            id: 5,
+            pinned: false,
+            color: 2,
+            u: 0.4,
+            v: 0.5,
+            text: "Look here".into(),
+        }
+        .encode();
+        let sealed_ann_mid = speaker_ok_ring.seal_annotation(200, 100, 0, 2, &mid_body).unwrap();
+        let mut ann_rec_mid = Vec::with_capacity(16 + sealed_ann_mid.len());
+        ann_rec_mid.extend_from_slice(&0i64.to_le_bytes());
+        ann_rec_mid.extend_from_slice(&2u64.to_le_bytes());
+        ann_rec_mid.extend_from_slice(&sealed_ann_mid);
+        write_rec(&mut f, 15_000, PACKET_TYPE_ANNOTATION_SEALED, 200, &ann_rec_mid);
         drop(f);
 
         let rec = ClipRecorder::new_instance();
@@ -2946,6 +3171,15 @@ mod tests {
         let sp_no = saved.speakers.iter().find(|s| s.uid == 300).expect("uid 300 marked opted_out");
         assert!(sp_no.opted_out);
         assert!(sp_no.spans.is_empty(), "opted-out speaker must have zero audio spans");
+
+        // Both the pre-clip pinned streamer annotation and mid-clip viewer text note must survive!
+        assert_eq!(saved.annotators.len(), 2, "expected 2 annotators, got {:?}", saved.annotators);
+        assert!(saved.annotators.iter().any(|a| a.uid == 100 && !a.is_self));
+        assert!(saved.annotators.iter().any(|a| a.uid == 200 && a.is_self));
+        let raw_anns = rec.recent_clip_annotations(saved.clip_id);
+        assert_eq!(raw_anns.len(), 2);
+        assert!(raw_anns.iter().any(|a| a.from_uid == 100 && a.pts_us < 0));
+        assert!(raw_anns.iter().any(|a| a.from_uid == 200 && a.pts_us >= 0));
 
         let _ = std::fs::remove_file(&saved.path);
         let _ = std::fs::remove_dir_all(&dir);

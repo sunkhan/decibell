@@ -34,6 +34,7 @@ pub mod capture_audio_pipewire;
 pub mod capture_audio_wasapi;
 pub mod caps;
 pub mod clip;
+pub mod clip_annotations;
 pub mod codec;
 pub mod cue;
 pub mod codec_selection;

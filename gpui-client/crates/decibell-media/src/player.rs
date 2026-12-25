@@ -40,9 +40,14 @@ use crate::output::{AudioOutput, OutputStream, RendererCell};
 use crate::render::{CHANNELS, Feed, Renderer, Shared, note};
 use crate::source::Source;
 
-/// Video packets read ahead of the decoder's queue (so that the audio between them can be
-/// reached in a file that interleaves coarsely).
+/// Video packets read ahead of the decoder's queue during steady-state playback.
 const VIDEO_STASH: usize = 24;
+/// Extended video read-ahead allowed while an audio track is starved (e.g. 60/120 fps MP4s
+/// with 1 s chunks or non-interleaved MP4s where FFmpeg's `mov` demuxer yields up to
+/// `AV_TIME_BASE` (1 s) of video frames before the first audio packet).
+const VIDEO_STASH_STARVED: usize = 300;
+/// Hard byte ceiling on `stash` while audio-starved so huge or corrupt files cannot OOM.
+const VIDEO_STASH_STARVED_BYTES: usize = 64 * 1024 * 1024;
 /// A picture later than this is dropped instead of shown (the decoder is catching up).
 const LATE_DROP: i64 = 100_000;
 /// Resyncs without a picture in between before the video is given up.
@@ -583,6 +588,8 @@ struct Control {
     stream: Option<Stream>,
     video: Option<(Codec, Option<Arc<[u8]>>)>,
     stash: VecDeque<(Packet, bool, i64)>,
+    /// Total compressed bytes currently queued in `stash`.
+    stash_bytes: usize,
     /// The end marker still has to be pushed (after the stash).
     end_pending: bool,
     audio: Option<Sound>,
@@ -709,6 +716,7 @@ impl Control {
             stream,
             video: video.map(|video| (video.codec, video.description)),
             stash: VecDeque::with_capacity(VIDEO_STASH + 1),
+            stash_bytes: 0,
             end_pending: false,
             audio: sound,
             output,
@@ -783,11 +791,19 @@ impl Control {
                 continue;
             }
             if let Some(audio) = &self.audio
-                && audio.backlog_at < audio.backlog.len()
+                && (audio.backlog_at < audio.backlog.len() || (!self.at_end && !audio.finished))
             {
                 audio.feed.want_room();
-                // The note may have been due between the last write and the request.
-                if audio.feed.room() > 0 && audio.feed.buffered() <= audio.feed.shared().rate() as usize / 2 {
+                // The note may have been due between the last write and the request: only
+                // re-enter the loop if writing backlog or reading past VIDEO_STASH can now
+                // make progress.
+                let half = audio.feed.shared().rate() as usize / 2;
+                let can_write = audio.backlog_at < audio.backlog.len() && audio.feed.room() > 0;
+                let can_read_more = !self.at_end
+                    && self.audio_starved()
+                    && self.stash.len() < VIDEO_STASH_STARVED
+                    && self.stash_bytes < VIDEO_STASH_STARVED_BYTES;
+                if (can_write || can_read_more) && audio.feed.buffered() <= half {
                     continue;
                 }
             }
@@ -1133,6 +1149,7 @@ impl Control {
         // Pictures of the old position waiting in `admit` leave.
         self.inner.due.notify_all();
         self.stash.clear();
+        self.stash_bytes = 0;
         self.end_pending = false;
         self.at_end = false;
         if let Some(stream) = &self.stream {
@@ -1166,14 +1183,17 @@ impl Control {
         let mut pushed = false;
         loop {
             let frame = match self.stash.pop_front() {
-                Some((data, keyframe, timestamp)) => TimedFrame {
-                    codec: *codec,
-                    keyframe,
-                    timestamp,
-                    data,
-                    description: description.clone(),
-                    epoch: self.epoch,
-                },
+                Some((data, keyframe, timestamp)) => {
+                    self.stash_bytes = self.stash_bytes.saturating_sub(data.len());
+                    TimedFrame {
+                        codec: *codec,
+                        keyframe,
+                        timestamp,
+                        data,
+                        description: description.clone(),
+                        epoch: self.epoch,
+                    }
+                }
                 None if self.end_pending => {
                     if stream.queued() >= decibell_video::TIMED_DEPTH {
                         return Ok(pushed);
@@ -1190,6 +1210,7 @@ impl Control {
                     if was_end {
                         self.end_pending = true;
                     } else {
+                        self.stash_bytes += frame.data.len();
                         self.stash.push_front((frame.data, frame.keyframe, frame.timestamp));
                     }
                     return Ok(pushed);
@@ -1228,22 +1249,51 @@ impl Control {
         wrote
     }
 
+    /// True while an active audio track has less than half a second buffered (so `read`
+    /// must keep pulling past `VIDEO_STASH` to reach the next audio chunk in coarsely
+    /// interleaved or high-fps files instead of deadlocking on the audio clock).
+    fn audio_starved(&self) -> bool {
+        let Some(audio) = &self.audio else { return false };
+        if audio.finished {
+            return false;
+        }
+        let half_sec = audio.feed.shared().rate() as usize / 2;
+        let buffered = audio.feed.buffered() + (audio.backlog.len() - audio.backlog_at) / CHANNELS;
+        buffered < half_sec
+    }
+
     /// Reads one packet if what it may turn into has somewhere to go.
     fn read(&mut self) -> Result<bool, String> {
         if self.at_end {
             return self.drain_audio();
         }
-        if self.stash.len() >= VIDEO_STASH {
-            return Ok(false);
-        }
-        if let Some(audio) = &self.audio
-            && audio.backlog.len() - audio.backlog_at > audio.feed.shared().rate() as usize * CHANNELS / 2
+        let video_limit = if self.audio_starved() {
+            VIDEO_STASH_STARVED
+        } else {
+            VIDEO_STASH
+        };
+        if self.stash.len() >= video_limit
+            || (self.stash.len() >= VIDEO_STASH && self.stash_bytes >= VIDEO_STASH_STARVED_BYTES)
         {
             return Ok(false);
+        }
+        if let Some(audio) = &self.audio {
+            let rate = audio.feed.shared().rate() as usize;
+            let awaiting_first_picture =
+                self.video.is_some() && !self.inner.state.lock().first_shown;
+            let max_backlog = if awaiting_first_picture {
+                rate * CHANNELS * 10
+            } else {
+                rate * CHANNELS / 2
+            };
+            if audio.backlog.len() - audio.backlog_at > max_backlog {
+                return Ok(false);
+            }
         }
         match self.demuxer.read().map_err(|error| error.to_string())? {
             Read::Video { packet, keyframe, pts } => {
                 self.last_video_pts = self.last_video_pts.max(pts);
+                self.stash_bytes += packet.len();
                 self.stash.push_back((packet, keyframe, pts));
             }
             Read::Audio { pts } => {

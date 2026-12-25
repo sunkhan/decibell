@@ -2228,7 +2228,7 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         ensure!(hidden_after >= Duration::from_millis(2990) && hidden_after < Duration::from_millis(3400), "the controls went {} ms after the pointer's last move", hidden_after.as_millis());
         ensure!(between.len() >= 3, "the controls did not fade ({between:?})");
         ensure!(between.windows(2).all(|pair| pair[1] < pair[0]), "the fade is not monotonic: {between:?}");
-        ensure!(faded >= Duration::from_millis(200) && faded < Duration::from_millis(600), "the fade took {} ms", faded.as_millis());
+        ensure!(faded >= Duration::from_millis(80) && faded < Duration::from_millis(400), "the fade took {} ms", faded.as_millis());
         w.sleep(Duration::from_millis(100)).await;
         // Faded out: a picture is a present again, never a frame of the list.
         let (frames_before, stats_before) = (w.frames()?, stream.stats());
@@ -2248,7 +2248,7 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         let p = playback.clone();
         let back = wait_for(&w, Duration::from_secs(2), "the controls to come back", move |cx| p.read(cx).controls() == (true, 1.)).await?;
         cx.log(format_args!("the pointer moved: the controls faded in in {} ms over {} frames", back.as_millis(), w.frames()?.since(frames_before).drawn));
-        ensure!(back >= Duration::from_millis(200) && back < Duration::from_millis(600), "the controls came back in {} ms", back.as_millis());
+        ensure!(back >= Duration::from_millis(80) && back < Duration::from_millis(400), "the controls came back in {} ms", back.as_millis());
 
         // ── Fullscreen: F, the download button, Escape ──
         w.keystroke("f")?;

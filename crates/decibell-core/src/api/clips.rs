@@ -64,6 +64,13 @@ pub fn recent_clip(clip_id: u64) -> Option<SavedClipInfo> {
     clip::recorder().recent_clip(clip_id)
 }
 
+/// Fetch recorded stream annotations for a recent clip (for Trimmer live vector preview).
+pub fn recent_clip_annotations(
+    clip_id: u64,
+) -> Vec<crate::media::clip_annotations::ClipAnnotationEvent> {
+    clip::recorder().recent_clip_annotations(clip_id)
+}
+
 /// List recently saved clips (newest first).
 pub fn list_recent_clips() -> Vec<SavedClipInfo> {
     clip::recorder().list_recent_clips()

@@ -23,6 +23,12 @@ pub const AUDIO_TIMESCALE: u32 = 48_000;
 pub const OPUS_PRE_SKIP: u16 = 312;
 /// 20 ms Opus frame duration at 48 kHz.
 pub const OPUS_FRAME_SAMPLES: u32 = 960;
+/// Target interleaving chunk duration for `mdat` (240 ms). Interleaving audio and video
+/// chunks keeps sequential HTTP range streaming smooth and prevents bounded-stash demux
+/// deadlocks on 60–120 fps clips.
+const INTERLEAVE_CHUNK_US: u64 = 240_000;
+/// 12 × 20 ms Opus packets = 240 ms per audio chunk.
+const AUDIO_PACKETS_PER_CHUNK: usize = 12;
 
 /// Supported compressed video codecs matching Decibell's wire codec bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,8 +198,8 @@ pub fn write_mp4(
         is_key,
     };
 
-    write_mp4_with_video_writer(dest, &meta, audio_tracks, |writer| {
-        for frame in slice {
+    write_mp4_with_video_writer(dest, &meta, audio_tracks, |start, count, writer| {
+        for frame in &slice[start..start + count] {
             write_formatted_frame(codec, &frame.data, prefer_lp, writer)?;
         }
         Ok(())
@@ -213,15 +219,15 @@ pub fn write_trimmed_mp4(
         .map_err(|e| format!("open source {}: {e}", source_path.display()))?;
     let mut copy_buf = vec![0u8; 256 * 1024];
 
-    write_mp4_with_video_writer(dest, &trimmed.meta, audio_tracks, |writer| {
-        // Merge adjacent contiguous samples into single sequential byte ranges.
-        let mut idx = 0usize;
-        let total = trimmed.sample_offsets.len();
-        while idx < total {
+    write_mp4_with_video_writer(dest, &trimmed.meta, audio_tracks, |start, count, writer| {
+        // Merge adjacent contiguous samples within this chunk into sequential byte ranges.
+        let mut idx = start;
+        let end = start + count;
+        while idx < end {
             let run_start = trimmed.sample_offsets[idx];
             let mut run_len = trimmed.meta.sizes[idx] as u64;
             idx += 1;
-            while idx < total && trimmed.sample_offsets[idx] == run_start + run_len {
+            while idx < end && trimmed.sample_offsets[idx] == run_start + run_len {
                 run_len += trimmed.meta.sizes[idx] as u64;
                 idx += 1;
             }
@@ -263,8 +269,8 @@ pub fn write_formatted_mp4(
         sizes: video.samples.iter().map(|s| s.data.len() as u32).collect(),
         is_key: video.samples.iter().map(|s| s.is_keyframe).collect(),
     };
-    write_mp4_with_video_writer(dest, &meta, audio_tracks, |writer| {
-        for s in &video.samples {
+    write_mp4_with_video_writer(dest, &meta, audio_tracks, |start, count, writer| {
+        for s in &video.samples[start..start + count] {
             writer
                 .write_all(&s.data)
                 .map_err(|e| format!("write video sample: {e}"))?;
@@ -273,11 +279,142 @@ pub fn write_formatted_mp4(
     })
 }
 
+#[derive(Clone, Copy)]
+struct TrackChunk {
+    count: usize,
+    mdat_rel: u64,
+}
+
+enum MdatItem {
+    Video { start: usize, count: usize },
+    Audio { track_idx: usize, start: usize, count: usize },
+}
+
+struct InterleavePlan {
+    video_chunks: Vec<TrackChunk>,
+    audio_chunks: Vec<Vec<TrackChunk>>,
+    mdat_items: Vec<MdatItem>,
+    mdat_len: u64,
+}
+
+/// Partition video and audio tracks into ~500 ms chunks and interleave them in timestamp
+/// order inside `mdat` (placing audio slightly before video at equal timestamps so every
+/// demuxer receives audio immediately without seeking to the end of the file).
+fn plan_interleaved_chunks(
+    video: &VideoTrackMeta,
+    active_audio: &[&OpusAudioTrack],
+) -> InterleavePlan {
+    let ts = video.timescale.max(1) as u64;
+    let target_ticks = ((ts as u128 * INTERLEAVE_CHUNK_US as u128) / 1_000_000).max(1) as u64;
+
+    // 1. Partition video samples into ~500 ms chunks (recording each chunk's start_us & byte size).
+    let mut raw_video: Vec<(u64, usize, usize, u64)> = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_count = 0usize;
+    let mut chunk_ticks = 0u64;
+    let mut chunk_bytes = 0u64;
+    let mut acc_ticks = 0u64;
+    let mut chunk_start_us = 0u64;
+
+    for i in 0..video.sizes.len() {
+        if chunk_count == 0 {
+            chunk_start = i;
+            chunk_start_us = ((acc_ticks as u128 * 1_000_000) / ts as u128) as u64;
+        }
+        let d = video.durations[i] as u64;
+        chunk_count += 1;
+        chunk_ticks += d;
+        chunk_bytes += video.sizes[i] as u64;
+        acc_ticks += d;
+
+        if chunk_ticks >= target_ticks || i + 1 == video.sizes.len() {
+            raw_video.push((chunk_start_us, chunk_start, chunk_count, chunk_bytes));
+            chunk_count = 0;
+            chunk_ticks = 0;
+            chunk_bytes = 0;
+        }
+    }
+
+    // 2. Partition each audio track into 500 ms chunks (25 × 20 ms Opus packets).
+    let mut raw_audio: Vec<Vec<(u64, usize, usize, u64)>> = Vec::with_capacity(active_audio.len());
+    for track in active_audio {
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        while start < track.packets.len() {
+            let count = AUDIO_PACKETS_PER_CHUNK.min(track.packets.len() - start);
+            let bytes: u64 = track.packets[start..start + count]
+                .iter()
+                .map(|p| p.len() as u64)
+                .sum();
+            let start_us = (start as u64) * 20_000;
+            chunks.push((start_us, start, count, bytes));
+            start += count;
+        }
+        raw_audio.push(chunks);
+    }
+
+    // 3. Merge-sort chunks by `start_us` (audio before video on ties).
+    let mut video_chunks = Vec::with_capacity(raw_video.len());
+    let mut audio_chunks: Vec<Vec<TrackChunk>> =
+        raw_audio.iter().map(|c| Vec::with_capacity(c.len())).collect();
+    let total_items = raw_video.len() + raw_audio.iter().map(Vec::len).sum::<usize>();
+    let mut mdat_items = Vec::with_capacity(total_items);
+    let mut mdat_len: u64 = 0;
+
+    let mut v_idx = 0usize;
+    let mut a_idx = vec![0usize; raw_audio.len()];
+
+    loop {
+        // Find the earliest remaining audio chunk across all audio tracks.
+        let mut best_audio: Option<(usize, u64)> = None;
+        for (t, chunks) in raw_audio.iter().enumerate() {
+            if let Some(&(start_us, _, _, _)) = chunks.get(a_idx[t]) {
+                if best_audio.is_none_or(|(_, best_us)| start_us < best_us) {
+                    best_audio = Some((t, start_us));
+                }
+            }
+        }
+        let next_video_us = raw_video.get(v_idx).map(|&(us, _, _, _)| us);
+
+        match (best_audio, next_video_us) {
+            (Some((t, a_us)), Some(v_us)) if a_us <= v_us => {
+                let (_, start, count, bytes) = raw_audio[t][a_idx[t]];
+                a_idx[t] += 1;
+                audio_chunks[t].push(TrackChunk { count, mdat_rel: mdat_len });
+                mdat_items.push(MdatItem::Audio { track_idx: t, start, count });
+                mdat_len += bytes;
+            }
+            (Some((t, _)), None) => {
+                let (_, start, count, bytes) = raw_audio[t][a_idx[t]];
+                a_idx[t] += 1;
+                audio_chunks[t].push(TrackChunk { count, mdat_rel: mdat_len });
+                mdat_items.push(MdatItem::Audio { track_idx: t, start, count });
+                mdat_len += bytes;
+            }
+            (_, Some(_)) => {
+                let (_, start, count, bytes) = raw_video[v_idx];
+                v_idx += 1;
+                video_chunks.push(TrackChunk { count, mdat_rel: mdat_len });
+                mdat_items.push(MdatItem::Video { start, count });
+                mdat_len += bytes;
+            }
+            (None, None) => break,
+        }
+    }
+
+    InterleavePlan {
+        video_chunks,
+        audio_chunks,
+        mdat_items,
+        mdat_len,
+    }
+}
+
 fn write_mp4_with_video_writer(
     dest: &Path,
     video: &VideoTrackMeta,
     audio_tracks: &[OpusAudioTrack],
-    write_video: impl FnOnce(&mut io::BufWriter<&mut File>) -> Result<(), String>,
+    mut write_video_range: impl FnMut(usize, usize, &mut io::BufWriter<&mut File>) -> Result<(), String>,
 ) -> Result<u64, String> {
     if video.sizes.is_empty() {
         return Err("cannot mux MP4 with zero video frames".into());
@@ -286,29 +423,29 @@ fn write_mp4_with_video_writer(
     let active_audio: Vec<&OpusAudioTrack> =
         audio_tracks.iter().filter(|t| !t.packets.is_empty()).collect();
 
-    let mut mdat_len: u64 = 0;
-    let video_chunk_rel = mdat_len;
-    for &sz in &video.sizes {
-        mdat_len += sz as u64;
-    }
-    let mut audio_chunk_rels = Vec::with_capacity(active_audio.len());
-    for track in &active_audio {
-        audio_chunk_rels.push(mdat_len);
-        for pkt in &track.packets {
-            mdat_len += pkt.len() as u64;
-        }
-    }
+    let plan = plan_interleaved_chunks(video, &active_audio);
+    let mdat_len = plan.mdat_len;
 
     let mdat_header_len: u64 = if mdat_len + 8 <= u32::MAX as u64 { 8 } else { 16 };
-    let use_co64 = (ftyp.len() as u64) + 1_048_576 + mdat_header_len + mdat_len > u32::MAX as u64;
-    let dummy_moov = build_moov(video, &active_audio, 0, video_chunk_rel, &audio_chunk_rels, use_co64);
+    let total_chunks = plan.video_chunks.len()
+        + plan.audio_chunks.iter().map(Vec::len).sum::<usize>();
+    let moov_est = (video.sizes.len() * 8 + total_chunks * 20 + 1_048_576) as u64;
+    let use_co64 = (ftyp.len() as u64) + moov_est + mdat_header_len + mdat_len > u32::MAX as u64;
+    let dummy_moov = build_moov(
+        video,
+        &active_audio,
+        0,
+        &plan.video_chunks,
+        &plan.audio_chunks,
+        use_co64,
+    );
     let mdat_data_start = ftyp.len() as u64 + dummy_moov.len() as u64 + mdat_header_len;
     let moov = build_moov(
         video,
         &active_audio,
         mdat_data_start,
-        video_chunk_rel,
-        &audio_chunk_rels,
+        &plan.video_chunks,
+        &plan.audio_chunks,
         use_co64,
     );
     debug_assert_eq!(moov.len(), dummy_moov.len(), "moov size must not change between offset passes");
@@ -329,10 +466,16 @@ fn write_mp4_with_video_writer(
         writer.write_all(&total.to_be_bytes()).map_err(|e| format!("write mdat size64: {e}"))?;
     }
 
-    write_video(&mut writer)?;
-    for track in &active_audio {
-        for pkt in &track.packets {
-            writer.write_all(pkt).map_err(|e| format!("write audio packet: {e}"))?;
+    for item in &plan.mdat_items {
+        match *item {
+            MdatItem::Video { start, count } => {
+                write_video_range(start, count, &mut writer)?;
+            }
+            MdatItem::Audio { track_idx, start, count } => {
+                for pkt in &active_audio[track_idx].packets[start..start + count] {
+                    writer.write_all(pkt).map_err(|e| format!("write audio packet: {e}"))?;
+                }
+            }
         }
     }
     writer.flush().map_err(|e| format!("flush MP4: {e}"))?;
@@ -1058,9 +1201,15 @@ fn extract_h264_avcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
     avcc.push(1); // numOfPictureParameterSets = 1
     avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     avcc.extend_from_slice(&pps);
-    if matches!(sps[1], 100 | 110 | 122 | 144) {
-        // High profile extension: chroma_format = 1 (4:2:0), 8-bit luma/chroma, 0 SPS-ext.
-        avcc.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]);
+    if matches!(sps[1], 100 | 110 | 122 | 144 | 244) {
+        // High profile extension (ISO/IEC 14496-15 §5.2.4.1.1):
+        // chroma_format: 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4; 8-bit luma/chroma, 0 SPS-ext.
+        let chroma_byte: u8 = match sps[1] {
+            144 | 244 => 0xFF, // 4:4:4
+            122 => 0xFE,       // 4:2:2
+            _ => 0xFD,         // 4:2:0
+        };
+        avcc.extend_from_slice(&[chroma_byte, 0xF8, 0xF8, 0x00]);
     }
     Ok(avcc)
 }
@@ -1277,10 +1426,11 @@ fn extract_av1_av1c(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
     let seq_profile = (seq_payload[0] >> 5) & 0x07;
     // Build av1C (AV1-ISOBMFF §2.3.3): 4-byte header + Sequence Header OBU.
     let seq_level_idx_0: u8 = 13;
+    let subsampling_byte: u8 = if seq_profile == 1 { 0x00 } else { 0x0C };
     let mut av1c = Vec::with_capacity(4 + seq_full.len());
     av1c.push(0x81); // marker=1, version=1
     av1c.push((seq_profile << 5) | (seq_level_idx_0 & 0x1F));
-    av1c.push(0x0C); // tier=0, high_bitdepth=0, twelve_bit=0, mono=0, sub_x=1, sub_y=1, pos=0
+    av1c.push(subsampling_byte); // tier=0, high_bitdepth=0, twelve_bit=0, mono=0, sub_x/sub_y, pos=0
     av1c.push(0x00); // reserved + initial_presentation_delay_present=0
     av1c.extend_from_slice(&seq_full);
     Ok(av1c)
@@ -1324,8 +1474,8 @@ fn build_moov(
     video: &VideoTrackMeta,
     audio_tracks: &[&OpusAudioTrack],
     mdat_data_start: u64,
-    video_chunk_rel: u64,
-    audio_chunk_rels: &[u64],
+    video_chunks: &[TrackChunk],
+    audio_chunks: &[Vec<TrackChunk>],
     use_co64: bool,
 ) -> Vec<u8> {
     let video_dur_ticks: u64 = video.durations.iter().map(|&d| d as u64).sum();
@@ -1372,14 +1522,15 @@ fn build_moov(
             video,
             video_dur_ticks,
             video_dur_ms.max(1),
-            mdat_data_start + video_chunk_rel,
+            mdat_data_start,
+            video_chunks,
             use_co64,
         );
 
         // Audio tracks (track_id = 2..)
         // Set alternate_group = 1 on every audio track so players treat them as selectable
         // tracks (playing Track 1 by default rather than summing Track 1+2+3 on top of each other).
-        for (idx, (track, &rel)) in audio_tracks.iter().zip(audio_chunk_rels.iter()).enumerate() {
+        for (idx, (track, chunks)) in audio_tracks.iter().zip(audio_chunks.iter()).enumerate() {
             let track_id = (2 + idx) as u32;
             let enabled = idx == 0;
             build_audio_trak(
@@ -1387,7 +1538,8 @@ fn build_moov(
                 track_id,
                 track,
                 movie_timescale,
-                mdat_data_start + rel,
+                mdat_data_start,
+                chunks,
                 use_co64,
                 enabled,
             );
@@ -1402,7 +1554,8 @@ fn build_video_trak(
     video: &VideoTrackMeta,
     dur_ticks: u64,
     dur_ms: u64,
-    chunk_offset: u64,
+    mdat_data_start: u64,
+    chunks: &[TrackChunk],
     use_co64: bool,
 ) {
     push_box(out, b"trak", |t| {
@@ -1501,13 +1654,8 @@ fn build_video_trak(
                         });
                     }
 
-                    // stsc (1 chunk holding all video samples)
-                    push_full_box(st, b"stsc", 0, 0, |sc| {
-                        sc.extend_from_slice(&1u32.to_be_bytes());
-                        sc.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-                        sc.extend_from_slice(&(video.sizes.len() as u32).to_be_bytes());
-                        sc.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
-                    });
+                    // stsc (interleaved chunks)
+                    push_stsc(st, chunks);
 
                     // stsz
                     push_full_box(st, b"stsz", 0, 0, |sz| {
@@ -1519,7 +1667,7 @@ fn build_video_trak(
                     });
 
                     // stco / co64
-                    push_chunk_offset(st, chunk_offset, use_co64);
+                    push_chunk_offsets(st, chunks, mdat_data_start, use_co64);
                 });
             });
         });
@@ -1531,7 +1679,8 @@ fn build_audio_trak(
     track_id: u32,
     track: &OpusAudioTrack,
     movie_timescale: u32,
-    chunk_offset: u64,
+    mdat_data_start: u64,
+    chunks: &[TrackChunk],
     use_co64: bool,
     enabled_by_default: bool,
 ) {
@@ -1621,13 +1770,8 @@ fn build_audio_trak(
                         ts.extend_from_slice(&OPUS_FRAME_SAMPLES.to_be_bytes());
                     });
 
-                    // stsc
-                    push_full_box(st, b"stsc", 0, 0, |sc| {
-                        sc.extend_from_slice(&1u32.to_be_bytes());
-                        sc.extend_from_slice(&1u32.to_be_bytes());
-                        sc.extend_from_slice(&(track.packets.len() as u32).to_be_bytes());
-                        sc.extend_from_slice(&1u32.to_be_bytes());
-                    });
+                    // stsc (interleaved chunks)
+                    push_stsc(st, chunks);
 
                     // stsz
                     push_full_box(st, b"stsz", 0, 0, |sz| {
@@ -1638,7 +1782,7 @@ fn build_audio_trak(
                         }
                     });
 
-                    push_chunk_offset(st, chunk_offset, use_co64);
+                    push_chunk_offsets(st, chunks, mdat_data_start, use_co64);
                 });
             });
         });
@@ -1654,16 +1798,38 @@ fn push_dinf(out: &mut Vec<u8>) {
     });
 }
 
-fn push_chunk_offset(out: &mut Vec<u8>, offset: u64, use_co64: bool) {
+fn push_stsc(out: &mut Vec<u8>, chunks: &[TrackChunk]) {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let spc = chunk.count as u32;
+        if runs.last().is_none_or(|&(_, last_spc)| last_spc != spc) {
+            runs.push(((idx + 1) as u32, spc));
+        }
+    }
+    push_full_box(out, b"stsc", 0, 0, |sc| {
+        sc.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for (first_chunk, spc) in runs {
+            sc.extend_from_slice(&first_chunk.to_be_bytes());
+            sc.extend_from_slice(&spc.to_be_bytes());
+            sc.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+        }
+    });
+}
+
+fn push_chunk_offsets(out: &mut Vec<u8>, chunks: &[TrackChunk], mdat_data_start: u64, use_co64: bool) {
     if use_co64 {
         push_full_box(out, b"co64", 0, 0, |co| {
-            co.extend_from_slice(&1u32.to_be_bytes());
-            co.extend_from_slice(&offset.to_be_bytes());
+            co.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+            for c in chunks {
+                co.extend_from_slice(&(mdat_data_start + c.mdat_rel).to_be_bytes());
+            }
         });
     } else {
         push_full_box(out, b"stco", 0, 0, |co| {
-            co.extend_from_slice(&1u32.to_be_bytes());
-            co.extend_from_slice(&(offset as u32).to_be_bytes());
+            co.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+            for c in chunks {
+                co.extend_from_slice(&((mdat_data_start + c.mdat_rel) as u32).to_be_bytes());
+            }
         });
     }
 }
@@ -2125,6 +2291,23 @@ mod tests {
         // Verify 4 tracks (1 video + 3 audio).
         let traks: Vec<_> = iter_boxes(top[1].payload).into_iter().filter(|b| &b.tag == b"trak").collect();
         assert_eq!(traks.len(), 4);
+
+        // Verify 500 ms interleaving: 6 s clip has >= 10 chunks per track and audio chunk 0
+        // precedes video chunk 0 inside mdat (preventing coarse-interleave player deadlocks).
+        let stco_offsets = |trak: &[u8]| -> Vec<u32> {
+            let mdia = find_box(trak, b"mdia").unwrap();
+            let minf = find_box(mdia, b"minf").unwrap();
+            let stbl = find_box(minf, b"stbl").unwrap();
+            let stco = find_box(stbl, b"stco").unwrap();
+            let n = read_be_u32(&stco[4..8]).unwrap() as usize;
+            (0..n).map(|i| read_be_u32(&stco[8 + i * 4..12 + i * 4]).unwrap()).collect()
+        };
+        let v_offs = stco_offsets(traks[0].payload);
+        let a_offs = stco_offsets(traks[1].payload);
+        assert!(v_offs.len() >= 20, "expected >= 20 interleaved video chunks, got {}", v_offs.len());
+        assert_eq!(a_offs.len(), 25, "300 packets / 12 per 240ms chunk = 25 audio chunks");
+        assert!(a_offs[0] < v_offs[0], "audio chunk 0 should precede video chunk 0 in mdat");
+        assert!(v_offs[0] < a_offs[1], "video chunk 0 should precede audio chunk 1 in mdat");
 
         // Trim from 2.5s to 4.5s -> should snap start back to keyframe at 2.0s (frame 20).
         let sliced = read_video_slice(&path, 2_500_000, 4_500_000).unwrap();

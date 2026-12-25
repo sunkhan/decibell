@@ -18,25 +18,33 @@ use std::time::Duration;
 
 use decibell_attachments::upload::UploadSource;
 use decibell_common::BoundsCell;
+use decibell_core::annotations::StrokeKind;
 use decibell_core::config::ClipExportTracks;
 use decibell_core::media::clip::{ExportEditedClipRequest, SavedClipInfo};
+use decibell_core::media::clip_annotations::AnnotationTimeline;
 use decibell_media::{Open, Phase, Player};
 use decibell_model::actions::clips as clip_actions;
 use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{ChannelId, Model, ServerId, actions};
+use decibell_text::input::{InputEvent, InputState, TextInput};
 use decibell_ui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, CloseRequest, FontRole, Icon, IconName,
-    Label, Modal, Segment, SegmentedControl, Select, SelectOption, SelectSize, title_tooltip,
+    Label, Modal, Segment, SegmentedControl, Select, SelectOption, SelectSize, TextField,
+    title_tooltip,
 };
 use decibell_video::{Fit, VideoHub, VideoView};
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, Entity,
+    Focusable as _, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Render, SharedString, Subscription, Task, Window, canvas, div, point, prelude::*,
+    px, quad, size, transparent_black,
 };
+
+use crate::annotations::palette_color;
+use crate::scrim::{self, black, white};
 
 /// Minimum trim selection length (500 ms).
 const MIN_SELECTION_MS: u64 = 500;
@@ -110,6 +118,296 @@ impl Render for PlayheadNeedle {
     }
 }
 
+/// Isolated 30 Hz live vector annotation overlay rendered on top of `VideoView`
+/// inside `#trimmer-video-stage`. Shares `AnnotationTimeline::evaluate_at` with
+/// the MP4 burn-in exporter so preview and export match 1:1.
+struct ClipAnnotationPreviewLayer {
+    timeline: AnnotationTimeline,
+    video_w: u32,
+    video_h: u32,
+    playhead_ms: u64,
+    enabled: bool,
+    hidden_uids: HashSet<i64>,
+    stage_bounds: BoundsCell,
+}
+
+impl ClipAnnotationPreviewLayer {
+    fn set_clip(&mut self, timeline: AnnotationTimeline, video_w: u32, video_h: u32, enabled: bool, cx: &mut Context<Self>) {
+        self.timeline = timeline;
+        self.video_w = video_w.max(1);
+        self.video_h = video_h.max(1);
+        self.enabled = enabled;
+        self.hidden_uids.clear();
+        cx.notify();
+    }
+
+    fn set_playhead(&mut self, playhead_ms: u64, cx: &mut Context<Self>) {
+        if self.playhead_ms != playhead_ms {
+            self.playhead_ms = playhead_ms;
+            if self.enabled && !self.timeline.is_empty() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_visibility(&mut self, enabled: bool, hidden_uids: HashSet<i64>, cx: &mut Context<Self>) {
+        self.enabled = enabled;
+        self.hidden_uids = hidden_uids;
+        cx.notify();
+    }
+
+    fn contain_rect(&self, stage_w: f32, stage_h: f32) -> (f32, f32, f32, f32) {
+        if stage_w <= 0.0 || stage_h <= 0.0 {
+            return (0.0, 0.0, stage_w, stage_h);
+        }
+        let video_aspect = (self.video_w.max(1) as f32) / (self.video_h.max(1) as f32);
+        let stage_aspect = stage_w / stage_h;
+        if stage_aspect > video_aspect {
+            let h = stage_h;
+            let w = h * video_aspect;
+            ((stage_w - w) * 0.5, 0.0, w, h)
+        } else {
+            let w = stage_w;
+            let h = w / video_aspect;
+            (0.0, (stage_h - h) * 0.5, w, h)
+        }
+    }
+}
+
+impl Render for ClipAnnotationPreviewLayer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if !self.enabled || self.timeline.is_empty() {
+            return div().into_any_element();
+        }
+        let eval = self
+            .timeline
+            .evaluate_at((self.playhead_ms as i64) * 1000, &self.hidden_uids);
+        if eval.is_empty() {
+            return div().into_any_element();
+        }
+
+        let video_w = self.video_w;
+        let video_h = self.video_h;
+        let strokes = eval.strokes;
+        let lasers = eval.lasers;
+        let texts = eval.texts;
+
+        // Compute text-pill coordinates from the last measured stage bounds (or 840x360 fallback).
+        let measured = self.stage_bounds.get();
+        let (sw, sh) = {
+            let mw = f32::from(measured.size.width);
+            let mh = f32::from(measured.size.height);
+            if mw > 1.0 && mh > 1.0 { (mw, mh) } else { (840.0, 360.0) }
+        };
+        let (rx, ry, rw, rh) = self.contain_rect(sw, sh);
+
+        let vector_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                if bw <= 1.0 || bh <= 1.0 {
+                    return;
+                }
+                let video_aspect = (video_w.max(1) as f32) / (video_h.max(1) as f32);
+                let (vx, vy, vw, vh) = if (bw / bh) > video_aspect {
+                    let h = bh;
+                    let w = h * video_aspect;
+                    ((bw - w) * 0.5, 0.0, w, h)
+                } else {
+                    let w = bw;
+                    let h = w / video_aspect;
+                    (0.0, (bh - h) * 0.5, w, h)
+                };
+                let origin = bounds.origin;
+                let at_uv = |u: f32, v: f32| point(origin.x + px(vx + u * vw), origin.y + px(vy + v * vh));
+                let scale = (vh / 720.0).clamp(0.55, 2.0);
+
+                for st in &strokes {
+                    let color = palette_color(st.color);
+                    let ink = color.opacity(st.opacity);
+                    let halo = black(0.55 * st.opacity);
+                    match st.kind {
+                        StrokeKind::Pen => {
+                            if st.points.len() < 2 {
+                                continue;
+                            }
+                            for (w, col) in [(5.0 * scale, halo), (2.8 * scale, ink)] {
+                                let mut pb = PathBuilder::stroke(px(w));
+                                pb.move_to(at_uv(st.points[0].0, st.points[0].1));
+                                for &(u, v) in &st.points[1..] {
+                                    pb.line_to(at_uv(u, v));
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, col);
+                                }
+                            }
+                        }
+                        StrokeKind::Arrow => {
+                            if st.points.len() < 2 {
+                                continue;
+                            }
+                            let (x0, y0) = (vx + st.points[0].0 * vw, vy + st.points[0].1 * vh);
+                            let last = st.points[st.points.len() - 1];
+                            let (x1, y1) = (vx + last.0 * vw, vy + last.1 * vh);
+                            let dx = x1 - x0;
+                            let dy = y1 - y0;
+                            let len = (dx * dx + dy * dy).sqrt();
+                            if len < 3.0 {
+                                continue;
+                            }
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            let head = (13.0 * scale).min(len * 0.45);
+                            let wing = head * 0.55;
+                            let bx = x1 - ux * head;
+                            let by = y1 - uy * head;
+                            let px_v = -uy * wing;
+                            let py_v = ux * wing;
+                            let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+                            for (w, col) in [(5.0 * scale, halo), (2.8 * scale, ink)] {
+                                let mut shaft = PathBuilder::stroke(px(w));
+                                shaft.move_to(at(x0, y0));
+                                shaft.line_to(at(bx, by));
+                                if let Ok(path) = shaft.build() {
+                                    window.paint_path(path, col);
+                                }
+                            }
+                            let mut head_path = PathBuilder::fill();
+                            head_path.move_to(at(x1, y1));
+                            head_path.line_to(at(bx + px_v, by + py_v));
+                            head_path.line_to(at(bx - px_v, by - py_v));
+                            head_path.close();
+                            if let Ok(path) = head_path.build() {
+                                window.paint_path(path, ink);
+                            }
+                        }
+                        StrokeKind::Box => {
+                            if st.points.len() < 2 {
+                                continue;
+                            }
+                            let (x0, y0) = (vx + st.points[0].0 * vw, vy + st.points[0].1 * vh);
+                            let last = st.points[st.points.len() - 1];
+                            let (x1, y1) = (vx + last.0 * vw, vy + last.1 * vh);
+                            let left = x0.min(x1);
+                            let top = y0.min(y1);
+                            let w = (x1 - x0).abs();
+                            let h = (y1 - y0).abs();
+                            if w < 2.0 || h < 2.0 {
+                                continue;
+                            }
+                            window.paint_quad(quad(
+                                Bounds::new(point(origin.x + px(left), origin.y + px(top)), size(px(w), px(h))),
+                                Corners::all(px(5. * scale)),
+                                color.opacity(0.12 * st.opacity),
+                                Edges::all(px((2.5 * scale).max(1.5))),
+                                ink,
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                }
+
+                const LASER_BUCKETS: usize = 6;
+                for laser in &lasers {
+                    let color = palette_color(laser.color);
+                    if laser.points.len() >= 2 {
+                        let mut i = 0usize;
+                        while i + 1 < laser.points.len() {
+                            let a_mid = (laser.points[i].2 + laser.points[i + 1].2) * 0.5;
+                            let bucket = ((a_mid * LASER_BUCKETS as f32).floor() as usize)
+                                .min(LASER_BUCKETS - 1);
+                            let bucket_alpha = (bucket as f32 + 0.5) / LASER_BUCKETS as f32;
+                            let width = (1.5 + 3.5 * bucket_alpha) * scale;
+                            let mut pb = PathBuilder::stroke(px(width));
+                            pb.move_to(at_uv(laser.points[i].0, laser.points[i].1));
+                            while i + 1 < laser.points.len() {
+                                let seg_a = (laser.points[i].2 + laser.points[i + 1].2) * 0.5;
+                                let seg_b = ((seg_a * LASER_BUCKETS as f32).floor() as usize)
+                                    .min(LASER_BUCKETS - 1);
+                                if seg_b != bucket {
+                                    break;
+                                }
+                                pb.line_to(at_uv(laser.points[i + 1].0, laser.points[i + 1].1));
+                                i += 1;
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, color.opacity(bucket_alpha * 0.85));
+                            }
+                        }
+                    }
+                    if let Some(&(u, v, alpha)) = laser.points.last() {
+                        let cx = vx + u * vw;
+                        let cy = vy + v * vh;
+                        let outer_r = 9.0 * scale;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(origin.x + px(cx - outer_r), origin.y + px(cy - outer_r)),
+                                size(px(outer_r * 2.), px(outer_r * 2.)),
+                            ),
+                            Corners::all(px(outer_r)),
+                            color.opacity(0.32 * alpha),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                        let inner_r = 4.5 * scale;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(origin.x + px(cx - inner_r), origin.y + px(cy - inner_r)),
+                                size(px(inner_r * 2.), px(inner_r * 2.)),
+                            ),
+                            Corners::all(px(inner_r)),
+                            white(alpha),
+                            Edges::all(px((2.0 * scale).max(1.2))),
+                            color.opacity(alpha),
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .overflow_hidden()
+            .child(self.stage_bounds.probe())
+            .child(vector_canvas)
+            .children(texts.into_iter().map(|note| {
+                let color = palette_color(note.color);
+                let x = rx + note.u * rw;
+                let y = ry + note.v * rh;
+                let left = x.clamp(rx + 6., (rx + rw - 110.).max(rx + 6.));
+                let top = y.clamp(ry + 6., (ry + rh - 28.).max(ry + 6.));
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .max_w(px(220.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(color.opacity(0.85))
+                    .bg(scrim::hud_bg())
+                    .px_2()
+                    .py_0p5()
+                    .opacity(note.opacity)
+                    .child(
+                        Label::new(SharedString::from(note.text))
+                            .font(FontRole::Meta)
+                            .size(11.)
+                            .weight(500.)
+                            .color(white(0.96)),
+                    )
+            }))
+            .into_any_element()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
     Start,
@@ -164,12 +462,18 @@ pub struct ClipTrimmerOverlay {
     last_preview_resync: Option<std::time::Instant>,
     timeline_bounds: BoundsCell,
 
-    // Audio mixer state
+    // Audio & annotation mixer state
     include_stream_audio: bool,
     include_voice: bool,
     muted_speakers: HashSet<i64>,
+    include_annotations: bool,
+    hidden_annotators: HashSet<i64>,
+    annotation_preview: Entity<ClipAnnotationPreviewLayer>,
 
     // Export / Share state
+    title_input: Option<Entity<InputState>>,
+    title_pending: Option<String>,
+    _title_sub: Option<Subscription>,
     export_tracks: ClipExportTracks,
     share_channels: Vec<ShareChannelOption>,
     selected_share_idx: usize,
@@ -204,6 +508,15 @@ impl ClipTrimmerOverlay {
             playhead_ms: 0,
             duration_ms: 1,
         });
+        let annotation_preview = cx.new(|_| ClipAnnotationPreviewLayer {
+            timeline: AnnotationTimeline::default(),
+            video_w: 16,
+            video_h: 9,
+            playhead_ms: 0,
+            enabled: false,
+            hidden_uids: HashSet::new(),
+            stage_bounds: BoundsCell::default(),
+        });
         let mut this = Self {
             active_clip_id: None,
             clip: None,
@@ -231,6 +544,12 @@ impl ClipTrimmerOverlay {
             include_stream_audio: true,
             include_voice: true,
             muted_speakers: HashSet::new(),
+            include_annotations: false,
+            hidden_annotators: HashSet::new(),
+            annotation_preview,
+            title_input: None,
+            title_pending: None,
+            _title_sub: None,
             export_tracks: ClipExportTracks::Single,
             share_channels: Vec::new(),
             selected_share_idx: 0,
@@ -287,9 +606,32 @@ impl ClipTrimmerOverlay {
         self.include_stream_audio = info.has_stream_audio;
         self.include_voice = info.include_voice_default;
         self.muted_speakers.clear();
+        let raw_annotations = clip_actions::recent_clip_annotations(clip_id);
+        let ann_timeline = AnnotationTimeline::from_events(&raw_annotations);
+        self.include_annotations = !info.annotators.is_empty() && !ann_timeline.is_empty();
+        self.hidden_annotators.clear();
+        self.annotation_preview.update(cx, |layer, cx| {
+            layer.set_clip(ann_timeline, info.width, info.height, self.include_annotations, cx);
+            layer.set_playhead(0, cx);
+        });
         self.preview_mix_dirty = false;
         self.preview_mix_all_muted = false;
         self.preview_mix_rendering = false;
+        let default_title = model
+            .overlays
+            .read(cx)
+            .clip_trimmer_ctx
+            .as_ref()
+            .and_then(|c| c.initial_title.as_ref())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{}'s stream", info.source_label));
+        if let Some(input) = self.title_input.clone() {
+            input.update(cx, |s, cx| s.set_value(&default_title, cx));
+            self.title_pending = None;
+        } else {
+            self.title_pending = Some(default_title);
+        }
         self.export_tracks = model.settings.read(cx).get().clips.export_tracks;
         self.refresh_share_channels(cx);
         let needs_dual_preview = info.export_tracks == ClipExportTracks::Dual
@@ -308,6 +650,15 @@ impl ClipTrimmerOverlay {
             .update(cx, |v, cx| v.set(playhead_ms, duration_ms, cx));
         self.playhead_needle
             .update(cx, |v, cx| v.set(playhead_ms, duration_ms, cx));
+        self.annotation_preview
+            .update(cx, |v, cx| v.set_playhead(playhead_ms, cx));
+    }
+
+    fn sync_annotation_preview_visibility(&self, cx: &mut App) {
+        let on = self.include_annotations;
+        let hidden = self.hidden_annotators.clone();
+        self.annotation_preview
+            .update(cx, |v, cx| v.set_visibility(on, hidden, cx));
     }
 
     fn remove_file_with_retry_bg(path: PathBuf, cx: &App) {
@@ -946,6 +1297,8 @@ impl ClipTrimmerOverlay {
             include_stream_audio: self.include_stream_audio,
             include_voice: self.include_voice,
             muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            include_annotations: self.include_annotations,
+            hidden_annotator_uids: self.hidden_annotators.iter().copied().collect(),
             export_tracks: if for_share {
                 ClipExportTracks::Single
             } else {
@@ -956,9 +1309,13 @@ impl ClipTrimmerOverlay {
             for_share,
         };
 
+        let will_burn_annotations = self.include_annotations
+            && clip.annotators.iter().any(|a| !self.hidden_annotators.contains(&a.uid));
         self.busy = true;
         self.error_note = None;
-        self.status_note = Some(if for_share {
+        self.status_note = Some(if will_burn_annotations {
+            "Rendering annotations onto video…".into()
+        } else if for_share {
             "Preparing single-track clip for chat…".into()
         } else {
             "Exporting clip…".into()
@@ -1053,6 +1410,14 @@ impl ClipTrimmerOverlay {
                                     this.include_stream_audio = updated.has_stream_audio;
                                     this.include_voice = updated.include_voice_default;
                                     this.muted_speakers.clear();
+                                    let raw_ann = clip_actions::recent_clip_annotations(updated.clip_id);
+                                    let tl = AnnotationTimeline::from_events(&raw_ann);
+                                    this.include_annotations = !updated.annotators.is_empty() && !tl.is_empty();
+                                    this.hidden_annotators.clear();
+                                    this.annotation_preview.update(cx, |layer, cx| {
+                                        layer.set_clip(tl, updated.width, updated.height, this.include_annotations, cx);
+                                        layer.set_playhead(0, cx);
+                                    });
                                     let needs_dual = updated.export_tracks == ClipExportTracks::Dual
                                         && updated.has_stream_audio
                                         && updated.include_voice_default
@@ -1141,14 +1506,21 @@ impl ClipTrimmerOverlay {
             cx.notify();
             return;
         };
-        let title = Model::global(cx)
-            .overlays
-            .read(cx)
-            .clip_trimmer_ctx
+        let title = self
+            .title_input
             .as_ref()
-            .and_then(|c| c.initial_title.as_ref())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
+            .map(|e| e.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Model::global(cx)
+                    .overlays
+                    .read(cx)
+                    .clip_trimmer_ctx
+                    .as_ref()
+                    .and_then(|c| c.initial_title.as_ref())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| format!("{}'s stream", clip.source_label));
 
         let expected_clip_id = clip.clip_id;
@@ -1160,15 +1532,23 @@ impl ClipTrimmerOverlay {
             include_stream_audio: self.include_stream_audio,
             include_voice: self.include_voice,
             muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            include_annotations: self.include_annotations,
+            hidden_annotator_uids: self.hidden_annotators.iter().copied().collect(),
             export_tracks: ClipExportTracks::Single,
             dest_path: None,
             overwrite: false,
             for_share: true,
         };
 
+        let will_burn_annotations = self.include_annotations
+            && clip.annotators.iter().any(|a| !self.hidden_annotators.contains(&a.uid));
         self.busy = true;
         self.error_note = None;
-        self.status_note = Some("Preparing single-track MP4 for Server Clips…".into());
+        self.status_note = Some(if will_burn_annotations {
+            "Rendering annotations onto video for Server Clips…".into()
+        } else {
+            "Preparing single-track MP4 for Server Clips…".into()
+        });
         cx.notify();
 
         let streamer_uid = if clip.streamer_uid > 0 {
@@ -1289,11 +1669,40 @@ fn speaker_color(uid: i64) -> Hsla {
 }
 
 impl Render for ClipTrimmerOverlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.active_clip_id.is_some();
         if !open {
             return Modal::new("clip-trimmer-modal", false).into_any_element();
         }
+
+        if self.title_input.is_none() {
+            let initial = self.title_pending.take();
+            let input = cx.new(|cx| {
+                let mut s = InputState::single_line(window, cx)
+                    .placeholder("Name this clip…")
+                    .max_length(120);
+                if let Some(val) = initial.as_deref() {
+                    s.set_value(val, cx);
+                }
+                s
+            });
+            let sub = cx.subscribe(&input, |_, _, e: &InputEvent, cx| {
+                if *e == InputEvent::Change {
+                    cx.notify();
+                }
+            });
+            self.title_input = Some(input);
+            self._title_sub = Some(sub);
+        }
+
+        let title_style = TextField::input_style(FontRole::Sans, 12.5, 1.35, cx);
+        let title_input = self.title_input.clone();
+        let title_focused = title_input
+            .as_ref()
+            .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
+        let title_has_text = title_input
+            .as_ref()
+            .is_some_and(|e| !e.read(cx).value().is_empty());
 
         let theme = cx.theme();
         let model = Model::global(cx).clone();
@@ -1330,7 +1739,7 @@ impl Render for ClipTrimmerOverlay {
                         .flex()
                         .items_center()
                         .gap_2p5()
-                        .min_w_0()
+                        .flex_none()
                         .child(
                             div()
                                 .flex()
@@ -1391,6 +1800,67 @@ impl Render for ClipTrimmerOverlay {
                                 ),
                         ),
                 )
+                .when_some(title_input.clone(), |d, input| {
+                    let clear_input = input.clone();
+                    d.child(
+                        div()
+                            .id("trimmer-title-field")
+                            .flex()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .max_w(px(340.))
+                            .h_8()
+                            .items_center()
+                            .gap_2()
+                            .rounded(theme.radius_md)
+                            .border_1()
+                            .border_color(if title_focused {
+                                theme.color_accent
+                            } else {
+                                theme.color_border
+                            })
+                            .bg(theme.color_bg_darkest)
+                            .px_2p5()
+                            .when(title_focused, |el| el.shadow(theme.shadow_ring.clone()))
+                            .tooltip(title_tooltip("Clip title shown in Server Clips gallery"))
+                            .child(
+                                Label::new("Title")
+                                    .size(11.)
+                                    .weight(600.)
+                                    .color(theme.color_text_muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(TextInput::new(&input, title_style.clone())),
+                            )
+                            .when(title_has_text, |el| {
+                                el.child(
+                                    div()
+                                        .id("trimmer-title-clear")
+                                        .flex()
+                                        .flex_none()
+                                        .size_4()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme.radius_sm)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.color_surface_hover))
+                                        .tooltip(title_tooltip("Clear title"))
+                                        .on_click(move |_, _, cx| {
+                                            clear_input.update(cx, |s, cx| s.clear(cx));
+                                        })
+                                        .child(
+                                            Icon::new(IconName::ComposerX)
+                                                .size(px(11.))
+                                                .stroke_width(2.2)
+                                                .color(theme.color_text_muted),
+                                        ),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1440,6 +1910,7 @@ impl Render for ClipTrimmerOverlay {
                         .fit(Fit::Contain)
                         .backdrop(gpui::rgb(0x050507))
                 }))
+                .child(self.annotation_preview.clone())
                 .when(loading, |d| {
                     d.child(
                         div()
@@ -1783,7 +2254,7 @@ impl Render for ClipTrimmerOverlay {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .rounded_full()
+                            .rounded(theme.radius_md)
                             .border_1()
                             .border_color(theme.color_border_divider)
                             .bg(theme.color_bg_tertiary)
@@ -1812,7 +2283,7 @@ impl Render for ClipTrimmerOverlay {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .rounded_full()
+                            .rounded(theme.radius_md)
                             .border_1()
                             .border_color(if muted {
                                 theme.color_border_divider
@@ -2037,6 +2508,188 @@ impl Render for ClipTrimmerOverlay {
                         .gap_1p5()
                         .children(speaker_chips)
                         .into_any_element()
+                })
+                .when(!clip.annotators.is_empty(), |panel| {
+                    let ann_on = self.include_annotations;
+                    let mut annotator_chips: Vec<AnyElement> = Vec::with_capacity(clip.annotators.len());
+                    for ann in &clip.annotators {
+                        let uid = ann.uid;
+                        let fallback = SharedString::from(if ann.is_self {
+                            "You".to_string()
+                        } else {
+                            format!("User {uid}")
+                        });
+                        let base_name = model.users.read(cx).name_of(uid, &fallback).to_string();
+                        let label_text = if ann.is_self {
+                            format!("{base_name} (You)")
+                        } else {
+                            base_name
+                        };
+                        let hidden = !self.include_annotations || self.hidden_annotators.contains(&uid);
+                        let col = palette_color((uid.unsigned_abs() % 5) as u8);
+                        annotator_chips.push(
+                            div()
+                                .id(("trimmer-ann", uid as usize))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .border_color(if hidden {
+                                    theme.color_border_divider
+                                } else {
+                                    col.opacity(0.55)
+                                })
+                                .bg(if hidden {
+                                    theme.color_bg_tertiary
+                                } else {
+                                    col.opacity(0.14)
+                                })
+                                .hover(|s| s.bg(theme.color_surface_hover))
+                                .px_2p5()
+                                .py_1()
+                                .cursor_pointer()
+                                .tooltip(title_tooltip(if hidden {
+                                    "Click to show this user's annotations in preview & export"
+                                } else {
+                                    "Click to hide this user's annotations from preview & export"
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    if !this.include_annotations {
+                                        this.include_annotations = true;
+                                        this.hidden_annotators.clear();
+                                        if let Some(clip) = this.clip.as_ref() {
+                                            for a in &clip.annotators {
+                                                if a.uid != uid {
+                                                    this.hidden_annotators.insert(a.uid);
+                                                }
+                                            }
+                                        }
+                                    } else if !this.hidden_annotators.remove(&uid) {
+                                        this.hidden_annotators.insert(uid);
+                                    }
+                                    this.sync_annotation_preview_visibility(cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size_2()
+                                        .rounded_full()
+                                        .bg(if hidden { theme.color_text_faint } else { col }),
+                                )
+                                .child(
+                                    Icon::new(if hidden {
+                                        IconName::StageEyeOff
+                                    } else {
+                                        IconName::SettingsPencil
+                                    })
+                                    .size(px(12.))
+                                    .color(if hidden {
+                                        theme.color_error
+                                    } else {
+                                        theme.color_text_primary
+                                    }),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(label_text))
+                                        .size(12.)
+                                        .weight(500.)
+                                        .color(if hidden {
+                                            theme.color_text_muted
+                                        } else {
+                                            theme.color_text_primary
+                                        }),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    panel.child(
+                        div()
+                            .pt_2p5()
+                            .border_t_1()
+                            .border_color(theme.color_border_divider)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        Label::new("STREAM ANNOTATIONS (BURNED IN ON EXPORT)")
+                                            .size(11.)
+                                            .weight(600.)
+                                            .tracking(0.07)
+                                            .color(theme.color_text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trimmer-toggle-annotations")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .rounded(theme.radius_sm)
+                                            .border_1()
+                                            .border_color(if ann_on {
+                                                theme.color_accent.opacity(0.5)
+                                            } else {
+                                                theme.color_border_divider
+                                            })
+                                            .bg(if ann_on {
+                                                theme.color_accent.opacity(0.14)
+                                            } else {
+                                                theme.color_bg_tertiary
+                                            })
+                                            .px_2p5()
+                                            .py_1()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.busy {
+                                                    return;
+                                                }
+                                                this.include_annotations = !this.include_annotations;
+                                                this.sync_annotation_preview_visibility(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(if ann_on {
+                                                    IconName::SettingsPencil
+                                                } else {
+                                                    IconName::StageEyeOff
+                                                })
+                                                .size(px(13.))
+                                                .color(if ann_on {
+                                                    theme.color_accent
+                                                } else {
+                                                    theme.color_text_muted
+                                                }),
+                                            )
+                                            .child(
+                                                Label::new(if ann_on { "Annotations: On" } else { "Annotations: Off" })
+                                                    .size(12.)
+                                                    .weight(500.)
+                                                    .color(if ann_on {
+                                                        theme.color_text_primary
+                                                    } else {
+                                                        theme.color_text_muted
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .children(annotator_chips),
+                            ),
+                    )
                 });
 
             // ── Footer: Save Tracks + Share to Chat ──────────────────────────────────────────

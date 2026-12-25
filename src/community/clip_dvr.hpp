@@ -68,9 +68,14 @@ struct ClipFreezeResult {
 class ClipDvrManager {
 public:
     static constexpr const char kMagic[8] = {'D', 'C', 'D', 'V', 'R', '1', '\0', '\0'};
+    static constexpr uint8_t kPktTypeAnnotationSealed = 22; // 0x16: MLS-sealed STREAM_ANNOTATION record
     static constexpr size_t kMaxQueueItems = 16384;
     static constexpr size_t kMaxQueueBytes = 24 * 1024 * 1024;
     static constexpr size_t kMaxDatagramBytes = 1400;
+    static constexpr size_t kMaxAnnotationBytes = 16400;
+    static constexpr size_t kMaxAnnotationHistory = 2048;
+    static constexpr int64_t kMaxAnnotationBytesPerStream = 512 * 1024;
+    static constexpr int64_t kAnnotationRetentionUs = 10LL * 60 * 1'000'000LL;
     static constexpr int64_t kSegmentDurationUs = 2'000'000; // 2s segments in Disk mode
 
     explicit ClipDvrManager(std::string temp_root)
@@ -267,7 +272,7 @@ public:
             len == 0 || len > kMaxDatagramBytes) {
             return;
         }
-        enqueue_item_(QueueKind::Video, channel_id, streamer_uid, pkt_type, is_keyframe, data, len);
+        enqueue_item_(QueueKind::Video, channel_id, streamer_uid, streamer_uid, pkt_type, is_keyframe, data, len);
     }
 
     void enqueue_stream_audio(const std::string& channel_id,
@@ -280,7 +285,7 @@ public:
             len == 0 || len > kMaxDatagramBytes) {
             return;
         }
-        enqueue_item_(QueueKind::StreamAudio, channel_id, streamer_uid, pkt_type, false, data, len);
+        enqueue_item_(QueueKind::StreamAudio, channel_id, streamer_uid, streamer_uid, pkt_type, false, data, len);
     }
 
     void enqueue_voice_audio(const std::string& channel_id,
@@ -294,7 +299,35 @@ public:
             return;
         }
         if (is_user_opted_out(speaker_uid)) return;
-        enqueue_item_(QueueKind::VoiceAudio, channel_id, speaker_uid, pkt_type, false, data, len);
+        enqueue_item_(QueueKind::VoiceAudio, channel_id, speaker_uid, speaker_uid, pkt_type, false, data, len);
+    }
+
+    // Zero-knowledge ingress for MLS-sealed broadcast STREAM_ANNOTATION payloads.
+    // Raw record format: [target_uid: i64 LE][seq: u64 LE][sealed_payload...]
+    void enqueue_annotation(const std::string& channel_id,
+                            int64_t streamer_uid,
+                            int64_t sender_uid,
+                            int64_t target_uid,
+                            uint64_t seq,
+                            const std::string& sealed_payload) {
+        if (dvr_mode_atomic_.load(std::memory_order_relaxed) == 0 ||
+            active_stream_count_.load(std::memory_order_relaxed) == 0 ||
+            streamer_uid <= 0 || sender_uid <= 0 ||
+            sealed_payload.empty() || sealed_payload.size() + 16 > kMaxAnnotationBytes) {
+            return;
+        }
+        std::vector<uint8_t> framed(16 + sealed_payload.size());
+        write_i64_le_(framed.data() + 0, target_uid);
+        write_i64_le_(framed.data() + 8, static_cast<int64_t>(seq));
+        std::memcpy(framed.data() + 16, sealed_payload.data(), sealed_payload.size());
+        enqueue_item_(QueueKind::Annotation,
+                      channel_id,
+                      streamer_uid,
+                      sender_uid,
+                      kPktTypeAnnotationSealed,
+                      false,
+                      reinterpret_cast<const char*>(framed.data()),
+                      framed.size());
     }
 
     // Freeze the last `requested_duration_secs` (0 = server max) of the target
@@ -318,6 +351,7 @@ public:
         // of the final `.dcdvr` file whenever possible.
         std::vector<DvrPacket> stream_pkts;
         std::vector<DvrPacket> voice_pkts;
+        std::vector<DvrPacket> ann_pkts;
         std::vector<std::string> stream_seg_files;
         std::vector<std::string> voice_seg_files;
         int32_t dvr_mode = 0;
@@ -344,6 +378,7 @@ public:
             res.width = sr.width;
             res.height = sr.height;
             res.codec = sr.codec;
+            ann_pkts.assign(sr.ann_packets.begin(), sr.ann_packets.end());
 
             if (dvr_mode == 1) {
                 stream_pkts.assign(sr.ram_packets.begin(), sr.ram_packets.end());
@@ -423,9 +458,11 @@ public:
         }
         const int64_t clip_start_us = stream_pkts[start_idx].ts_us;
 
-        // Merge stream packets [start_idx..] and voice packets [clip_start_us..end_us] in timestamp order.
+        // Merge stream packets [start_idx..], voice packets [clip_start_us..end_us], and
+        // stream annotation packets (including pre-clip history ts_us < clip_start_us so
+        // pinned drawings already on screen at t=0 replay cleanly).
         std::vector<const DvrPacket*> merged;
-        merged.reserve((stream_pkts.size() - start_idx) + voice_pkts.size());
+        merged.reserve((stream_pkts.size() - start_idx) + voice_pkts.size() + ann_pkts.size());
         for (size_t i = start_idx; i < stream_pkts.size(); ++i) {
             merged.push_back(&stream_pkts[i]);
         }
@@ -433,6 +470,11 @@ public:
             if (vp.ts_us >= clip_start_us && vp.ts_us <= end_us + 200'000LL &&
                 opted_out_snapshot.count(vp.sender_uid) == 0) {
                 merged.push_back(&vp);
+            }
+        }
+        for (const auto& ap : ann_pkts) {
+            if (ap.ts_us <= end_us + 200'000LL) {
+                merged.push_back(&ap);
             }
         }
         std::stable_sort(merged.begin(), merged.end(),
@@ -491,12 +533,13 @@ public:
     }
 
 private:
-    enum class QueueKind : uint8_t { Video, StreamAudio, VoiceAudio };
+    enum class QueueKind : uint8_t { Video, StreamAudio, VoiceAudio, Annotation };
 
     struct QueueItem {
         QueueKind kind = QueueKind::Video;
         std::string channel_id;
-        int64_t uid = 0; // streamer_uid for Video/StreamAudio, speaker_uid for VoiceAudio
+        int64_t uid = 0;        // streamer_uid for Video/StreamAudio/Annotation, speaker_uid for VoiceAudio
+        int64_t sender_uid = 0; // author UID stamped into DvrPacket.sender_uid
         uint8_t pkt_type = 0;
         bool is_keyframe = false;
         int64_t ts_us = 0;
@@ -542,6 +585,9 @@ private:
         // RAM mode
         std::deque<DvrPacket> ram_packets;
         int64_t ram_bytes = 0;
+        // Stream annotations (always tiny RAM history, capped at 2048 packets / 512 KiB)
+        std::deque<DvrPacket> ann_packets;
+        int64_t ann_bytes = 0;
         // Disk mode
         std::string disk_dir;
         std::deque<DiskSegment> segments;
@@ -597,6 +643,7 @@ private:
     void enqueue_item_(QueueKind kind,
                        const std::string& channel_id,
                        int64_t uid,
+                       int64_t sender_uid,
                        uint8_t pkt_type,
                        bool is_keyframe,
                        const char* data,
@@ -605,6 +652,7 @@ private:
         item.kind = kind;
         item.channel_id = channel_id;
         item.uid = uid;
+        item.sender_uid = sender_uid;
         item.pkt_type = pkt_type;
         item.is_keyframe = is_keyframe;
         item.ts_us = now_us_();
@@ -652,17 +700,37 @@ private:
                 DvrPacket pkt;
                 pkt.ts_us = item.ts_us;
                 pkt.pkt_type = item.pkt_type;
-                pkt.sender_uid = item.uid;
+                pkt.sender_uid = item.sender_uid;
                 pkt.is_keyframe = false;
                 pkt.raw = std::move(item.raw);
                 append_voice_packet_locked_(vit->second, std::move(pkt));
+            } else if (item.kind == QueueKind::Annotation) {
+                auto sit = streams_.find(StreamKey{item.channel_id, item.uid});
+                if (sit == streams_.end()) continue;
+                DvrPacket pkt;
+                pkt.ts_us = item.ts_us;
+                pkt.pkt_type = item.pkt_type;
+                pkt.sender_uid = item.sender_uid;
+                pkt.is_keyframe = false;
+                pkt.raw = std::move(item.raw);
+                auto& sr = sit->second;
+                const int64_t bytes = static_cast<int64_t>(pkt.raw.size() + sizeof(DvrPacket));
+                sr.ann_bytes += bytes;
+                sr.ann_packets.push_back(std::move(pkt));
+                while (sr.ann_packets.size() > kMaxAnnotationHistory ||
+                       sr.ann_bytes > kMaxAnnotationBytesPerStream) {
+                    const int64_t drop_b = static_cast<int64_t>(
+                        sr.ann_packets.front().raw.size() + sizeof(DvrPacket));
+                    sr.ann_bytes -= drop_b;
+                    sr.ann_packets.pop_front();
+                }
             } else {
                 auto sit = streams_.find(StreamKey{item.channel_id, item.uid});
                 if (sit == streams_.end()) continue;
                 DvrPacket pkt;
                 pkt.ts_us = item.ts_us;
                 pkt.pkt_type = item.pkt_type;
-                pkt.sender_uid = item.uid;
+                pkt.sender_uid = item.sender_uid;
                 pkt.is_keyframe = item.is_keyframe;
                 pkt.raw = std::move(item.raw);
                 append_stream_packet_locked_(sit->second, std::move(pkt));
@@ -797,7 +865,16 @@ private:
         // Keep max_duration_secs + 6s headroom so IDR alignment finds a clean keyframe.
         const int64_t keep_us = static_cast<int64_t>(cfg_.max_duration_secs + 6) * 1'000'000LL;
         const int64_t cutoff_us = now_us - keep_us;
+        const int64_t ann_cutoff_us = now_us - kAnnotationRetentionUs;
         const int64_t cap_bytes = static_cast<int64_t>(std::max(cfg_.dvr_buffer_cap_mb, 64)) * 1024LL * 1024LL;
+
+        for (auto& [_, sr] : streams_) {
+            while (!sr.ann_packets.empty() && sr.ann_packets.front().ts_us < ann_cutoff_us) {
+                const int64_t b = static_cast<int64_t>(sr.ann_packets.front().raw.size() + sizeof(DvrPacket));
+                sr.ann_bytes -= b;
+                sr.ann_packets.pop_front();
+            }
+        }
 
         if (cfg_.dvr_mode == 1) {
             for (auto& [_, sr] : streams_) {

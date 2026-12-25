@@ -116,6 +116,7 @@ fn stream(owner: (&str, i64), w: u32, h: u32, fps: u32, codec: u8, audio: bool, 
         takeover_friends_only: false,
         annotations_enabled: true,
         annotations_friends_only: false,
+        clippable: true,
     }
 }
 

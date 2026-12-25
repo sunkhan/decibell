@@ -552,6 +552,36 @@ pub fn download_server_gallery_clip(
     .detach();
 }
 
+/// Extracts a JPEG poster thumbnail (preferring 640 px long edge, capped at 512 KiB)
+/// from a finalized clip MP4 using FFmpeg (`decibell-attachments`'s `FfmpegProbe`).
+pub fn generate_clip_thumbnail_jpeg(mp4_path: &std::path::Path) -> Option<Vec<u8>> {
+    use decibell_attachments::thumbs::{MediaProbe as _, ProbeSource, poster_facts};
+
+    let probed = decibell_attachments::media_probe::FfmpegProbe.probe(
+        ProbeSource::Path(mp4_path),
+        decibell_attachments::AttachmentKind::Video,
+    )?;
+    let poster = probed.poster?;
+    let w = if probed.width > 0 { probed.width } else { poster.width() };
+    let h = if probed.height > 0 { probed.height } else { poster.height() };
+    let facts = poster_facts(poster, w, h);
+    // Prefer 640 px (crisp on gallery cards), else largest thumbnail within the 512 KiB server cap.
+    const MAX_THUMB_BYTES: usize = 512 * 1024;
+    if let Some((_, bytes)) = facts
+        .thumbnails
+        .iter()
+        .find(|(sz, b)| *sz == 640 && !b.is_empty() && b.len() <= MAX_THUMB_BYTES)
+    {
+        return Some(bytes.clone());
+    }
+    facts
+        .thumbnails
+        .into_iter()
+        .rev()
+        .find(|(_, b)| !b.is_empty() && b.len() <= MAX_THUMB_BYTES)
+        .map(|(_, b)| b)
+}
+
 /// Publish a finalized single-track MP4 clip to the community's Server Clips gallery.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_clip_to_server_gallery(
@@ -585,8 +615,18 @@ pub fn publish_clip_to_server_gallery(
     };
     let (tx, rx) = futures::channel::oneshot::channel();
     crate::core::spawn_detached(async move {
+        let thumb = match thumbnail_jpeg {
+            Some(bytes) => Some(bytes),
+            None => {
+                let path = mp4_path.clone();
+                tokio::task::spawn_blocking(move || generate_clip_thumbnail_jpeg(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
         let res = svc
-            .publish_clip(&server_wire, meta, &mp4_path, thumbnail_jpeg)
+            .publish_clip(&server_wire, meta, &mp4_path, thumb)
             .await
             .map_err(|e| e.to_string());
         let _ = tx.send(res);
@@ -610,6 +650,12 @@ pub fn close_clip_trimmer(cx: &mut App) {
 
 pub fn recent_clip(clip_id: u64) -> Option<SavedClipInfo> {
     core_clips::recent_clip(clip_id)
+}
+
+pub fn recent_clip_annotations(
+    clip_id: u64,
+) -> Vec<decibell_core::media::clip_annotations::ClipAnnotationEvent> {
+    core_clips::recent_clip_annotations(clip_id)
 }
 
 pub fn list_recent_clips() -> Vec<SavedClipInfo> {

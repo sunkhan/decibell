@@ -15,7 +15,7 @@
 //!   never a render. The list is redrawn for the controls only: four times a second while
 //!   they show a running time (the audio card always, the video's while the pointer is on
 //!   it), and not at all while a video plays with its controls hidden. The controls come and go
-//!   in 300 ms (`decibell_ui::motion::transition`): the list is redrawn while that value moves
+//!   in 140 ms (`decibell_ui::motion::transition`): the list is redrawn while that value moves
 //!   and never after.
 //! * **Timers**, each with a live reason: that 250 ms tick, the three seconds after which a
 //!   resting pointer hides the video's controls (and, in fullscreen, the cursor), and the
@@ -50,9 +50,8 @@ const TICK: Duration = Duration::from_millis(250);
 const IDLE: Duration = Duration::from_millis(3000);
 /// A single click toggles play this long after it, unless a second one came (`handleSingleClick`).
 const CLICK: Duration = Duration::from_millis(220);
-/// The controls and the fullscreen download button come and go with
-/// `transition-all duration-300 ease-out` (Tailwind's `ease-out`).
-const FADE: Transition = Transition::new(300, motion::EASE_OUT);
+/// The controls and the fullscreen download button come and go briskly with `ease-out`.
+const FADE: Transition = Transition::new(140, motion::EASE_OUT);
 /// `translate-y-2`: how far they slide while they fade.
 const SLIDE: f32 = 8.;
 /// Positions kept per channel (`MAX_PER_CHANNEL`).

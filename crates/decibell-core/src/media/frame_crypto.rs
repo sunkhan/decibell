@@ -56,6 +56,8 @@ pub const PACKET_TYPE_AUDIO_SEALED: u8 = 7;
 pub const PACKET_TYPE_STREAM_AUDIO_SEALED: u8 = 8;
 pub const PACKET_TYPE_VIDEO_SEALED: u8 = 9;
 pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
+/// Community `.dcdvr` clip record type carrying an MLS-sealed `STREAM_ANNOTATION`.
+pub const PACKET_TYPE_ANNOTATION_SEALED: u8 = 22;
 
 pub const AUDIO_SEAL_OVERHEAD: usize = 4 + 8 + 16;
 pub const VIDEO_SEAL_OVERHEAD: usize = 4 + 4 + 16;
@@ -729,6 +731,31 @@ pub fn open_video_frame_with_exporter(
     let aad = video_aad(sender, frame_id, is_keyframe, codec);
     cipher
         .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad })
+        .ok()
+}
+
+/// Offline stateless decryption of a sealed `STREAM_ANNOTATION` payload (`.dcdvr` replay)
+/// using a historical epoch exporter secret.
+pub fn open_annotation_with_exporter(
+    exporter: &[u8; 32],
+    sender: &str,
+    from_uid: i64,
+    stream_owner_uid: i64,
+    target_uid: i64,
+    seq: u64,
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    if sealed.len() < AUDIO_SEAL_OVERHEAD {
+        return None;
+    }
+    let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
+    let key = derive_sender_kind_key(exporter, sender, Kind::Annotation);
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&*key).ok()?;
+    let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
+    cipher
+        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
         .ok()
 }
 

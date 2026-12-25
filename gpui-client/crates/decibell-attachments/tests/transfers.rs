@@ -407,6 +407,64 @@ async fn download_cap_and_media_reader() {
     }
 }
 
+/// Non-interleaved MP4s put all video at the front of the file and all audio at the end,
+/// causing FFmpeg's `mov` demuxer to alternate between the two offsets on every packet.
+/// `MediaReader`'s 2-slot LRU cache must keep both streams open so 50 alternations open
+/// exactly 2 HTTP Range requests total instead of thrashing 100 TLS handshakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_reader_dual_slot_avoids_thrashing_on_non_interleaved_streams() {
+    let (mock, svc) = setup().await;
+    let data: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let plain_id = mock.seed(data.clone(), false);
+    let key = FileKey::generate();
+    let sealed_id = mock.seed(key.seal_all(&data), true);
+    svc.register_key(
+        "srv",
+        sealed_id,
+        AttachmentKey {
+            key,
+            chunk_bytes: CHUNK_BYTES,
+            size_bytes: data.len() as u64,
+            mime: "video/mp4".into(),
+            filename: "non_interleaved.mp4".into(),
+        },
+    );
+
+    for id in [plain_id, sealed_id] {
+        let mut r = MediaReader::new(svc.clone(), "srv", id);
+        let mut v_pos = 0u64;
+        let mut a_pos = 1_500_000u64;
+        let mut v_buf = vec![0u8; 8 * 1024];
+        let mut a_buf = vec![0u8; 512];
+        for _ in 0..50 {
+            r.seek(v_pos);
+            let mut got = 0;
+            while got < v_buf.len() {
+                let n = r.read(&mut v_buf[got..]).await.unwrap();
+                assert!(n > 0);
+                got += n;
+            }
+            assert_eq!(&v_buf[..], &data[v_pos as usize..v_pos as usize + v_buf.len()]);
+            v_pos += v_buf.len() as u64;
+
+            r.seek(a_pos);
+            let mut got = 0;
+            while got < a_buf.len() {
+                let n = r.read(&mut a_buf[got..]).await.unwrap();
+                assert!(n > 0);
+                got += n;
+            }
+            assert_eq!(&a_buf[..], &data[a_pos as usize..a_pos as usize + a_buf.len()]);
+            a_pos += a_buf.len() as u64;
+        }
+        assert_eq!(
+            mock.count(&format!("GET /attachments/{id}")),
+            2,
+            "id {id}: 50 video/audio alternations must use only 2 Range requests, not thrash"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn image_cache_shares_and_bounds() {
     let (mock, svc) = setup().await;

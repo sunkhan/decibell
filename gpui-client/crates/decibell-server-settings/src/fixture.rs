@@ -306,6 +306,8 @@ pub fn storage() -> StorageInfoReceivedPayload {
         ],
         soundboard_bytes: 0,
         soundboard_count: 0,
+        clips_bytes: 0,
+        clips_count: 0,
     }
 }
 

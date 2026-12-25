@@ -8924,6 +8924,11 @@ void SessionManager::relay_stream_annotation(std::shared_ptr<Session> sender,
             }
         }
     }
+    // Record MLS-sealed broadcast annotations in the server-side DVR ring buffer
+    // (zero decryption on the server — E2EE is strictly preserved).
+    if (!is_sync_req && target_uid == 0 && !msg.sealed_payload().empty() && clip_dvr_) {
+        clip_dvr_->enqueue_annotation(ch, owner_uid, sender_uid, target_uid, msg.seq(), msg.sealed_payload());
+    }
     if (recipients.empty()) return;
 
     chatproj::Packet out;

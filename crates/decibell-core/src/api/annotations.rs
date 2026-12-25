@@ -303,6 +303,7 @@ pub(crate) fn on_p2p_udp_annotation(
         });
     }
     if emit_body {
+        crate::media::clip::recorder().record_annotation(stream_owner_uid, from_uid, &body);
         events::emit_stream_annotation(StreamAnnotationPayload {
             from_uid,
             stream_owner_uid,
@@ -353,6 +354,9 @@ fn try_send_p2p_udp(
     } else {
         self_uid
     };
+    if target_uid == 0 && !body.is_empty() {
+        crate::media::clip::recorder().record_annotation(stream_owner_uid, self_uid, body);
+    }
     let msg_id = if reliable { next_p2p_msg_id() } else { 0 };
     let mut buf = [0u8; ANNOTATION_MAX_PACKET];
     let Some(len) =
@@ -520,6 +524,9 @@ async fn send_community_ordered(
     } else {
         self_uid
     };
+    if item.target_uid == 0 && !item.body.is_empty() {
+        crate::media::clip::recorder().record_annotation(stream_owner_uid, self_uid, &item.body);
+    }
     let sealed_payload = if item.body.is_empty() {
         Vec::new()
     } else {
@@ -694,6 +701,9 @@ pub(crate) async fn handle_inbound_community(
     ) else {
         return;
     };
+    if msg.target_uid == 0 {
+        crate::media::clip::recorder().record_annotation(msg.stream_owner_uid, msg.from_uid, &body);
+    }
     events::emit_stream_annotation(StreamAnnotationPayload {
         from_uid: msg.from_uid,
         stream_owner_uid: msg.stream_owner_uid,
