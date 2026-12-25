@@ -671,16 +671,49 @@ pub(crate) fn widen_row(out: &mut [u8], row: &[u8], shift: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn interleave_uv_row_avx2(dst: &mut [u8], u: &[u8], v: &[u8], n: usize) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+    let simd_end = n & !31;
+    let u_ptr = u.as_ptr();
+    let v_ptr = v.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut offset = 0usize;
+    while offset < simd_end {
+        unsafe {
+            let vu = _mm256_loadu_si256(u_ptr.add(offset).cast::<__m256i>());
+            let vv = _mm256_loadu_si256(v_ptr.add(offset).cast::<__m256i>());
+            let lo_lanes = _mm256_unpacklo_epi8(vu, vv);
+            let hi_lanes = _mm256_unpackhi_epi8(vu, vv);
+            let out0 = _mm256_permute2x128_si256::<0x20>(lo_lanes, hi_lanes);
+            let out1 = _mm256_permute2x128_si256::<0x31>(lo_lanes, hi_lanes);
+            let out = d_ptr.add(offset * 2);
+            _mm256_storeu_si256(out.cast::<__m256i>(), out0);
+            _mm256_storeu_si256(out.add(32).cast::<__m256i>(), out1);
+        }
+        offset += 32;
+    }
+    offset
+}
+
 /// Interleaves planar 8-bit `u` and `v` chroma rows (`len = n`) into `dst` (`len = 2 * n`)
-/// as `[u0, v0, u1, v1, ...]`. Uses 16-byte SIMD unpack+store on x86_64 (SSE2) and aarch64
-/// (NEON) to minimize write-combined (`D3D11_MAP_WRITE_DISCARD` / `HOST_COHERENT`) bus
-/// transactions for software 4:4:4 viewers, with an 8-byte `u64` + scalar tail.
+/// as `[u0, v0, u1, v1, ...]`. Uses 32-byte AVX2 (64-byte write-combining stores) when
+/// available on x86_64, falling back to 16-byte SSE2 / aarch64 NEON and an 8-byte `u64` +
+/// scalar tail.
 pub(crate) fn interleave_uv_row(dst: &mut [u8], u: &[u8], v: &[u8]) {
     let n = u.len().min(v.len()).min(dst.len() / 2);
     let mut offset = 0usize;
 
     #[cfg(target_arch = "x86_64")]
     {
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // Safety: `avx2` is detected at runtime and `n <= u.len(), v.len(), dst.len() / 2`.
+            offset = unsafe { interleave_uv_row_avx2(dst, u, v, n) };
+        }
         use std::arch::x86_64::{
             __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
         };
@@ -1362,5 +1395,21 @@ mod tests {
         // Every pixel kept its alternating (U, V) pair without 2x2 subsampling.
         let row0 = uv.row(0, w * 2);
         assert_eq!(&row0[0..4], &[100, 200, 220, 40]);
+    }
+
+    #[test]
+    fn interleave_uv_row_matches_scalar_across_avx2_sse2_and_odd_lengths() {
+        for len in [0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 97, 129] {
+            let u: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            let v: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(91).wrapping_add(13) & 0xFF) as u8).collect();
+            let mut dst = vec![0xAAu8; len * 2];
+            interleave_uv_row(&mut dst, &u, &v);
+            let mut expected = Vec::with_capacity(len * 2);
+            for i in 0..len {
+                expected.push(u[i]);
+                expected.push(v[i]);
+            }
+            assert_eq!(dst, expected, "mismatch at len={len}");
+        }
     }
 }

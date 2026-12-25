@@ -182,6 +182,10 @@ struct BufferedOpusPacket {
     /// were observed before this packet, marking a deliberate talkspurt boundary so the
     /// offline mixer resets the decoder instead of running PLC/FEC across silence.
     talkspurt_break: bool,
+    /// Optional `FLAG_SILENCE` sequence number that preceded `talkspurt_break`, letting
+    /// insertion sort distinguish post-silence reordered bursts (`[seq+2, seq, seq+1]`)
+    /// from late pre-silence tail frames swapping across a silence boundary.
+    break_after_seq: Option<u16>,
     opus: Vec<u8>,
 }
 
@@ -295,6 +299,7 @@ impl StreamBuffer {
             seq,
             stereo: true,
             talkspurt_break: false,
+            break_after_seq: None,
             opus: opus.to_vec(),
         });
         let cutoff = self
@@ -549,7 +554,10 @@ impl ClipRecorder {
             while buf.packets.front().is_some_and(|p| p.pts_us < cutoff) {
                 buf.packets.pop_front();
             }
-            !buf.packets.is_empty() || pts.saturating_sub(buf.last_seen_us) < 60_000_000
+            // Match `take_snapshot`'s `oldest_video_pts - 10_000_000` retention (`cutoff` is
+            // `oldest_video_pts - 2_000_000`) so departed opted-out peers keep their "Opted out"
+            // badge across >60 s GOP-aligned clip windows and prune faster on 15 s clips.
+            !buf.packets.is_empty() || buf.last_seen_us >= cutoff - 8_000_000
         });
     }
 
@@ -953,6 +961,7 @@ impl ClipRecorder {
             seq: Some(sequence),
             stereo,
             talkspurt_break,
+            break_after_seq: None,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -1052,6 +1061,13 @@ impl ClipRecorder {
             pts.saturating_sub(ls_pts) > SILENCE_REORDER_WINDOW_US
                 || (sequence.wrapping_sub(ls) as i16) > 0
         });
+        let break_after_seq = if after_silence {
+            peer.last_silence_seq
+                .filter(|&(_, ls_pts)| pts.saturating_sub(ls_pts) <= SILENCE_REORDER_WINDOW_US)
+                .map(|(ls, _)| ls)
+        } else {
+            None
+        };
         let talkspurt_break = std::mem::take(&mut peer.force_break) || after_silence;
         if after_silence {
             peer.last_silence_seq = None;
@@ -1061,6 +1077,7 @@ impl ClipRecorder {
             seq: Some(sequence),
             stereo,
             talkspurt_break,
+            break_after_seq,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -1225,6 +1242,7 @@ impl ClipRecorder {
                     seq: p.seq,
                     stereo: p.stereo,
                     talkspurt_break: p.talkspurt_break,
+                    break_after_seq: p.break_after_seq,
                     opus: p.opus.clone(),
                 })
                 .collect()
@@ -1441,7 +1459,6 @@ impl ClipRecorder {
 
         let clip_start_us = buf.frames[start_idx].pts_us;
         let clip_end_us = newest_pts;
-        let duration_us = (clip_end_us - clip_start_us).max(33_333) as u64;
 
         let mut frames = Vec::with_capacity(buf.frames.len() - start_idx);
         let mut keyframe_ms = Vec::with_capacity(buf.keyframe_seqs.len());
@@ -1458,6 +1475,11 @@ impl ClipRecorder {
                 description: f.description.as_ref().map(Arc::clone),
             });
         }
+        // Match the MP4 muxer's exact total duration (including the final frame's display
+        // duration `fallback_delta`) so `SavedClipInfo.duration_ms`, audio tracks, and
+        // un-trimmed re-exports never drop the last video frame.
+        let duration_us = mp4_mux::compute_video_duration_us(&frames)
+            .max((clip_end_us - clip_start_us).max(33_333) as u64);
 
         let stream_audio: Vec<BufferedOpusPacket> = buf
             .stream_audio
@@ -1468,6 +1490,7 @@ impl ClipRecorder {
                 seq: p.seq,
                 stereo: true,
                 talkspurt_break: p.talkspurt_break,
+                break_after_seq: p.break_after_seq,
                 opus: p.opus.clone(),
             })
             .collect();
@@ -1503,6 +1526,7 @@ impl ClipRecorder {
                     seq: p.seq,
                     stereo: p.stereo,
                     talkspurt_break: p.talkspurt_break,
+                    break_after_seq: p.break_after_seq,
                     opus: p.opus.clone(),
                 })
                 .collect();
@@ -1654,6 +1678,7 @@ fn accumulate_opus_stream(
     // that arrived first after silence, the talkspurt boundary stays on the earliest packet.
     let mut order: Vec<usize> = (0..packets.len()).collect();
     let mut breaks: Vec<bool> = packets.iter().map(|p| p.talkspurt_break).collect();
+    let mut break_after: Vec<Option<u16>> = packets.iter().map(|p| p.break_after_seq).collect();
     for i in 1..order.len() {
         let mut j = i;
         let max_back = i.saturating_sub(16);
@@ -1673,16 +1698,24 @@ fn accumulate_opus_stream(
             };
             if let Some(diff) = swap_diff {
                 order.swap(j - 1, j);
-                if breaks[j - 1] && (diff == -1 || breaks[j]) {
-                    // Contiguous reordered pre-roll frame (`diff == -1`) or both marked:
-                    // keep the talkspurt boundary on the earliest packet.
-                    breaks[j - 1] = true;
-                    breaks[j] = false;
+                let curr_after_silence = if let Some(sil_seq) = break_after[j - 1] {
+                    curr.seq
+                        .is_some_and(|cs| (cs.wrapping_sub(sil_seq) as i16) > 0)
                 } else {
-                    // Non-contiguous late pre-silence frame swapping across a silence gap:
-                    // preserve each packet's own break flag so the post-silence packet still
-                    // resets the decoder cleanly.
+                    diff == -1 || breaks[j]
+                };
+                if breaks[j - 1] && curr_after_silence {
+                    // Reordered post-silence frame (including 3-packet `[seq+2, seq, seq+1]`
+                    // bursts): keep the talkspurt boundary on the earliest post-silence packet.
+                    breaks[j - 1] = true;
+                    break_after[j - 1] = break_after[j - 1].or(break_after[j]);
+                    breaks[j] = false;
+                    break_after[j] = None;
+                } else {
+                    // Late pre-silence frame swapping across a silence gap: preserve each
+                    // packet's own break flag so the post-silence packet still resets cleanly.
                     breaks.swap(j - 1, j);
+                    break_after.swap(j - 1, j);
                 }
                 j -= 1;
             } else {
@@ -2327,6 +2360,7 @@ mod tests {
                     seq: Some(1),
                     stereo: false,
                     talkspurt_break: false,
+                    break_after_seq: None,
                     opus: pkt.to_vec(),
                 });
                 peer.packets.push_back(BufferedOpusPacket {
@@ -2334,6 +2368,7 @@ mod tests {
                     seq: Some(2),
                     stereo: false,
                     talkspurt_break: false,
+                    break_after_seq: None,
                     opus: pkt.to_vec(),
                 });
             }
@@ -2435,11 +2470,11 @@ mod tests {
         // followed by out-of-order seq 13 arriving before seq 12, then a 300 ms silence pause
         // before seq 14 at pts_us = 480_000.
         let packets = vec![
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, talkspurt_break: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, talkspurt_break: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, talkspurt_break: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, talkspurt_break: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, talkspurt_break: true, opus: pkt },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, talkspurt_break: true, break_after_seq: None, opus: pkt },
         ];
         let total_frames = 48_000; // 1.0 s
         let mut out = vec![0.0f32; total_frames * 2];

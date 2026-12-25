@@ -177,6 +177,7 @@ pub fn toggle_block_annotations(target_uid: Uid, cx: &mut App) {
             let clear = AnnotationMsg::ClearUser { target_uid };
             let focused = model.live.voice.watching.read(cx).focused;
             model.live.voice.annotations.update(cx, |a, cx| {
+                a.cancel_trailing_deny_clear(me, target_uid);
                 a.apply(me, me, &clear, Instant::now(), focused, cx);
             });
             // Broadcast clear so every watcher removes the blocked user's existing marks.
@@ -321,24 +322,26 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                         None,
                         cx,
                     );
-                } else {
-                    if allow && friends_only && !is_friend {
-                        dispatch(
-                            me,
-                            0,
-                            AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
-                            None,
-                            cx,
-                        );
-                    }
-                    if p2p_policy.is_some() {
-                        // Self-heal dropped P2P policy toggle without touching block state.
-                        dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
-                    }
+                } else if allow && friends_only && !is_friend {
+                    // Piggyback `p2p_policy` on `ClearUser` in DM calls so only one reliable
+                    // UDP packet is sent instead of two.
+                    dispatch(
+                        me,
+                        0,
+                        AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
+                        p2p_policy,
+                        cx,
+                    );
+                } else if p2p_policy.is_some() {
+                    // Self-heal dropped P2P policy toggle without touching block state.
+                    dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
                 }
-            } else if !blocked && allow && friends_only && !is_friend {
+            } else if !in_call && !blocked && allow && friends_only && !is_friend {
                 // Coalesced trailing-edge `ClearUser` so non-friend pinned marks sent during
-                // `SYNC_COOLDOWN` after a throwaway packet are still wiped on other watchers.
+                // `SYNC_COOLDOWN` after a throwaway packet are still wiped on other community
+                // watchers (skipped in DM calls where no third-party watchers exist).
+                // Intentionally NOT gated on `s.allow_stream_annotations` so pausing viewer
+                // annotations mid-cooldown still clears unauthorized marks already relayed.
                 let offender = p.from_uid;
                 let model_cb = model.clone();
                 model.live.voice.annotations.update(cx, |a, cx| {
@@ -351,12 +354,12 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                         delay,
                         move |cx| {
                             if !model_cb.live.voice.own_stream.read(cx).is_live() {
-                                return;
+                                return false;
                             }
                             let s = model_cb.settings.read(cx).get();
-                            let still_violating = s.allow_stream_annotations
-                                && s.stream_annotations_friends_only
-                                && !model_cb.live.friends.read(cx).is_friend(offender);
+                            let still_violating = s.stream_annotations_friends_only
+                                && !model_cb.live.friends.read(cx).is_friend(offender)
+                                && !is_user_blocked(s, offender);
                             if still_violating {
                                 dispatch(
                                     me,
@@ -365,6 +368,9 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                                     None,
                                     cx,
                                 );
+                                true
+                            } else {
+                                false
                             }
                         },
                         cx,
@@ -387,14 +393,19 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
             (s.connected(), s.call_peer.is_some())
         };
         let active_for_viewer = if in_call {
-            model
+            let stream_live = model
                 .live
                 .voice
                 .streams
                 .read(cx)
                 .session(None, true)
                 .iter()
-                .any(|s| s.owner_uid == stream_owner)
+                .any(|s| s.owner_uid == stream_owner);
+            // When unwatched on DM call tiles, accept only `PermissionState` (proactively
+            // synced on `STREAM_START`) so unwatched boards don't accumulate marks or timers.
+            stream_live
+                && (model.live.voice.watching.read(cx).is_watching(stream_owner)
+                    || matches!(msg, AnnotationMsg::PermissionState { .. }))
         } else {
             connected.is_some() && model.live.voice.watching.read(cx).is_watching(stream_owner)
         };

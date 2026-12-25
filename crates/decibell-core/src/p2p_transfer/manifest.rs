@@ -406,24 +406,94 @@ pub fn validate_remote_manifest(
     Ok(rel_paths)
 }
 
-/// Reserve a non-colliding path inside `dir` for a file or folder named `raw_name`.
-pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf {
-    unique_dest_path_avoiding(dir, raw_name, is_folder, &HashSet::new())
+/// Lexically normalize a filesystem path for case-insensitive collision comparisons
+/// (strips Windows `\\?\` / `\\?\UNC\` verbatim prefixes, canonicalizes separators,
+/// resolves `.` and `..`, and lowercases path components).
+pub fn normalize_path_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    for comp in Path::new(&stripped).components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !parts.is_empty() {
+                    parts.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        if has_root {
+            out.push(format!("{p}{}", std::path::MAIN_SEPARATOR));
+        } else {
+            out.push(p);
+        }
+    } else if has_root {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    for seg in parts {
+        out.push(seg);
+    }
+    out
 }
 
-/// Reserve a non-colliding path inside `dir` that neither exists on disk nor matches
-/// any already-reserved active transfer destination in `reserved_lower`.
+/// True when `candidate` (or its `.part` sidecar) collides with or overlaps as an
+/// ancestor/descendant of any normalized active/resumable transfer destination in `reserved`.
+pub fn conflicts_with_reserved(candidate: &Path, reserved: &[PathBuf]) -> bool {
+    let nc = normalize_path_key(candidate);
+    let nc_part = normalize_path_key(&with_part(candidate));
+    for nr in reserved {
+        let nr_part = with_part(nr);
+        if nc == *nr
+            || nc == nr_part
+            || nc_part == *nr
+            || nc_part == nr_part
+            || nc.starts_with(nr)
+            || nc_part.starts_with(nr)
+            || nr.starts_with(&nc)
+            || nr_part.starts_with(&nc)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reserve a non-colliding path inside `dir` for a file or folder named `raw_name`.
+pub fn unique_dest_path(dir: &Path, raw_name: &str, is_folder: bool) -> PathBuf {
+    unique_dest_path_avoiding(dir, raw_name, is_folder, &[])
+}
+
+/// Reserve a non-colliding path inside `dir` that neither exists on disk nor conflicts
+/// with any normalized active/resumable transfer destination in `reserved`.
 pub fn unique_dest_path_avoiding(
     dir: &Path,
     raw_name: &str,
     is_folder: bool,
-    reserved_lower: &HashSet<String>,
+    reserved: &[PathBuf],
 ) -> PathBuf {
     let is_taken = |p: &Path| {
-        p.exists()
-            || with_part(p).exists()
-            || reserved_lower.contains(&p.to_string_lossy().to_ascii_lowercase())
-            || reserved_lower.contains(&with_part(p).to_string_lossy().to_ascii_lowercase())
+        p.exists() || with_part(p).exists() || conflicts_with_reserved(p, reserved)
     };
     let clean = sanitize_segment(raw_name);
     let candidate = dir.join(&clean);
@@ -523,6 +593,43 @@ pub fn hash_file_prefix(path: &Path, len: u64) -> io::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_dests_catch_slash_variants_and_parent_child_overlaps() {
+        let reserved = vec![
+            normalize_path_key(Path::new(r"C:/Users/Alice/Downloads/Album")),
+            normalize_path_key(Path::new(r"C:/Users/Alice/Downloads/archive")),
+        ];
+        // Slash/case variant exact collision
+        assert!(conflicts_with_reserved(
+            Path::new(r"C:\users\alice\downloads\album"),
+            &reserved
+        ));
+        // Single file saved inside an active folder
+        assert!(conflicts_with_reserved(
+            Path::new(r"C:\Users\Alice\Downloads\Album\track1.flac"),
+            &reserved
+        ));
+        // Folder wrapping an active destination
+        assert!(conflicts_with_reserved(
+            Path::new(r"C:\Users\Alice\Downloads"),
+            &reserved
+        ));
+        // Nested folder passing through an active single file target
+        assert!(conflicts_with_reserved(
+            Path::new(r"C:\Users\Alice\Downloads\archive\sub"),
+            &reserved
+        ));
+        // Sibling with shared string prefix must NOT collide
+        assert!(!conflicts_with_reserved(
+            Path::new(r"C:\Users\Alice\Downloads\Album2"),
+            &reserved
+        ));
+        assert!(!conflicts_with_reserved(
+            Path::new(r"C:\Users\Alice\Downloads\archive_2.zip"),
+            &reserved
+        ));
+    }
 
     #[test]
     fn rejects_traversal_and_absolute_paths() {

@@ -760,6 +760,7 @@ impl LinuxBackend {
         let mut cached = self.cuda.lock();
         if let Some(cuda) = cached.upgrade()
             && Some(cuda.uuid) == device.uuid()
+            && cuda.wgpu_device == *device.context.device
         {
             return Ok(cuda);
         }

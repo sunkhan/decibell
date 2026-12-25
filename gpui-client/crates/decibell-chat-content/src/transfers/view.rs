@@ -416,7 +416,11 @@ impl TransfersButton {
                             .hover(move |s| s.bg(surf_hover))
                             .px(px(8.))
                             .py(px(4.))
-                            .child(label("Save as…".to_string(), &row_text(cx, 12., 500., text_sec), Wrapping::NOWRAP))
+                            .child(label(
+                                if is_folder_save { "Save to…" } else { "Save as…" }.to_string(),
+                                &row_text(cx, 12., 500., text_sec),
+                                Wrapping::NOWRAP,
+                            ))
                             .on_click(move |_, _, cx| {
                                 super::save_p2p_as(id_save.clone(), name_save.clone(), is_folder_save, cx);
                             }),
@@ -773,8 +777,12 @@ impl TransfersButton {
         let uploads_live =
             uploads.iter().filter(|u| matches!(u.state, UploadState::Uploading | UploadState::Paused)).count() + p2p_ul_live;
         let p2p_finished = match tab {
-            TransfersTab::Downloads => p2p.iter().any(|p| p.direction == P2pTransferDirection::Receive && p.state.is_terminal()),
-            TransfersTab::Uploads => p2p.iter().any(|p| p.direction == P2pTransferDirection::Send && p.state.is_terminal()),
+            TransfersTab::Downloads => {
+                p2p.iter().any(|p| p.direction == P2pTransferDirection::Receive && p.state.is_terminal() && !p.resumable)
+            }
+            TransfersTab::Uploads => {
+                p2p.iter().any(|p| p.direction == P2pTransferDirection::Send && p.state.is_terminal() && !p.resumable)
+            }
         };
         let finished = p2p_finished
             || match tab {

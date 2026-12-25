@@ -340,6 +340,23 @@ fn write_mp4_with_video_writer(
     Ok(total_bytes)
 }
 
+/// Compute exact muxed video duration in microseconds from the same 90 kHz cumulative
+/// tick schedule (including the trailing frame's `fallback_delta`) used by `write_mp4`.
+pub fn compute_video_duration_us(frames: &[VideoInputFrame]) -> u64 {
+    let Some(first_key) = frames.iter().position(|f| f.is_keyframe) else {
+        return 0;
+    };
+    let slice = &frames[first_key..];
+    if slice.is_empty() {
+        return 0;
+    }
+    let total_ticks: u64 = compute_video_durations_ticks(slice)
+        .into_iter()
+        .map(u64::from)
+        .sum();
+    (total_ticks.saturating_mul(1_000_000) + (VIDEO_TIMESCALE as u64) / 2) / (VIDEO_TIMESCALE as u64)
+}
+
 /// Compute per-frame durations in 90 kHz ticks cumulatively from absolute `pts_us`
 /// (zero cumulative rounding drift over long 120 fps clips, and no 2 s cap that would
 /// desync static desktop / 5 fps video from audio).
@@ -659,40 +676,217 @@ fn extract_codec_config(codec: ClipVideoCodec, frames: &[VideoInputFrame]) -> Re
     }
 }
 
+/// Zero-allocation exact length-prefixed validator matching `split_length_prefixed_nals_exact`.
+fn is_exact_length_prefixed(data: &[u8], codec: ClipVideoCodec) -> bool {
+    if data.len() < 6 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return false;
+        }
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len < 2 || pos.checked_add(len).is_none_or(|end| end > data.len()) {
+            return false;
+        }
+        let nal = &data[pos..pos + len];
+        if (nal[0] & 0x80) != 0 {
+            return false;
+        }
+        match codec {
+            ClipVideoCodec::H264 => {
+                if (nal[0] & 0x1F) == 0 {
+                    return false;
+                }
+            }
+            ClipVideoCodec::Hevc => {
+                if (nal[1] & 0x07) == 0 {
+                    return false;
+                }
+            }
+            ClipVideoCodec::Av1 => return false,
+        }
+        pos += len;
+        count += 1;
+    }
+    count > 0
+}
+
+fn has_any_length_prefixed_nal(data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return false;
+    }
+    let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    len > 0 && 4usize.checked_add(len).is_some_and(|end| end <= data.len())
+}
+
+fn for_each_length_prefixed_nal<'a, E>(
+    data: &'a [u8],
+    mut f: impl FnMut(&'a [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len == 0 || pos.checked_add(len).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        f(&data[pos..pos + len])?;
+        pos += len;
+    }
+    Ok(())
+}
+
+fn for_each_annex_b_nal<'a, E>(
+    data: &'a [u8],
+    mut f: impl FnMut(&'a [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let len = data.len();
+    let mut i = 0usize;
+    let mut nal_start: Option<usize> = None;
+    while i < len {
+        let sc_len = if i + 3 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 <= len
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            if let Some(start) = nal_start {
+                let mut end = i;
+                while end > start && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    f(&data[start..end])?;
+                }
+            }
+            i += sc_len;
+            nal_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = nal_start {
+        if start < len {
+            f(&data[start..len])?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation codec-aware NAL unit iterator matching `split_nals_for_codec`.
+fn for_each_nal_for_codec<'a, E>(
+    data: &'a [u8],
+    codec: ClipVideoCodec,
+    prefer_length_prefixed: bool,
+    f: impl FnMut(&'a [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if is_exact_length_prefixed(data, codec) {
+        return for_each_length_prefixed_nal(data, f);
+    }
+    if prefer_length_prefixed && has_any_length_prefixed_nal(data) {
+        return for_each_length_prefixed_nal(data, f);
+    }
+    if is_annex_b(data) {
+        for_each_annex_b_nal(data, f)
+    } else {
+        for_each_length_prefixed_nal(data, f)
+    }
+}
+
+/// Zero-allocation AV1 OBU iterator matching `parse_av1_obus`. Returns number of OBUs visited.
+fn for_each_av1_obu<'a, E>(
+    data: &'a [u8],
+    mut f: impl FnMut(u8, &'a [u8], &'a [u8]) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let start = pos;
+        let header = data[pos];
+        pos += 1;
+        let obu_type = (header >> 3) & 0x0F;
+        let has_ext = (header & 0x04) != 0;
+        let has_size = (header & 0x02) != 0;
+        if has_ext {
+            if pos >= data.len() {
+                break;
+            }
+            pos += 1;
+        }
+        let payload_len = if has_size {
+            let Some((sz, n)) = read_leb128(&data[pos..]) else {
+                break;
+            };
+            pos += n;
+            sz
+        } else {
+            data.len().saturating_sub(pos)
+        };
+        let end = pos.saturating_add(payload_len).min(data.len());
+        f(obu_type, &data[start..end], &data[pos..end])?;
+        count += 1;
+        pos = end;
+    }
+    Ok(count)
+}
+
 fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8], prefer_length_prefixed: bool) -> usize {
     match codec {
         ClipVideoCodec::H264 => {
             let mut total = 0usize;
-            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
-                let nal_type = nal[0] & 0x1F;
-                if matches!(nal_type, 7 | 8 | 9) {
-                    continue;
-                }
-                total += 4 + nal.len();
-            }
+            let _ = for_each_nal_for_codec::<std::convert::Infallible>(
+                data,
+                codec,
+                prefer_length_prefixed,
+                |nal| {
+                    let nal_type = nal[0] & 0x1F;
+                    if !matches!(nal_type, 7 | 8 | 9) {
+                        total += 4 + nal.len();
+                    }
+                    Ok(())
+                },
+            );
             total
         }
         ClipVideoCodec::Hevc => {
             let mut total = 0usize;
-            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
-                if nal.len() < 2 {
-                    continue;
-                }
-                let nal_type = (nal[0] >> 1) & 0x3F;
-                if matches!(nal_type, 32 | 33 | 34 | 35) {
-                    continue;
-                }
-                total += 4 + nal.len();
-            }
+            let _ = for_each_nal_for_codec::<std::convert::Infallible>(
+                data,
+                codec,
+                prefer_length_prefixed,
+                |nal| {
+                    if nal.len() >= 2 {
+                        let nal_type = (nal[0] >> 1) & 0x3F;
+                        if !matches!(nal_type, 32 | 33 | 34 | 35) {
+                            total += 4 + nal.len();
+                        }
+                    }
+                    Ok(())
+                },
+            );
             total
         }
         ClipVideoCodec::Av1 => {
-            let obus = parse_av1_obus(data);
-            if obus.is_empty() {
-                data.len()
-            } else {
-                obus.into_iter().filter(|(ty, _, _)| *ty != 2).map(|(_, full, _)| full.len()).sum()
-            }
+            let mut total = 0usize;
+            let count = for_each_av1_obu::<std::convert::Infallible>(data, |ty, full, _| {
+                if ty != 2 {
+                    total += full.len();
+                }
+                Ok(())
+            })
+            .unwrap_or(0);
+            if count == 0 { data.len() } else { total }
         }
     }
 }
@@ -704,49 +898,46 @@ fn write_formatted_frame(
     writer: &mut impl Write,
 ) -> Result<(), String> {
     match codec {
-        ClipVideoCodec::H264 => {
-            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
-                let nal_type = nal[0] & 0x1F;
-                if matches!(nal_type, 7 | 8 | 9) {
-                    continue;
-                }
-                writer
-                    .write_all(&(nal.len() as u32).to_be_bytes())
-                    .map_err(|e| format!("write h264 nal len: {e}"))?;
-                writer
-                    .write_all(nal)
-                    .map_err(|e| format!("write h264 nal: {e}"))?;
+        ClipVideoCodec::H264 => for_each_nal_for_codec(data, codec, prefer_length_prefixed, |nal| {
+            let nal_type = nal[0] & 0x1F;
+            if matches!(nal_type, 7 | 8 | 9) {
+                return Ok(());
             }
-            Ok(())
-        }
-        ClipVideoCodec::Hevc => {
-            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
-                if nal.len() < 2 {
-                    continue;
-                }
-                let nal_type = (nal[0] >> 1) & 0x3F;
-                if matches!(nal_type, 32 | 33 | 34 | 35) {
-                    continue;
-                }
-                writer
-                    .write_all(&(nal.len() as u32).to_be_bytes())
-                    .map_err(|e| format!("write hevc nal len: {e}"))?;
-                writer
-                    .write_all(nal)
-                    .map_err(|e| format!("write hevc nal: {e}"))?;
+            writer
+                .write_all(&(nal.len() as u32).to_be_bytes())
+                .map_err(|e| format!("write h264 nal len: {e}"))?;
+            writer
+                .write_all(nal)
+                .map_err(|e| format!("write h264 nal: {e}"))
+        }),
+        ClipVideoCodec::Hevc => for_each_nal_for_codec(data, codec, prefer_length_prefixed, |nal| {
+            if nal.len() < 2 {
+                return Ok(());
             }
-            Ok(())
-        }
+            let nal_type = (nal[0] >> 1) & 0x3F;
+            if matches!(nal_type, 32 | 33 | 34 | 35) {
+                return Ok(());
+            }
+            writer
+                .write_all(&(nal.len() as u32).to_be_bytes())
+                .map_err(|e| format!("write hevc nal len: {e}"))?;
+            writer
+                .write_all(nal)
+                .map_err(|e| format!("write hevc nal: {e}"))
+        }),
         ClipVideoCodec::Av1 => {
-            let obus = parse_av1_obus(data);
-            if obus.is_empty() {
-                writer.write_all(data).map_err(|e| format!("write av1 frame: {e}"))?;
-            } else {
-                for (ty, full, _) in obus {
-                    if ty != 2 {
-                        writer.write_all(full).map_err(|e| format!("write av1 obu: {e}"))?;
-                    }
+            let count = for_each_av1_obu(data, |ty, full, _| -> Result<(), String> {
+                if ty != 2 {
+                    writer
+                        .write_all(full)
+                        .map_err(|e| format!("write av1 obu: {e}"))?;
                 }
+                Ok(())
+            })?;
+            if count == 0 {
+                writer
+                    .write_all(data)
+                    .map_err(|e| format!("write av1 frame: {e}"))?;
             }
             Ok(())
         }

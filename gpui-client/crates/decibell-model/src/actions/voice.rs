@@ -411,7 +411,19 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
             log::error!("[joinVoiceChannel] failed to carry stream to new channel: {e}");
             let key = (server, channel);
             stop_stream_engine(Some(&key)).await;
-            cx.update(|cx| model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx)));
+            cx.update(|cx| {
+                model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
+                let me = model.auth.read(cx).uid;
+                if me > 0 {
+                    let focused_before = model.live.voice.watching.read(cx).focused;
+                    model.live.voice.watching.update(cx, |w, cx| w.remove(me, cx));
+                    model
+                        .live
+                        .voice
+                        .annotations
+                        .update(cx, |a, cx| a.clear_stream(me, focused_before, cx));
+                }
+            });
         }
     }
 }
@@ -1274,6 +1286,7 @@ pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
         if own_live {
             // Our own stream stays watched while live (decoding is focus-gated instead):
             // closing its preview unfocuses back to the grid without unwatching it.
+            let was_focused = model.live.voice.watching.read(cx).focused == Some(me);
             model.live.voice.watching.update(cx, |w, cx| {
                 if w.focused == Some(me) {
                     w.set_focused(None, cx);
@@ -1282,6 +1295,9 @@ pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
                     w.set_pip(None, cx);
                 }
             });
+            if was_focused {
+                model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+            }
             return;
         }
     }
@@ -1300,9 +1316,9 @@ pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
             cx,
         );
     }
+    let focused_before = model.live.voice.watching.read(cx).focused;
     model.live.voice.watching.update(cx, |w, cx| w.remove(uid, cx));
-    let focused = model.live.voice.watching.read(cx).focused;
-    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream_content(uid, focused, cx));
+    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream_content(uid, focused_before, cx));
 }
 
 /// A view started drawing `uid`'s stream: the first one switches the core's frame sink
@@ -1623,9 +1639,9 @@ pub fn stop_stream(cx: &mut App) {
     model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
     let me = model.auth.read(cx).uid;
     if me > 0 {
+        let focused_before = model.live.voice.watching.read(cx).focused;
         model.live.voice.watching.update(cx, |w, cx| w.remove(me, cx));
-        let focused = model.live.voice.watching.read(cx).focused;
-        model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(me, focused, cx));
+        model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(me, focused_before, cx));
     }
     super::calls::announce_stream_stop(&model, cx);
 }
@@ -1655,6 +1671,7 @@ pub fn end_stream_from_capture(end: StreamEnd, notify: bool, cx: &mut App) {
     model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
     let me = model.auth.read(cx).uid;
     let in_call = model.live.voice.session.read(cx).call_peer.is_some();
+    let focused_before = model.live.voice.watching.read(cx).focused;
     model.live.voice.watching.update(cx, |w, cx| {
         if w.focused == Some(me) && in_call && w.fullscreen {
             w.set_fullscreen(false, cx);
@@ -1663,13 +1680,12 @@ pub fn end_stream_from_capture(end: StreamEnd, notify: bool, cx: &mut App) {
             w.remove(me, cx);
         }
     });
-    let focused_now = model.live.voice.watching.read(cx).focused;
     if me > 0 {
         model
             .live
             .voice
             .annotations
-            .update(cx, |a, cx| a.clear_stream(me, focused_now, cx));
+            .update(cx, |a, cx| a.clear_stream(me, focused_before, cx));
     }
     super::calls::announce_stream_stop(&model, cx);
     play(&model, Sound::StreamStop, cx);

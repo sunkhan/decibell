@@ -813,15 +813,23 @@ impl Annotations {
         SYNC_COOLDOWN.checked_sub(now.saturating_duration_since(last))
     }
 
+    /// Cancel any pending trailing-edge `ClearUser` timer for `(owner, requester)` (e.g. when
+    /// the host explicitly blocks `requester` and sends an immediate `ClearUser`).
+    pub fn cancel_trailing_deny_clear(&mut self, owner: Uid, requester: Uid) {
+        self.trailing_deny_clears.remove(&(owner, requester));
+    }
+
     /// Arm a single coalesced trailing-edge timer for `(owner, requester)` to emit one final
     /// `ClearUser` after `deny_cooldowns` expires, closing the leading-edge cooldown bypass
     /// on community `Friends Only` streams without exceeding the rate limit.
+    /// `on_fire` returns `true` when it actually dispatched a `ClearUser`, refreshing
+    /// `deny_cooldowns` only on an actual broadcast.
     pub fn arm_trailing_deny_clear(
         &mut self,
         owner: Uid,
         requester: Uid,
         delay: Duration,
-        on_fire: impl FnOnce(&mut App) + 'static,
+        on_fire: impl FnOnce(&mut App) -> bool + 'static,
         cx: &mut Context<Self>,
     ) {
         let key = (owner, requester);
@@ -832,17 +840,15 @@ impl Annotations {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let still_present = this
-                .update(cx, |a, _| {
-                    if a.trailing_deny_clears.remove(&key).is_some() {
-                        a.deny_cooldowns.insert(key, Instant::now());
-                        true
-                    } else {
-                        false
-                    }
-                })
+                .update(cx, |a, _| a.trailing_deny_clears.remove(&key).is_some())
                 .unwrap_or(false);
             if still_present {
-                let _ = cx.update(|cx| on_fire(cx));
+                let dispatched = cx.update(|cx| on_fire(cx));
+                if dispatched {
+                    let _ = this.update(cx, |a, _| {
+                        a.deny_cooldowns.insert(key, Instant::now());
+                    });
+                }
             }
         });
         self.trailing_deny_clears.insert(key, task);
@@ -971,12 +977,14 @@ impl Annotations {
 
     /// Drop every board except `keep_owner` (used when carrying our own stream across a
     /// manual voice channel switch so old channel boards don't leak into the new channel).
+    /// Unconditionally resets host sync/deny cooldowns and trailing-edge timers so old
+    /// channel activity cannot fire spurious clears or delay syncs in the new channel.
     pub fn clear_except(&mut self, keep_owner: Uid, cx: &mut Context<Self>) {
         let before_boards = self.boards.len();
         self.boards.retain(|&o, _| o == keep_owner);
-        self.sync_cooldowns.retain(|&(o, _), _| o == keep_owner);
-        self.deny_cooldowns.retain(|&(o, _), _| o == keep_owner);
-        self.trailing_deny_clears.retain(|&(o, _), _| o == keep_owner);
+        self.sync_cooldowns.clear();
+        self.deny_cooldowns.clear();
+        self.trailing_deny_clears.clear();
         self.sync_retry_tasks.retain(|&o, _| o == keep_owner);
         let deactivated = std::mem::replace(&mut self.active, false);
         let changed = self.boards.len() != before_boards || deactivated;

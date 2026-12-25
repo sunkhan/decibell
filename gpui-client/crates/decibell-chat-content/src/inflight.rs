@@ -84,11 +84,13 @@ impl InflightSlot {
                 subscriptions.push(cx.observe(&model.live.transfers, move |transfers, cx| {
                     let t = transfers.read(cx);
                     let rev = t.p2p_revision();
-                    if rev == last_rev.get() {
+                    let prev_rev = last_rev.get();
+                    if rev == prev_rev {
                         // Unrelated HTTP download/upload tick — zero allocations, zero redraws.
                         return;
                     }
                     last_rev.set(rev);
+                    let single_step = rev == prev_rev.wrapping_add(1);
                     let p2p = t.p2p();
                     let shape_changed = {
                         let prev = p2p_shapes.borrow();
@@ -108,7 +110,16 @@ impl InflightSlot {
                         decibell_chat::invalidate_slots(cx);
                         return;
                     }
-                    let lists: Vec<EntityId> = p2p_shown.borrow().iter().filter(|(_, ids)| !ids.is_empty()).map(|(list, _)| *list).collect();
+                    let changed_id = single_step.then(|| t.p2p_last_changed()).flatten();
+                    let lists: Vec<EntityId> = p2p_shown
+                        .borrow()
+                        .iter()
+                        .filter(|(_, ids)| match changed_id {
+                            Some(id) => ids.contains(id),
+                            None => !ids.is_empty(),
+                        })
+                        .map(|(list, _)| *list)
+                        .collect();
                     for list in lists {
                         cx.notify(list);
                     }

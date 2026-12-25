@@ -804,8 +804,16 @@ impl MessageSlice {
         if !self.loaded_rows || keep == 0 || keep >= self.rows.len() {
             return;
         }
-        if self.rows.iter().any(|m| m.id <= 0) {
+        if self.rows.iter().any(|m| m.id <= 0 && m.p2p_transfer_id.is_none()) {
             return;
+        }
+        let truncated_p2p: Vec<Row> = self.rows[keep..]
+            .iter()
+            .filter(|m| m.p2p_transfer_id.is_some())
+            .cloned()
+            .collect();
+        if !truncated_p2p.is_empty() {
+            self.park_p2p_rows(truncated_p2p);
         }
         let removed = self.rows.len() - keep;
         self.rows.truncate(keep);

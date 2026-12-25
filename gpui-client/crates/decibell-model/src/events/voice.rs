@@ -247,7 +247,8 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
         return;
     }
     let me = model.auth.read(cx).uid;
-    if let Some(prev) = voice.session.read(cx).prev_stream_owners.clone() {
+    let prev_owners = voice.session.read(cx).prev_stream_owners.clone();
+    if let Some(prev) = &prev_owners {
         for _ in owners.iter().filter(|o| !prev.contains(o) && **o != me) {
             play(model, Sound::StreamStart, cx);
         }
@@ -273,7 +274,17 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
             w.add(me, cx);
         }
     });
-    for uid in gone {
+    // Clear annotation boards for every ended stream (including streams we had already
+    // unwatched whose `hidden_locally` / `blocked_by_host` board was preserved).
+    let mut ended_streams = gone;
+    if let Some(prev) = prev_owners {
+        for uid in prev {
+            if !owners.contains(&uid) && !ended_streams.contains(&uid) {
+                ended_streams.push(uid);
+            }
+        }
+    }
+    for uid in ended_streams {
         voice.annotations.update(cx, |a, cx| a.clear_stream(uid, focused_before, cx));
     }
     crate::actions::annotations::enforce_focused_permission(model, cx);

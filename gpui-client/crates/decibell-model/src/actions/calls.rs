@@ -532,6 +532,7 @@ pub fn announce_stream_stop(model: &Model, cx: &mut App) {
     };
     send(model, call_id, peer, "STREAM_STOP", cx);
     let me = model.auth.read(cx).uid;
+    let focused_before = model.live.voice.watching.read(cx).focused;
     model.live.voice.streams.update(cx, |s, cx| {
         s.call_stopped(me, cx);
     });
@@ -541,13 +542,12 @@ pub fn announce_stream_stop(model: &Model, cx: &mut App) {
         }
         w.remove(me, cx);
     });
-    let focused_now = model.live.voice.watching.read(cx).focused;
     if me > 0 {
         model
             .live
             .voice
             .annotations
-            .update(cx, |a, cx| a.clear_stream(me, focused_now, cx));
+            .update(cx, |a, cx| a.clear_stream(me, focused_before, cx));
     }
 }
 
@@ -585,6 +585,7 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
         let own_live = model.live.voice.own_stream.read(cx).is_live()
             || model.live.voice.streams.read(cx).is_live_in_call(me);
         if own_live {
+            let was_focused = model.live.voice.watching.read(cx).focused == Some(me);
             model.live.voice.watching.update(cx, |w, cx| {
                 if w.focused == Some(me) {
                     if w.fullscreen {
@@ -596,6 +597,9 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
                     w.set_pip(None, cx);
                 }
             });
+            if was_focused {
+                model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+            }
             return;
         }
     }
@@ -606,6 +610,7 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
         })
         .detach();
     }
+    let focused_before = model.live.voice.watching.read(cx).focused;
     model.live.voice.watching.update(cx, |w, cx| {
         if w.focused == Some(owner) && w.fullscreen {
             w.set_fullscreen(false, cx);
@@ -613,11 +618,10 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
         w.remove(owner, cx);
     });
     if owner != me {
-        let focused = model.live.voice.watching.read(cx).focused;
         model
             .live
             .voice
             .annotations
-            .update(cx, |a, cx| a.clear_stream_content(owner, focused, cx));
+            .update(cx, |a, cx| a.clear_stream_content(owner, focused_before, cx));
     }
 }

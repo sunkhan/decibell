@@ -156,6 +156,12 @@ pub struct ClipTrimmerOverlay {
     volume: f32,
     preview_muted: bool,
     dragging: Option<DragTarget>,
+    was_playing_before_drag: bool,
+    /// When `seek_all` runs with `preview_audio` active, hold WAV playback paused at this
+    /// target position until `self.player` finishes decoding to the seek target so WAV audio
+    /// never runs 100–500 ms ahead of video after seeks/loops.
+    preview_audio_hold_seek_us: Option<i64>,
+    last_preview_resync: Option<std::time::Instant>,
     timeline_bounds: BoundsCell,
 
     // Audio mixer state
@@ -218,6 +224,9 @@ impl ClipTrimmerOverlay {
             volume: 1.0,
             preview_muted: false,
             dragging: None,
+            was_playing_before_drag: false,
+            preview_audio_hold_seek_us: None,
+            last_preview_resync: None,
             timeline_bounds: BoundsCell::default(),
             include_stream_audio: true,
             include_voice: true,
@@ -258,6 +267,9 @@ impl ClipTrimmerOverlay {
         self.status_note = None;
         self.error_note = None;
         self.dragging = None;
+        self.was_playing_before_drag = false;
+        self.preview_audio_hold_seek_us = None;
+        self.last_preview_resync = None;
 
         let Some(clip_id) = requested else {
             return;
@@ -325,6 +337,10 @@ impl ClipTrimmerOverlay {
         self.player = None;
         self.preview_audio = None;
         self.preview_mix_all_muted = false;
+        self.preview_mix_rendering = false;
+        self.was_playing_before_drag = false;
+        self.preview_audio_hold_seek_us = None;
+        self.last_preview_resync = None;
         if let Some(wav) = self.preview_wav_path.take() {
             if std::fs::remove_file(&wav).is_err() {
                 let _ = std::thread::Builder::new()
@@ -392,9 +408,7 @@ impl ClipTrimmerOverlay {
                             if let Some(p) = this.player.as_ref() {
                                 p.play();
                             }
-                            if let Some(a) = this.preview_audio.as_ref() {
-                                a.play();
-                            }
+                            // `preview_audio` stays held at `start_ms` until video starts advancing.
                         } else if !this.loop_range {
                             if let Some(a) = this.preview_audio.as_ref() {
                                 a.pause();
@@ -417,19 +431,50 @@ impl ClipTrimmerOverlay {
                     cx.background_executor().timer(Duration::from_millis(33)).await;
                     let keep = this
                         .update(cx, |this, cx| {
-                            let Some((pos_ms, playing, ended)) = this.player.as_ref().map(|p| {
+                            let Some((pos_us, playing, ended)) = this.player.as_ref().map(|p| {
                                 (
-                                    (p.position().max(0) as u64) / 1000,
+                                    p.position().max(0),
                                     p.is_playing(),
                                     matches!(p.status().phase, Phase::Ended),
                                 )
                             }) else {
                                 return false;
                             };
+                            let pos_ms = (pos_us as u64) / 1000;
                             let dur_ms = this.clip.as_ref().map_or(1, |c| c.duration_ms);
                             if this.dragging.is_none() {
                                 this.playhead_ms = pos_ms;
                                 this.sync_playhead_views(pos_ms, dur_ms, cx);
+                                // Keep `preview_audio` locked to `self.player`'s video clock across
+                                // keyframe-decode seek stalls and initial WAV device open latency.
+                                if playing && !ended {
+                                    if let Some(a) = this.preview_audio.as_ref() {
+                                        if let Some(hold_us) = this.preview_audio_hold_seek_us {
+                                            if pos_us != hold_us {
+                                                this.preview_audio_hold_seek_us = None;
+                                                a.seek(pos_us);
+                                                a.play();
+                                                this.last_preview_resync = Some(std::time::Instant::now());
+                                            }
+                                        } else if !a.is_playing()
+                                            && !matches!(a.status().phase, Phase::Ended)
+                                        {
+                                            a.seek(pos_us);
+                                            a.play();
+                                            this.last_preview_resync = Some(std::time::Instant::now());
+                                        } else {
+                                            let a_pos_us = a.position().max(0);
+                                            let drift = (a_pos_us - pos_us).abs();
+                                            let can_resync = this.last_preview_resync.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_millis(500)
+                                            });
+                                            if drift > 80_000 && can_resync {
+                                                a.seek(pos_us);
+                                                this.last_preview_resync = Some(std::time::Instant::now());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             let mut state_changed = false;
                             if (playing && pos_ms >= this.end_ms || ended)
@@ -441,11 +486,8 @@ impl ClipTrimmerOverlay {
                                     if let Some(p) = this.player.as_ref() {
                                         p.play();
                                     }
-                                    // Custom preview WAV may have reached natural EOF slightly
-                                    // before the video track ended; always resume it on loop.
-                                    if let Some(a) = this.preview_audio.as_ref() {
-                                        a.play();
-                                    }
+                                    // `preview_audio` stays held at `start_ms` until video starts
+                                    // advancing past keyframe decode so WAV never leads video.
                                 } else {
                                     if let Some(p) = this.player.as_ref() {
                                         p.pause();
@@ -485,7 +527,12 @@ impl ClipTrimmerOverlay {
             p.seek(us);
         }
         if let Some(a) = self.preview_audio.as_ref() {
+            // Pause WAV at the seek target until `self.player` finishes decoding forward from
+            // the preceding keyframe; `_playhead_poll` un-pauses it as soon as video advances.
+            a.pause();
             a.seek(us);
+            self.preview_audio_hold_seek_us = Some(us);
+            self.last_preview_resync = None;
         }
     }
 
@@ -498,14 +545,24 @@ impl ClipTrimmerOverlay {
             }
         } else {
             let ended = matches!(player.status().phase, Phase::Ended);
-            if ended || self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms {
+            let did_seek = ended || self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms;
+            if did_seek {
                 self.seek_all(self.start_ms, cx);
             }
             if let Some(p) = self.player.as_ref() {
                 p.play();
             }
-            if let Some(a) = self.preview_audio.as_ref() {
-                a.play();
+            if !did_seek && self.preview_audio_hold_seek_us.is_none() {
+                if let Some(a) = self.preview_audio.as_ref() {
+                    let pos_us = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.position().max(0))
+                        .unwrap_or((self.playhead_ms as i64) * 1000);
+                    a.seek(pos_us);
+                    a.play();
+                    self.last_preview_resync = None;
+                }
             }
         }
         self.sync_playhead_poll(cx);
@@ -564,11 +621,17 @@ impl ClipTrimmerOverlay {
             return;
         }
 
-        // Fast path 2: mixer matches the MP4's native single/triple track 1 mix — use native audio!
-        let matches_native = clip.export_tracks != ClipExportTracks::Dual
+        // Fast path 2: mixer matches the MP4's native Track 1 mix — skip redundant WAV render!
+        // Covers toggling Voice Chat when zero opted-in speakers exist, and Dual-track clips
+        // where only one audio source is present (Track 1 already carries that sole track).
+        let clip_has_voice =
+            clip.include_voice_default && clip.speakers.iter().any(|s| !s.opted_out);
+        let dual_needs_custom_preview =
+            clip.export_tracks == ClipExportTracks::Dual && clip.has_stream_audio && clip_has_voice;
+        let matches_native = !dual_needs_custom_preview
             && include_stream == clip.has_stream_audio
-            && self.include_voice == clip.include_voice_default
-            && self.muted_speakers.is_empty();
+            && has_unmuted_voice == clip_has_voice
+            && (!has_unmuted_voice || self.muted_speakers.is_empty());
         if matches_native {
             self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
             self.preview_audio = None;
@@ -647,6 +710,8 @@ impl ClipTrimmerOverlay {
                                     on_change: Box::new(|| {}),
                                 });
                                 this.preview_audio = Some(audio_player);
+                                this.preview_audio_hold_seek_us = None;
+                                this.last_preview_resync = None;
                                 if clear_error {
                                     this.error_note = None;
                                 }
@@ -769,8 +834,47 @@ impl ClipTrimmerOverlay {
             DragTarget::Playhead
         };
 
+        let was_playing = self.player.as_ref().is_some_and(Player::is_playing);
+        self.was_playing_before_drag = was_playing;
+        if was_playing {
+            if let Some(p) = self.player.as_ref() {
+                p.pause();
+            }
+            if let Some(a) = self.preview_audio.as_ref() {
+                a.pause();
+            }
+            self.sync_playhead_poll(cx);
+        }
         self.dragging = Some(target);
         self.apply_drag_x(f32::from(event.position.x), cx);
+        cx.notify();
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging.take().is_none() {
+            return;
+        }
+        if std::mem::take(&mut self.was_playing_before_drag) {
+            if self.playhead_ms >= self.end_ms || self.playhead_ms < self.start_ms {
+                self.seek_all(self.start_ms, cx);
+            }
+            if let Some(p) = self.player.as_ref() {
+                p.play();
+            }
+            if self.preview_audio_hold_seek_us.is_none() {
+                if let Some(a) = self.preview_audio.as_ref() {
+                    let pos_us = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.position().max(0))
+                        .unwrap_or((self.playhead_ms as i64) * 1000);
+                    a.seek(pos_us);
+                    a.play();
+                    self.last_preview_resync = None;
+                }
+            }
+            self.sync_playhead_poll(cx);
+        }
         cx.notify();
     }
 
@@ -821,6 +925,9 @@ impl ClipTrimmerOverlay {
         if overwrite {
             self.player = None;
             self.preview_audio = None;
+            self.preview_mix_rendering = false;
+            self.preview_audio_hold_seek_us = None;
+            self.last_preview_resync = None;
             self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(old_wav) = self.preview_wav_path.take() {
                 Self::remove_file_with_retry_bg(old_wav, cx);
@@ -1869,8 +1976,7 @@ impl Render for ClipTrimmerOverlay {
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                     if this.dragging.is_some() {
                         if ev.pressed_button != Some(MouseButton::Left) {
-                            this.dragging = None;
-                            cx.notify();
+                            this.finish_drag(cx);
                             return;
                         }
                         this.apply_drag_x(f32::from(ev.position.x), cx);
@@ -1880,17 +1986,13 @@ impl Render for ClipTrimmerOverlay {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                        if this.dragging.take().is_some() {
-                            cx.notify();
-                        }
+                        this.finish_drag(cx);
                     }),
                 )
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                        if this.dragging.take().is_some() {
-                            cx.notify();
-                        }
+                        this.finish_drag(cx);
                     }),
                 )
                 .child(header)

@@ -160,6 +160,9 @@ pub(crate) struct CudaDevice {
     raw: *mut DbvCuda,
     /// The GPU it is on (`VkPhysicalDeviceIDProperties::deviceUUID`).
     pub uuid: [u8; 16],
+    /// The renderer's `wgpu::Device` instance this CUDA context was paired with, so a
+    /// Vulkan `ERROR_DEVICE_LOST` recovery never reuses a pre-reset CUDA context.
+    pub wgpu_device: wgpu::Device,
 }
 
 // Safety: every shim call makes the CUDA context current for its own duration (push / pop), and
@@ -187,7 +190,11 @@ impl CudaDevice {
             "video: CUDA context created for NVDEC in {:.0} ms",
             started.elapsed().as_secs_f64() * 1000.0
         );
-        Ok(Arc::new(Self { raw, uuid }))
+        Ok(Arc::new(Self {
+            raw,
+            uuid,
+            wgpu_device: (*device.context.device).clone(),
+        }))
     }
 }
 

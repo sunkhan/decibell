@@ -25,6 +25,8 @@
 // PTX 6.0 (sm_50+) kernel: interleaves planar 8-bit U and V planes of a YUV444P
 // NVDEC CUDA frame into a 256-byte-aligned RG8 buffer (byte 0 = U, byte 1 = V)
 // ready for cuMemcpy2DAsync into the imported Vulkan RG8_UNORM slot array.
+// Vectorized 4 pixels/thread (ld.global.u32 + prmt.b32 + st.global.v2.u32) with
+// a scalar tail for odd widths or unaligned pitches.
 static const char kInterleaveUv444Ptx[] =
     ".version 6.0\n"
     ".target sm_50\n"
@@ -39,14 +41,15 @@ static const char kInterleaveUv444Ptx[] =
     "    .param .u32 width,\n"
     "    .param .u32 height\n"
     ") {\n"
-    "    .reg .pred %p<3>;\n"
+    "    .reg .pred %p<6>;\n"
     "    .reg .b16 %rs<4>;\n"
-    "    .reg .b32 %r<12>;\n"
+    "    .reg .b32 %r<20>;\n"
     "    .reg .b64 %rd<10>;\n"
     "    mov.u32 %r0, %ctaid.x;\n"
     "    mov.u32 %r1, %ntid.x;\n"
     "    mov.u32 %r2, %tid.x;\n"
     "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
+    "    shl.b32 %r3, %r3, 2;\n"
     "    mov.u32 %r4, %ctaid.y;\n"
     "    mov.u32 %r5, %ntid.y;\n"
     "    mov.u32 %r6, %tid.y;\n"
@@ -62,20 +65,48 @@ static const char kInterleaveUv444Ptx[] =
     "    mad.wide.u32 %rd1, %r7, %r10, %rd0;\n"
     "    cvt.u64.u32 %rd2, %r3;\n"
     "    add.u64 %rd3, %rd1, %rd2;\n"
-    "    ld.global.u8 %rs0, [%rd3];\n"
     "    ld.param.u64 %rd4, [v_ptr];\n"
     "    ld.param.u32 %r11, [v_pitch];\n"
     "    mad.wide.u32 %rd5, %r7, %r11, %rd4;\n"
     "    add.u64 %rd6, %rd5, %rd2;\n"
+    "    ld.param.u64 %rd7, [dst_ptr];\n"
+    "    ld.param.u32 %r12, [dst_pitch];\n"
+    "    mad.wide.u32 %rd8, %r7, %r12, %rd7;\n"
+    "    shl.b64 %rd9, %rd2, 1;\n"
+    "    add.u64 %rd8, %rd8, %rd9;\n"
+    "    add.u32 %r13, %r3, 4;\n"
+    "    setp.gt.u32 %p3, %r13, %r8;\n"
+    "    @%p3 bra TAIL;\n"
+    "    or.b32 %r14, %r10, %r11;\n"
+    "    and.b32 %r14, %r14, 3;\n"
+    "    and.b32 %r15, %r12, 7;\n"
+    "    or.b32 %r14, %r14, %r15;\n"
+    "    setp.ne.u32 %p4, %r14, 0;\n"
+    "    @%p4 bra TAIL;\n"
+    "    ld.global.u32 %r15, [%rd3];\n"
+    "    ld.global.u32 %r16, [%rd6];\n"
+    "    prmt.b32 %r17, %r15, %r16, 0x5140;\n"
+    "    prmt.b32 %r18, %r15, %r16, 0x7362;\n"
+    "    st.global.v2.u32 [%rd8], {%r17, %r18};\n"
+    "    bra DONE;\n"
+    "TAIL:\n"
+    "    mov.u32 %r19, 0;\n"
+    "LOOP:\n"
+    "    setp.ge.u32 %p5, %r3, %r8;\n"
+    "    @%p5 bra DONE;\n"
+    "    setp.ge.u32 %p5, %r19, 4;\n"
+    "    @%p5 bra DONE;\n"
+    "    ld.global.u8 %rs0, [%rd3];\n"
     "    ld.global.u8 %rs1, [%rd6];\n"
     "    shl.b16 %rs2, %rs1, 8;\n"
     "    or.b16 %rs3, %rs0, %rs2;\n"
-    "    ld.param.u64 %rd7, [dst_ptr];\n"
-    "    ld.param.u32 %r10, [dst_pitch];\n"
-    "    mad.wide.u32 %rd8, %r7, %r10, %rd7;\n"
-    "    shl.b64 %rd9, %rd2, 1;\n"
-    "    add.u64 %rd8, %rd8, %rd9;\n"
     "    st.global.u16 [%rd8], %rs3;\n"
+    "    add.u64 %rd3, %rd3, 1;\n"
+    "    add.u64 %rd6, %rd6, 1;\n"
+    "    add.u64 %rd8, %rd8, 2;\n"
+    "    add.u32 %r3, %r3, 1;\n"
+    "    add.u32 %r19, %r19, 1;\n"
+    "    bra LOOP;\n"
     "DONE:\n"
     "    ret;\n"
     "}\n";
@@ -484,7 +515,7 @@ int dbv_cuda_copy_444(DbvCuda *cuda, const AVFrame *frame, int width, int height
         what = "cuLaunchKernel (interleave_uv_444)";
         result = cu->cuLaunchKernel(
             cuda->uv_kernel,
-            (w + 15u) / 16u,
+            (w + 63u) / 64u,
             (h + 15u) / 16u,
             1u,
             16u,

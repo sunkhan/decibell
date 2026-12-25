@@ -645,6 +645,7 @@ fn format_duration(d: Duration) -> String {
 
 fn back_to_tiles(cx: &mut App) {
     let model = Model::global(cx).clone();
+    model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
     model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
 }
 

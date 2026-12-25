@@ -104,6 +104,8 @@ impl Default for CudaMemcpy2D {
 /// PTX 6.0 (`sm_50+`) kernel: interleaves planar 8-bit `U` and `V` planes of a `YUV444P`
 /// NVDEC CUDA frame into a 256-byte-aligned `RG8` buffer (`byte 0 = U`, `byte 1 = V`) ready
 /// for `cuMemcpy2DAsync_v2` into the CUDA-mapped D3D11 `R8G8_UNORM` slot texture.
+/// Vectorized 4 pixels/thread (`ld.global.u32` + `prmt.b32` + `st.global.v2.u32`) with a
+/// scalar tail for odd widths or unaligned pitches.
 const INTERLEAVE_UV_444_PTX: &CStr = c"\
 .version 6.0
 .target sm_50
@@ -118,14 +120,15 @@ const INTERLEAVE_UV_444_PTX: &CStr = c"\
     .param .u32 width,
     .param .u32 height
 ) {
-    .reg .pred %p<3>;
+    .reg .pred %p<6>;
     .reg .b16 %rs<4>;
-    .reg .b32 %r<12>;
+    .reg .b32 %r<20>;
     .reg .b64 %rd<10>;
     mov.u32 %r0, %ctaid.x;
     mov.u32 %r1, %ntid.x;
     mov.u32 %r2, %tid.x;
     mad.lo.u32 %r3, %r0, %r1, %r2;
+    shl.b32 %r3, %r3, 2;
     mov.u32 %r4, %ctaid.y;
     mov.u32 %r5, %ntid.y;
     mov.u32 %r6, %tid.y;
@@ -141,20 +144,48 @@ const INTERLEAVE_UV_444_PTX: &CStr = c"\
     mad.wide.u32 %rd1, %r7, %r10, %rd0;
     cvt.u64.u32 %rd2, %r3;
     add.u64 %rd3, %rd1, %rd2;
-    ld.global.u8 %rs0, [%rd3];
     ld.param.u64 %rd4, [v_ptr];
     ld.param.u32 %r11, [v_pitch];
     mad.wide.u32 %rd5, %r7, %r11, %rd4;
     add.u64 %rd6, %rd5, %rd2;
+    ld.param.u64 %rd7, [dst_ptr];
+    ld.param.u32 %r12, [dst_pitch];
+    mad.wide.u32 %rd8, %r7, %r12, %rd7;
+    shl.b64 %rd9, %rd2, 1;
+    add.u64 %rd8, %rd8, %rd9;
+    add.u32 %r13, %r3, 4;
+    setp.gt.u32 %p3, %r13, %r8;
+    @%p3 bra TAIL;
+    or.b32 %r14, %r10, %r11;
+    and.b32 %r14, %r14, 3;
+    and.b32 %r15, %r12, 7;
+    or.b32 %r14, %r14, %r15;
+    setp.ne.u32 %p4, %r14, 0;
+    @%p4 bra TAIL;
+    ld.global.u32 %r15, [%rd3];
+    ld.global.u32 %r16, [%rd6];
+    prmt.b32 %r17, %r15, %r16, 0x5140;
+    prmt.b32 %r18, %r15, %r16, 0x7362;
+    st.global.v2.u32 [%rd8], {%r17, %r18};
+    bra DONE;
+TAIL:
+    mov.u32 %r19, 0;
+LOOP:
+    setp.ge.u32 %p5, %r3, %r8;
+    @%p5 bra DONE;
+    setp.ge.u32 %p5, %r19, 4;
+    @%p5 bra DONE;
+    ld.global.u8 %rs0, [%rd3];
     ld.global.u8 %rs1, [%rd6];
     shl.b16 %rs2, %rs1, 8;
     or.b16 %rs3, %rs0, %rs2;
-    ld.param.u64 %rd7, [dst_ptr];
-    ld.param.u32 %r10, [dst_pitch];
-    mad.wide.u32 %rd8, %r7, %r10, %rd7;
-    shl.b64 %rd9, %rd2, 1;
-    add.u64 %rd8, %rd8, %rd9;
     st.global.u16 [%rd8], %rs3;
+    add.u64 %rd3, %rd3, 1;
+    add.u64 %rd6, %rd6, 1;
+    add.u64 %rd8, %rd8, 2;
+    add.u32 %r3, %r3, 1;
+    add.u32 %r19, %r19, 1;
+    bra LOOP;
 DONE:
     ret;
 }
@@ -851,7 +882,7 @@ fn copy_cuda_frame_to_d3d11(
                     ];
                     let r = (lib.cu_launch_kernel)(
                         kernel,
-                        width.div_ceil(16),
+                        width.div_ceil(64),
                         height.div_ceil(16),
                         1,
                         16,

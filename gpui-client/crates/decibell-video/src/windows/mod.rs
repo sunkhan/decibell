@@ -467,17 +467,17 @@ impl Backend for WindowsBackend {
                     }
                     // Pre-check hardware decode support BEFORE allocating a CUDA context so
                     // unsupported codecs (e.g. AV1 on Turing) fail in microseconds with 0 VRAM.
-                    if target.chroma_444() {
-                        if codec != Codec::Hevc {
-                            return Err(DecodeError::decoder(format!(
-                                "{} 4:4:4 has no NVDEC unpack path (software decodes it)",
-                                codec.label()
-                            )));
-                        }
-                        driver_decodes_hevc_444(device.device()).map_err(DecodeError::decoder)?;
-                    } else {
-                        driver_decodes(device.device(), codec).map_err(DecodeError::decoder)?;
+                    // Gate HEVC 4:4:4 on regular HEVC support (not D3D11VA's DXVA AYUV profile,
+                    // which NVIDIA only exposed in driver 572.16+ even though Turing+ CUVID
+                    // has decoded HEVC 4:4:4 since 2018); pre-Turing GPUs fail cleanly once and
+                    // cache `Selector::skip_wide` without touching 4:2:0.
+                    if target.chroma_444() && codec != Codec::Hevc {
+                        return Err(DecodeError::decoder(format!(
+                            "{} 4:4:4 has no NVDEC unpack path (software decodes it)",
+                            codec.label()
+                        )));
                     }
+                    driver_decodes(device.device(), codec).map_err(DecodeError::decoder)?;
                     let cuda = self.cuda(&device)?;
                     Ok(Box::new(nvdec::WinNvdecDecoder::open(
                         device.clone(),
@@ -559,14 +559,15 @@ impl Backend for WindowsBackend {
     fn supports_wide_chroma(&self, backend: DecodeBackend, codec: Codec) -> bool {
         // Upstream FFmpeg 8.0 offers hardware HEVC 4:4:4 through `"cuda"` (NVDEC), not `"d3d11"`.
         // Route HEVC 4:4:4 on NVIDIA GPUs straight to zero-copy Windows NVDEC (CUDA -> D3D11)
-        // and silently skip D3D11VA until FFmpeg exposes D3D11VA RExt 4:4:4.
+        // without requiring D3D11VA's DXVA AYUV profile (driver 572.16+), matching Linux NVDEC.
         backend == DecodeBackend::Nvdec
             && codec == Codec::Hevc
             && nvdec::is_cuda_available()
             && gpui_windows::shared_devices()
                 .filter(|devices| !devices.removed())
                 .is_some_and(|devices| {
-                    is_nvidia_adapter(&devices) && driver_decodes_hevc_444(&devices.device).is_ok()
+                    is_nvidia_adapter(&devices)
+                        && driver_decodes(&devices.device, Codec::Hevc).is_ok()
                 })
     }
 

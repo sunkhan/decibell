@@ -471,6 +471,7 @@ pub fn escape(cx: &mut App) -> bool {
 /// (so clicking a stream while in fullscreen voice view returns to the fullscreen voice grid).
 fn unfocus_to_grid(cx: &mut App) {
     let model = Model::global(cx).clone();
+    model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
     model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
 }
 

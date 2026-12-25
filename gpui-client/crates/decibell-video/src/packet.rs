@@ -398,16 +398,22 @@ pub(crate) fn extract_encoder_tag(
 }
 
 /// Inspect an HEVC keyframe's `hvcC` configuration record or inline SPS NAL
-/// (Annex B or 4-byte length-prefixed HVCC) to detect unsubsampled 4:4:4
-/// (`chroma_format_idc == 3`). Used before opening a decoder so 4:4:4 streams
-/// route directly to the full-res software path without poisoning the hardware
-/// decoder selector for ordinary 4:2:0 HEVC streams.
-pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
+/// (Annex B or 4-byte length-prefixed HVCC) to detect `(is_444, is_deep)`:
+/// - `is_444`: `chroma_format_idc == 3`
+/// - `is_deep`: `bit_depth_luma_minus8 > 0 || bit_depth_chroma_minus8 > 0` (> 8-bit)
+/// Used before opening a decoder so 8-bit 4:4:4 routes to NVDEC 4:4:4 while 10-bit
+/// streams skip straight to software without poisoning `Selector::skip_wide`.
+pub(crate) fn hevc_chroma_and_depth(data: &[u8], description: Option<&[u8]>) -> (bool, bool) {
     // Fast path: ISO/IEC 14496-15 §8.3.3.1.2 HEVCDecoderConfigurationRecord.
-    // Byte 16 is `reserved(6) | chromaFormat(2)`; 3 = 4:4:4.
+    // Byte 16: `reserved(6) | chromaFormat(2)`; 3 = 4:4:4.
+    // Byte 17: `reserved(5) | bitDepthLumaMinus8(3)`.
+    // Byte 18: `reserved(5) | bitDepthChromaMinus8(3)`.
     if let Some(desc) = description {
         if desc.len() >= 17 && desc[0] == 1 {
-            return (desc[16] & 0x03) == 3;
+            let is_444 = (desc[16] & 0x03) == 3;
+            let is_deep = desc.len() >= 19
+                && (((desc[17] & 0x07) > 0) || ((desc[18] & 0x07) > 0));
+            return (is_444, is_deep);
         }
     }
     // Bitstream path: check exact 4-byte length-prefixed HVCC framing FIRST so an HVCC
@@ -419,9 +425,16 @@ pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
         find_hevc_sps_annexb(data).or_else(|| find_hevc_sps_hvcc(data))
     };
     if let Some(sps) = sps {
-        return hevc_sps_chroma_format_idc(sps) == Some(3);
+        if let Some((chroma, is_deep)) = hevc_sps_chroma_and_depth(sps) {
+            return (chroma == 3, is_deep);
+        }
     }
-    false
+    (false, false)
+}
+
+#[cfg(test)]
+pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
+    hevc_chroma_and_depth(data, description).0
 }
 
 /// True when `data` is an Annex B byte-stream access unit (`00 00 01` or `00 00 00 01`
@@ -460,7 +473,7 @@ fn looks_like_exact_avcc(data: &[u8]) -> bool {
             return false;
         }
         let hdr = data[i];
-        if (hdr & 0x80) != 0 || (hdr & 0x1F) == 0 {
+        if (hdr & 0x80) != 0 || !(1..=23).contains(&(hdr & 0x1F)) {
             return false;
         }
         i += nal_len;
@@ -543,7 +556,7 @@ fn find_hevc_sps_hvcc(data: &[u8]) -> Option<&[u8]> {
     while i + 4 <= data.len() {
         let nal_len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
         i += 4;
-        if nal_len < 2 || i + nal_len > data.len() {
+        if nal_len < 2 || i.checked_add(nal_len).is_none_or(|end| end > data.len()) {
             return None;
         }
         let nal_type = (data[i] >> 1) & 0x3F;
@@ -558,9 +571,9 @@ fn find_hevc_sps_hvcc(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Parse `chroma_format_idc` from an HEVC SPS NAL unit (including its 2-byte
+/// Parse `(chroma_format_idc, is_deep)` from an HEVC SPS NAL unit (including its 2-byte
 /// NAL header) per ITU-T H.265 §7.3.2.2.1 & §7.3.3.
-fn hevc_sps_chroma_format_idc(nal: &[u8]) -> Option<u32> {
+fn hevc_sps_chroma_and_depth(nal: &[u8]) -> Option<(u32, bool)> {
     if nal.len() < 16 {
         return None;
     }
@@ -637,7 +650,25 @@ fn hevc_sps_chroma_format_idc(nal: &[u8]) -> Option<u32> {
         }
     }
     let _sps_id = read_ue(&mut bit)?;
-    read_ue(&mut bit)
+    let chroma = read_ue(&mut bit)?;
+    let is_deep = (|| -> Option<bool> {
+        if chroma == 3 {
+            let _separate_colour_plane = read_bits(&mut bit, 1)?;
+        }
+        let _pic_w = read_ue(&mut bit)?;
+        let _pic_h = read_ue(&mut bit)?;
+        let conformance_window = read_bits(&mut bit, 1)?;
+        if conformance_window != 0 {
+            for _ in 0..4 {
+                let _ = read_ue(&mut bit)?;
+            }
+        }
+        let bd_luma_minus8 = read_ue(&mut bit)?;
+        let bd_chroma_minus8 = read_ue(&mut bit)?;
+        Some(bd_luma_minus8 > 0 || bd_chroma_minus8 > 0)
+    })()
+    .unwrap_or(false);
+    Some((chroma, is_deep))
 }
 
 #[cfg(test)]
@@ -695,6 +726,55 @@ mod tests {
         let mut hvcc_444 = hvcc_420.clone();
         hvcc_444[16] = 0xFF; // chroma_format_idc = 3 (4:4:4)
         assert!(is_hevc_444(&[], Some(&hvcc_444)));
+        assert_eq!(hevc_chroma_and_depth(&[], Some(&hvcc_444)), (true, false));
+
+        // 10-bit 4:4:4 (`bitDepthLumaMinus8 = 2`, `bitDepthChromaMinus8 = 2`)
+        let mut hvcc_444_10 = hvcc_444.clone();
+        hvcc_444_10[17] = 0xFA;
+        hvcc_444_10[18] = 0xFA;
+        assert_eq!(hevc_chroma_and_depth(&[], Some(&hvcc_444_10)), (true, true));
+    }
+
+    #[test]
+    fn annex_b_vs_avcc_hvcc_detection_handles_ambiguous_lengths() {
+        use crate::Codec;
+
+        // H.264 AVCC single NAL of length 260 (`00 00 01 04`, starts with 3-byte start code!)
+        let mut avcc_260 = Vec::with_capacity(264);
+        avcc_260.extend_from_slice(&260u32.to_be_bytes());
+        avcc_260.push(0x65); // valid IDR NAL (type 5)
+        avcc_260.resize(264, 0x88);
+        assert!(looks_like_exact_avcc(&avcc_260));
+        assert!(!is_annex_b_stream(Codec::H264, &avcc_260));
+
+        // H.264 AVCC 1-byte NAL (`00 00 00 01` + 1-byte NAL type 9 AUD)
+        let avcc_1 = [0x00, 0x00, 0x00, 0x01, 0x09];
+        assert!(looks_like_exact_avcc(&avcc_1));
+        assert!(!is_annex_b_stream(Codec::H264, &avcc_1));
+
+        // H.264 AVCC rejects RTP-only NAL types 24..=31 and forbidden_zero_bit == 1
+        let mut bad_rtp = avcc_260.clone();
+        bad_rtp[4] = 28; // FU-A
+        assert!(!looks_like_exact_avcc(&bad_rtp));
+        let mut bad_fzb = avcc_260.clone();
+        bad_fzb[4] = 0x85;
+        assert!(!looks_like_exact_avcc(&bad_fzb));
+
+        // Real H.264 Annex B (with trailing zero padding) is recognized as Annex B
+        let annexb_h264 = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F, 0, 0, 0, 1, 0x65, 0x88, 0, 0];
+        assert!(is_annex_b_stream(Codec::H264, &annexb_h264));
+
+        // HEVC HVCC single NAL of length 322 (`00 00 01 42`, starts with `00 00 01`)
+        let mut hvcc_322 = Vec::with_capacity(326);
+        hvcc_322.extend_from_slice(&322u32.to_be_bytes());
+        hvcc_322.extend_from_slice(&[0x42, 0x01]); // SPS, temporal_id_plus1 = 1
+        hvcc_322.resize(326, 0x11);
+        assert!(looks_like_exact_hvcc(&hvcc_322));
+        assert!(!is_annex_b_stream(Codec::Hevc, &hvcc_322));
+
+        // Real HEVC Annex B
+        let annexb_hevc = [0, 0, 0, 1, 0x42, 0x01, 0x01, 0x00, 0, 0, 0, 1, 0x26, 0x01, 0xAF];
+        assert!(is_annex_b_stream(Codec::Hevc, &annexb_hevc));
     }
 
     #[test]

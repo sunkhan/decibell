@@ -1180,17 +1180,22 @@ fn decode_one(
             .then_some(decoding.description.as_slice())
     });
 
-    // For live HEVC keyframes, detect unsubsampled 4:4:4 (RExt) directly from
-    // the hvcC description or inline SPS before opening any decoder. Switching
-    // between 4:2:0 and 4:4:4 (or switching away from HEVC) reopens the
-    // appropriate decoder without poisoning Selector::skip for 4:2:0 or wiping
-    // an explicit `set_software_only(true)` override.
+    // For live HEVC keyframes, detect unsubsampled 4:4:4 (RExt) and bit depth directly
+    // from the hvcC description or inline SPS before opening any decoder. Switching
+    // between 4:2:0 and 4:4:4 (or 8-bit and 10-bit, or switching away from HEVC) reopens
+    // the appropriate decoder without poisoning Selector::skip or Selector::skip_wide
+    // or wiping an explicit `set_software_only(true)` override.
     let chroma_switched = if keyframe && !stream.target.reorder() {
-        let is_444 = codec == Codec::Hevc
-            && crate::packet::is_hevc_444(packet.bytes(), active_description);
+        let (is_444, is_deep) = if codec == Codec::Hevc {
+            crate::packet::hevc_chroma_and_depth(packet.bytes(), active_description)
+        } else {
+            (false, false)
+        };
         let was_444 = stream.target.chroma_444();
-        if is_444 != was_444 {
+        let was_deep = stream.target.deep();
+        if is_444 != was_444 || is_deep != was_deep {
             stream.target.chroma_444.store(is_444, RELAXED);
+            stream.target.deep.store(is_deep, RELAXED);
             stream.denied.store(0, RELAXED);
             counters.set_chroma_444(is_444);
             true

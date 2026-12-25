@@ -284,6 +284,9 @@ pub struct Transfers {
     /// Monotonic revision bumped only when `p2p` changes so DM chat slots skip unrelated
     /// HTTP download/upload ticks in O(1).
     p2p_revision: u64,
+    /// Transfer ID touched by the most recent single-item `upsert_p2p` (`None` on remove/clear),
+    /// letting DM chat lists skip redrawing when an unrelated transfer ticks at 250 ms.
+    p2p_last_changed: Option<SharedString>,
     /// Account-wide P2P transfer privacy preferences & UID-keyed whitelist (from central).
     p2p_privacy: P2pPrivacySettings,
     /// When each tab last saw something start, and when the panel was last opened:
@@ -321,6 +324,10 @@ impl Transfers {
 
     pub fn p2p_revision(&self) -> u64 {
         self.p2p_revision
+    }
+
+    pub fn p2p_last_changed(&self) -> Option<&SharedString> {
+        self.p2p_last_changed.as_ref()
     }
 
     pub fn p2p_privacy(&self) -> &P2pPrivacySettings {
@@ -380,6 +387,7 @@ impl Transfers {
                 self.attention = Attention::Done;
             }
         }
+        let changed_id = SharedString::from(snap.transfer_id.clone());
         match at {
             Some(i) => {
                 if self.p2p[i] == snap {
@@ -395,6 +403,7 @@ impl Transfers {
                 self.p2p.insert(0, snap);
             }
         }
+        self.p2p_last_changed = Some(changed_id);
         self.p2p_revision = self.p2p_revision.wrapping_add(1);
         cx.notify();
         is_new_offer
@@ -404,6 +413,7 @@ impl Transfers {
         let before = self.p2p.len();
         self.p2p.retain(|p| p.transfer_id != transfer_id);
         if self.p2p.len() != before {
+            self.p2p_last_changed = None;
             self.p2p_revision = self.p2p_revision.wrapping_add(1);
             cx.notify();
         }
@@ -413,6 +423,7 @@ impl Transfers {
         let mut changed = false;
         if !self.p2p.is_empty() {
             self.p2p.clear();
+            self.p2p_last_changed = None;
             self.p2p_revision = self.p2p_revision.wrapping_add(1);
             changed = true;
         }

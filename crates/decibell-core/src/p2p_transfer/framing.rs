@@ -485,13 +485,33 @@ impl DiskWorker {
             .unwrap_or_else(|_| Vec::with_capacity(IO_BUF_SIZE))
     }
 
-    fn send(&self, cmd: DiskCmd) -> Result<(), TransportError> {
+    fn send(&self, mut cmd: DiskCmd, rx: &mut ReliableReceiver) -> Result<(), TransportError> {
         if let Some(err) = self.take_error() {
             return Err(err);
         }
-        if let Some(tx) = &self.tx {
-            tx.send(cmd)
-                .map_err(|_| TransportError::Io("Disk writer stopped unexpectedly".into()))?;
+        let Some(tx) = &self.tx else {
+            return Ok(());
+        };
+        loop {
+            match tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(self.take_error().unwrap_or_else(|| {
+                        TransportError::Io("Disk writer stopped unexpectedly".into())
+                    }));
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    if let Some(err) = self.take_error() {
+                        return Err(err);
+                    }
+                    if rx.is_stopped() {
+                        return Err(TransportError::Stopped);
+                    }
+                    rx.send_keepalive_if_due();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
         if let Some(err) = self.take_error() {
             return Err(err);
@@ -721,14 +741,17 @@ pub fn run_receiver_stream(
                         completed_bytes = completed_bytes.saturating_add(start_offset);
                     }
 
-                    disk.send(DiskCmd::StartFile {
-                        item_idx: item_idx as u32,
-                        rel_path: item.rel_path.clone(),
-                        part_path,
-                        final_path,
-                        start_offset,
-                        pre_hasher,
-                    })?;
+                    disk.send(
+                        DiskCmd::StartFile {
+                            item_idx: item_idx as u32,
+                            rel_path: item.rel_path.clone(),
+                            part_path,
+                            final_path,
+                            start_offset,
+                            pre_hasher,
+                        },
+                        rx,
+                    )?;
 
                     let (flushed_idx, flushed_off) = disk.flushed_pos();
                     on_progress(ProgressUpdate {
@@ -745,7 +768,7 @@ pub fn run_receiver_stream(
                         let mut chunk = disk.get_buf();
                         chunk.resize(want, 0);
                         rx.read_exact(&mut chunk)?;
-                        disk.send(DiskCmd::WriteChunk(chunk))?;
+                        disk.send(DiskCmd::WriteChunk(chunk), rx)?;
                         remaining -= want as u64;
                         completed_bytes = completed_bytes.saturating_add(want as u64);
                         let (flushed_idx, flushed_off) = disk.flushed_pos();
@@ -770,7 +793,7 @@ pub fn run_receiver_stream(
                     }
                     let mut expected_hash = [0u8; 32];
                     expected_hash.copy_from_slice(&end_rec[5..37]);
-                    disk.send(DiskCmd::FinishFile { expected_hash })?;
+                    disk.send(DiskCmd::FinishFile { expected_hash }, rx)?;
 
                     expected_next_idx = item_idx + 1;
                     while expected_next_idx < manifest.items.len()
