@@ -683,7 +683,7 @@ pub async fn accept_offer(
             .p2p_transfers
             .entries
             .values()
-            .filter(|e| !e.snapshot.state.is_terminal())
+            .filter(|e| !e.snapshot.state.is_terminal() || e.snapshot.resumable)
             .filter_map(|e| e.dest_root.as_ref())
             .flat_map(|p| {
                 [
@@ -880,10 +880,13 @@ pub async fn pause_transfer(
             .entries
             .get_mut(&transfer_id)
             .ok_or("Transfer not found")?;
-        if !matches!(
-            entry.snapshot.state,
-            TransferState::Active | TransferState::Connecting | TransferState::Reconnecting
-        ) {
+        if !entry.accepted
+            || !entry.snapshot.resumable
+            || !matches!(
+                entry.snapshot.state,
+                TransferState::Active | TransferState::Connecting | TransferState::Reconnecting
+            )
+        {
             return Ok(());
         }
         if let Some(active) = entry.active.take() {
@@ -1108,7 +1111,8 @@ pub async fn cancel_transfer(
         };
         let part = current_part_path(entry);
         clear_entry_payloads(entry);
-        let delete_now = if had_active {
+        let worker_busy = had_active || entry.worker_lock.try_lock().is_err();
+        let delete_now = if worker_busy {
             entry.pending_delete_part = part;
             None
         } else {
@@ -1347,9 +1351,12 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             let mut s = state_arc.lock().await;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
                 if entry.snapshot.peer_uid != sig.from_uid
-                    || entry.snapshot.state.is_terminal()
-                    || !entry.accepted
-                    || !entry.snapshot.resumable
+                    || entry.snapshot.direction != TransferDirection::Send
+                    || entry.accepted
+                    || !matches!(
+                        entry.snapshot.state,
+                        TransferState::Preparing | TransferState::Offered
+                    )
                 {
                     return;
                 }
@@ -1409,11 +1416,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
-                if entry.snapshot.peer_uid != sig.from_uid
-                    || entry.snapshot.state.is_terminal()
-                    || !entry.accepted
-                    || !entry.snapshot.resumable
-                {
+                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
                     return;
                 }
                 let had_active = if let Some(active) = entry.active.take() {
@@ -1425,7 +1428,8 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 };
                 let part = current_part_path(entry);
                 clear_entry_payloads(entry);
-                let delete_now = if had_active {
+                let worker_busy = had_active || entry.worker_lock.try_lock().is_err();
+                let delete_now = if worker_busy {
                     entry.pending_delete_part = part;
                     None
                 } else {
@@ -1455,7 +1459,10 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
         Kind::Pause => {
             let mut s = state_arc.lock().await;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-                if entry.snapshot.peer_uid != sig.from_uid {
+                if entry.snapshot.peer_uid != sig.from_uid
+                    || !entry.accepted
+                    || !entry.snapshot.resumable
+                {
                     return;
                 }
                 if matches!(
@@ -1533,7 +1540,8 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     || !entry.snapshot.resumable
                     || !matches!(
                         entry.snapshot.state,
-                        TransferState::Paused
+                        TransferState::Active
+                            | TransferState::Paused
                             | TransferState::Failed
                             | TransferState::Connecting
                             | TransferState::Reconnecting
@@ -1716,7 +1724,13 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             let precheck = {
                 let s = state_arc.lock().await;
                 s.p2p_transfers.entries.get(&transfer_id).and_then(|e| {
-                    if e.snapshot.peer_uid != sig.from_uid {
+                    if e.snapshot.peer_uid != sig.from_uid
+                        || e.snapshot.state.is_terminal()
+                        || !e.accepted
+                        || !e.snapshot.resumable
+                        || e.resume_epoch != epoch
+                        || e.pending_handshake.as_ref().is_none_or(|hs| hs.epoch != epoch)
+                    {
                         return None;
                     }
                     Some(e.snapshot.verified)
@@ -1738,13 +1752,20 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             .await;
             match auth {
                 CallKeyAuth::Rejected(why) => {
-                    fail_transfer(&state_arc, &transfer_id, format!("Resume verification failed: {why}")).await;
+                    fail_transfer_for_epoch(
+                        &state_arc,
+                        &transfer_id,
+                        epoch,
+                        format!("Resume verification failed: {why}"),
+                    )
+                    .await;
                     return;
                 }
                 CallKeyAuth::Unverified if was_verified => {
-                    fail_transfer(
+                    fail_transfer_for_epoch(
                         &state_arc,
                         &transfer_id,
+                        epoch,
                         "Resume rejected: peer attempted to downgrade verified transfer".into(),
                     )
                     .await;
@@ -1763,15 +1784,14 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                     || entry.snapshot.state.is_terminal()
                     || !entry.accepted
                     || !entry.snapshot.resumable
+                    || entry.resume_epoch != epoch
+                    || entry.pending_handshake.as_ref().is_none_or(|hs| hs.epoch != epoch)
                 {
                     return;
                 }
                 let Some(hs) = entry.pending_handshake.take() else {
                     return;
                 };
-                if hs.epoch != epoch || entry.resume_epoch != epoch {
-                    return;
-                }
                 entry.outbound_resume_epoch = None;
                 let part = current_part_path(entry);
                 (
@@ -2155,11 +2175,8 @@ async fn spawn_sender_worker(
                         }
                     }
                 }
-                let emit_ui = now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL;
-                if emit_ui || p.item_changed {
-                    if emit_ui {
-                        last_emit = now;
-                    }
+                if now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = now;
                     let rem = p.total_bytes.saturating_sub(p.transferred_bytes) as f64;
                     let eta_s = if ewma_bps > 1.0 { (rem / ewma_bps).ceil() as i64 } else { -1 };
                     let st = state_prog.clone();
@@ -2178,11 +2195,9 @@ async fn spawn_sender_worker(
                                 entry.current_item_index = p.current_item_index;
                                 entry.current_item_offset = p.current_item_offset;
                                 entry.snapshot.transferred_bytes = p.transferred_bytes;
-                                if emit_ui {
-                                    entry.snapshot.speed_bps = speed;
-                                    entry.snapshot.eta_s = eta_s;
-                                    events::emit_p2p_transfer_update(entry.snapshot.clone());
-                                }
+                                entry.snapshot.speed_bps = speed;
+                                entry.snapshot.eta_s = eta_s;
+                                events::emit_p2p_transfer_update(entry.snapshot.clone());
                             }
                         }
                     });
@@ -2376,11 +2391,8 @@ async fn spawn_receiver_worker(
                             }
                         }
                     }
-                    let emit_ui = now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL;
-                    if emit_ui || p.item_changed {
-                        if emit_ui {
-                            last_emit = now;
-                        }
+                    if now.duration_since(last_emit) >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = now;
                         let rem = p.total_bytes.saturating_sub(p.transferred_bytes) as f64;
                         let eta_s = if ewma_bps > 1.0 { (rem / ewma_bps).ceil() as i64 } else { -1 };
                         let st = state_prog.clone();
@@ -2399,11 +2411,9 @@ async fn spawn_receiver_worker(
                                     entry.current_item_index = p.current_item_index;
                                     entry.current_item_offset = p.current_item_offset;
                                     entry.snapshot.transferred_bytes = p.transferred_bytes;
-                                    if emit_ui {
-                                        entry.snapshot.speed_bps = speed;
-                                        entry.snapshot.eta_s = eta_s;
-                                        events::emit_p2p_transfer_update(entry.snapshot.clone());
-                                    }
+                                    entry.snapshot.speed_bps = speed;
+                                    entry.snapshot.eta_s = eta_s;
+                                    events::emit_p2p_transfer_update(entry.snapshot.clone());
                                 }
                             }
                         });

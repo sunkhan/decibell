@@ -1160,11 +1160,23 @@ fn decode_one(
         counters.set_encode_backend(crate::packet::extract_encoder_tag(codec, packet.bytes()));
     }
 
+    // Normalize empty `Some(&[])` descriptions to `None` (matching `FfDecoder::open`), and
+    // drop a stale cached `hvcC`/`avcC` record if a recovery/restart keyframe switches to
+    // Annex B framing with `description: None`.
+    let incoming_desc = description.as_deref().filter(|bytes| !bytes.is_empty());
+    let annex_b_drop_desc = keyframe
+        && incoming_desc.is_none()
+        && decoding.description_codec == Some(codec)
+        && !decoding.description.is_empty()
+        && crate::packet::is_annex_b_stream(codec, packet.bytes());
+
     // Retain the active codec's cached configuration record when a subsequent keyframe
     // omits an out-of-band `description` (including after `failed()` or device loss) so
     // 4:4:4 detection and decoder reopen stay intact.
-    let active_description = description.as_deref().or_else(|| {
-        (decoding.description_codec == Some(codec) && !decoding.description.is_empty())
+    let active_description = incoming_desc.or_else(|| {
+        (!annex_b_drop_desc
+            && decoding.description_codec == Some(codec)
+            && !decoding.description.is_empty())
             .then_some(decoding.description.as_slice())
     });
 
@@ -1189,12 +1201,14 @@ fn decode_one(
         false
     };
 
-    // A new codec, or a keyframe with a new configuration record, needs a new decoder (the
-    // renderer's reconfigure).
-    let new_description = keyframe
-        && description.as_deref().is_some_and(|bytes| {
-            decoding.description_codec != Some(codec) || bytes != decoding.description.as_slice()
-        });
+    // A new codec, or a keyframe with a new configuration record (or HVCC -> Annex B switch),
+    // needs a new decoder (the renderer's reconfigure).
+    let new_description = annex_b_drop_desc
+        || (keyframe
+            && incoming_desc.is_some_and(|bytes| {
+                decoding.description_codec != Some(codec)
+                    || bytes != decoding.description.as_slice()
+            }));
     if decoding.decoder.is_none() || decoding.codec != Some(codec) || new_description || chroma_switched {
         if !keyframe {
             // A decoder can only start on a keyframe.
@@ -1206,10 +1220,14 @@ fn decode_one(
         // Persist incoming extradata before any early return (`!backend.ready()` or
         // `open_decoder` failure) so recovery keyframes without out-of-band description
         // still reopen with the right config.
-        let open_desc: Option<Vec<u8>> = if let Some(desc) = &description {
+        let open_desc: Option<Vec<u8>> = if let Some(desc) = incoming_desc {
             decoding.description = desc.to_vec();
             decoding.description_codec = Some(codec);
             Some(decoding.description.clone())
+        } else if annex_b_drop_desc {
+            decoding.description.clear();
+            decoding.description_codec = None;
+            None
         } else if decoding.description_codec == Some(codec) && !decoding.description.is_empty() {
             Some(decoding.description.clone())
         } else {

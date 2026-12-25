@@ -327,6 +327,12 @@ pub(crate) fn begin_join(model: &Model, server: ServerId, channel: ChannelId, cx
     if switching && let Some(p) = &prev {
         stop_watches_in(model, p, cx);
         voice.watching.update(cx, |w, cx| w.clear_watches(cx));
+        let me = model.auth.read(cx).uid;
+        if take_along && me > 0 {
+            voice.annotations.update(cx, |a, cx| a.clear_except(me, cx));
+        } else {
+            voice.annotations.update(cx, |a, cx| a.clear_all(cx));
+        }
     }
     JoinPlan { prev, switching, was_streaming, take_along, bitrate: ch.map(|c| c.voice_bitrate_kbps) }
 }

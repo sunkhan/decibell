@@ -106,7 +106,11 @@ impl FocusView {
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
-            cx.observe(&voice.annotations, |_, _, cx| cx.notify()),
+            cx.observe(&voice.annotations, |this, _, cx| {
+                if this.shown.is_some() {
+                    cx.notify();
+                }
+            }),
             cx.observe(&model.plugins, move |this, _, cx| {
                 this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();

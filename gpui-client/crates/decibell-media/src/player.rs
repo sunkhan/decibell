@@ -853,9 +853,12 @@ impl Control {
         if looping {
             return self.seek_to(0).is_ok();
         }
-        self.playing = false;
         {
             let mut state = self.inner.state.lock();
+            if state.seek.is_some() {
+                return false;
+            }
+            self.playing = false;
             state.want_play = false;
             state.mono.running = false;
             state.status.phase = Phase::Ended;

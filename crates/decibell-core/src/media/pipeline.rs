@@ -929,6 +929,7 @@ pub fn run_audio_pipeline(
                             if let Some(packet) = make_audio_packet(sequence, &flagged[..len]) {
                                 let _ = socket.send(&packet.to_bytes());
                             }
+                            super::clip::recorder().mark_own_voice_break();
                             sequence = sequence.wrapping_add(1);
                             last_voice_send = loop_start;
                         }
@@ -1198,6 +1199,7 @@ pub fn run_audio_pipeline(
                             if let Some(packet) = make_audio_packet(sequence, flagged) {
                                 let _ = socket.send(&packet.to_bytes());
                             }
+                            super::clip::recorder().mark_own_voice_break();
                             sequence = sequence.wrapping_add(1);
                             last_voice_send = loop_start;
                         },

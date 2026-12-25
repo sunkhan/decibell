@@ -209,6 +209,14 @@ impl Dock {
     pub fn set_focused(&mut self, focused: Option<Uid>, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
+            self.ann_focused_blocked = focused.is_some_and(|uid| {
+                Model::global(cx)
+                    .live
+                    .voice
+                    .annotations
+                    .read(cx)
+                    .is_blocked_by_host(uid)
+            });
             cx.notify();
         }
     }

@@ -103,6 +103,12 @@ struct P2pTransport {
     peer_uid: i64,
 }
 
+struct PendingAck {
+    tx: oneshot::Sender<()>,
+    has_policy: bool,
+    has_perm: bool,
+}
+
 #[derive(Default)]
 struct P2pAnnotationState {
     transport: Option<P2pTransport>,
@@ -117,7 +123,7 @@ struct P2pAnnotationState {
     /// Latest outbound `msg_id` for a `PermissionState` so newer toggles cancel older retries.
     latest_outbound_perm_msg_id: Option<u32>,
     /// Outbound reliable `msg_id`s awaiting `PACKET_TYPE_ANNOTATION_ACK`.
-    pending_acks: HashMap<u32, oneshot::Sender<()>>,
+    pending_acks: HashMap<u32, PendingAck>,
 }
 
 struct CommunityAnnotationTransport {
@@ -209,8 +215,8 @@ pub(crate) fn on_p2p_udp_ack(socket: &Arc<MediaSocket>, msg_id: u32) {
     {
         return;
     }
-    if let Some(tx) = st.pending_acks.remove(&msg_id) {
-        let _ = tx.send(());
+    if let Some(pending) = st.pending_acks.remove(&msg_id) {
+        let _ = pending.tx.send(());
     }
 }
 
@@ -364,23 +370,37 @@ fn try_send_p2p_udp(
         {
             return Some(Ok(()));
         }
-        // Supersede any in-flight retry for an older policy or permission toggle so rapid
-        // UI toggles cannot resend stale state after the newer toggle already landed.
+        // Supersede any in-flight retry ONLY when every half (policy / permission) it
+        // carried has been replaced by a newer packet, so a policy-only toggle never
+        // cancels retries of an un-ACKed combined `PermissionState + policy` packet.
+        let mut candidates = [None, None];
         if is_policy {
-            if let Some(old_id) = st.latest_outbound_policy_msg_id.replace(msg_id) {
-                if let Some(old_tx) = st.pending_acks.remove(&old_id) {
-                    let _ = old_tx.send(());
-                }
-            }
+            candidates[0] = st.latest_outbound_policy_msg_id.replace(msg_id);
         }
         if is_perm {
-            if let Some(old_id) = st.latest_outbound_perm_msg_id.replace(msg_id) {
-                if let Some(old_tx) = st.pending_acks.remove(&old_id) {
-                    let _ = old_tx.send(());
+            candidates[1] = st.latest_outbound_perm_msg_id.replace(msg_id);
+        }
+        let latest_policy = st.latest_outbound_policy_msg_id;
+        let latest_perm = st.latest_outbound_perm_msg_id;
+        for old_id in candidates.into_iter().flatten() {
+            let fully_superseded = st.pending_acks.get(&old_id).is_some_and(|p| {
+                (!p.has_policy || latest_policy != Some(old_id))
+                    && (!p.has_perm || latest_perm != Some(old_id))
+            });
+            if fully_superseded {
+                if let Some(old) = st.pending_acks.remove(&old_id) {
+                    let _ = old.tx.send(());
                 }
             }
         }
-        st.pending_acks.insert(msg_id, ack_tx);
+        st.pending_acks.insert(
+            msg_id,
+            PendingAck {
+                tx: ack_tx,
+                has_policy: is_policy,
+                has_perm: is_perm,
+            },
+        );
     }
     // Send initial attempt immediately inline to preserve strict ordering.
     let _ = socket.send(&buf[..len]);
@@ -395,11 +415,13 @@ fn try_send_p2p_udp(
                 _ = tokio::time::sleep(P2P_RETRY_INTERVAL) => {
                     let still_active = {
                         let st = p2p_state().lock().unwrap_or_else(|e| e.into_inner());
+                        let keep_for_state = (!is_policy && !is_perm)
+                            || (is_policy && st.latest_outbound_policy_msg_id == Some(msg_id))
+                            || (is_perm && st.latest_outbound_perm_msg_id == Some(msg_id));
                         st.transport
                             .as_ref()
                             .is_some_and(|t| Arc::ptr_eq(&t.socket, &socket))
-                            && (!is_policy || st.latest_outbound_policy_msg_id == Some(msg_id))
-                            && (!is_perm || st.latest_outbound_perm_msg_id == Some(msg_id))
+                            && keep_for_state
                     };
                     if !still_active {
                         break;

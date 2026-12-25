@@ -863,6 +863,21 @@ impl Annotations {
         }
     }
 
+    /// Drop every board except `keep_owner` (used when carrying our own stream across a
+    /// manual voice channel switch so old channel boards don't leak into the new channel).
+    pub fn clear_except(&mut self, keep_owner: Uid, cx: &mut Context<Self>) {
+        let before_boards = self.boards.len();
+        self.boards.retain(|&o, _| o == keep_owner);
+        self.sync_cooldowns.retain(|&(o, _), _| o == keep_owner);
+        self.deny_cooldowns.retain(|&(o, _), _| o == keep_owner);
+        let deactivated = std::mem::replace(&mut self.active, false);
+        let changed = self.boards.len() != before_boards || deactivated;
+        if changed {
+            self.arm_expiry_timer(Instant::now(), cx);
+            cx.notify();
+        }
+    }
+
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
         if !self.boards.is_empty()
             || self.active

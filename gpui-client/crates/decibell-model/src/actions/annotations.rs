@@ -261,10 +261,15 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
 
         if !permitted {
             // Rate-limit enforcement replies so blocked or non-friend watchers cannot
-            // amplify host outbound traffic. Only send `PermissionState { allowed: false }`
-            // and `ClearUser` when explicitly blocked — never when annotations are merely
-            // paused or friends-only, otherwise a 20 ms in-flight packet would permanently
-            // block an innocent viewer or erase their earlier legitimate marks.
+            // amplify host outbound traffic.
+            // - Explicitly blocked: send unicast `PermissionState { allowed: false }` +
+            //   broadcast `ClearUser`.
+            // - Friends-only violation (`allow && friends_only && !is_friend`): broadcast
+            //   `ClearUser` so other community watchers (whose server lacks the Central
+            //   friend graph) don't keep rendering unauthorized marks, WITHOUT setting
+            //   permanent `blocked_by_host`.
+            // - Globally paused (`!allow`): drop silently without erasing earlier legitimate
+            //   marks on 20 ms in-flight packets; self-heal P2P policy if in a DM call.
             let should_enforce = model
                 .live
                 .voice
@@ -286,9 +291,20 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                         None,
                         cx,
                     );
-                } else if p2p_policy.is_some() {
-                    // Self-heal dropped P2P policy toggle without touching block state or marks.
-                    dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
+                } else {
+                    if allow && friends_only && !is_friend {
+                        dispatch(
+                            me,
+                            0,
+                            AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
+                            None,
+                            cx,
+                        );
+                    }
+                    if p2p_policy.is_some() {
+                        // Self-heal dropped P2P policy toggle without touching block state.
+                        dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
+                    }
                 }
             }
             return;
@@ -297,6 +313,30 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
 
     if matches!(msg, AnnotationMsg::RequestSync) {
         return;
+    }
+
+    // Viewer-side liveness/watch guard: drop late packets for streams we stopped
+    // watching or that ended, preventing persistent ghost marks on subsequent streams.
+    if stream_owner != me {
+        let (connected, in_call) = {
+            let s = model.live.voice.session.read(cx);
+            (s.connected(), s.call_peer.is_some())
+        };
+        let active_for_viewer = if in_call {
+            model
+                .live
+                .voice
+                .streams
+                .read(cx)
+                .session(None, true)
+                .iter()
+                .any(|s| s.owner_uid == stream_owner)
+        } else {
+            connected.is_some() && model.live.voice.watching.read(cx).is_watching(stream_owner)
+        };
+        if !active_for_viewer {
+            return;
+        }
     }
 
     let focused = model.live.voice.watching.read(cx).focused;

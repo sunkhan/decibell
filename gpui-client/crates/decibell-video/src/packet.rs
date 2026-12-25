@@ -424,6 +424,23 @@ pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
     false
 }
 
+/// True when `data` is an Annex B byte-stream access unit (`00 00 01` or `00 00 00 01`
+/// start code) rather than 4-byte length-prefixed HVCC/AVCC framing. Used by `hub.rs`
+/// to drop a stale cached `hvcC`/`avcC` record if an encoder switches from length-prefixed
+/// extradata mode to Annex B mid-stream.
+pub(crate) fn is_annex_b_stream(codec: crate::Codec, data: &[u8]) -> bool {
+    let starts_with_sc = (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+        || (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+    if !starts_with_sc {
+        return false;
+    }
+    match codec {
+        crate::Codec::Hevc => !looks_like_exact_hvcc(data),
+        crate::Codec::H264 => true,
+        _ => false,
+    }
+}
+
 /// True iff `data` partitions cleanly into one or more 4-byte BE length-prefixed HEVC
 /// NAL units with valid HEVC header bits (`forbidden_zero_bit == 0` and
 /// `nuh_temporal_id_plus1 >= 1`).

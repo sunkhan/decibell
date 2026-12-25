@@ -438,10 +438,8 @@ impl ClipTrimmerOverlay {
                             {
                                 if this.loop_range {
                                     this.seek_all(this.start_ms, cx);
-                                    if ended {
-                                        if let Some(p) = this.player.as_ref() {
-                                            p.play();
-                                        }
+                                    if let Some(p) = this.player.as_ref() {
+                                        p.play();
                                     }
                                     // Custom preview WAV may have reached natural EOF slightly
                                     // before the video track ended; always resume it on loop.
@@ -538,6 +536,10 @@ impl ClipTrimmerOverlay {
     /// Rebuild the lightweight temporary preview WAV whenever the user toggles Stream Audio,
     /// Voice Chat, or an individual speaker chip so they hear the exact mix immediately.
     fn rebuild_custom_audio_preview(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_custom_audio_preview_inner(true, cx);
+    }
+
+    fn rebuild_custom_audio_preview_inner(&mut self, clear_error: bool, cx: &mut Context<Self>) {
         let Some(clip) = self.clip.as_ref() else { return };
         let clip_id = clip.clip_id;
         let include_stream = self.include_stream_audio && clip.has_stream_audio;
@@ -645,7 +647,9 @@ impl ClipTrimmerOverlay {
                                     on_change: Box::new(|| {}),
                                 });
                                 this.preview_audio = Some(audio_player);
-                                this.error_note = None;
+                                if clear_error {
+                                    this.error_note = None;
+                                }
                                 this.apply_audio_routing();
                             }
                             Err(e) => {
@@ -975,7 +979,7 @@ impl ClipTrimmerOverlay {
                                 this.open_video_player(info, cx);
                                 this.apply_audio_routing();
                                 if this.preview_mix_dirty && !this.preview_mix_all_muted {
-                                    this.rebuild_custom_audio_preview(cx);
+                                    this.rebuild_custom_audio_preview_inner(false, cx);
                                 }
                             }
                         }

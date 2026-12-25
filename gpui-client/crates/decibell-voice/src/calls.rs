@@ -448,7 +448,6 @@ impl CallStage {
             self.hide_timer = None;
             self.duration_timer = None;
             self.stats_timer = None;
-            self.stats_timer = None;
             self.rates = None;
             cx.notify();
             return;

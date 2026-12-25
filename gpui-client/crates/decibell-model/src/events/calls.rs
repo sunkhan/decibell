@@ -167,6 +167,8 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 annotations_friends_only: meta.annotations_friends_only,
             };
             model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
+            let focused = model.live.voice.watching.read(cx).focused;
+            model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(from, focused, cx));
             crate::actions::annotations::request_sync(from, cx);
             play(model, Sound::StreamStart, cx);
         }
