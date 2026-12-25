@@ -127,7 +127,7 @@ impl TabId {
             TabId::Plugins => IconName::SettingsTabCodecs,
             TabId::Audio => IconName::SettingsTabAudio,
             TabId::Sounds => IconName::SettingsTabSounds,
-            TabId::Clips => IconName::TransfersKindVideo,
+            TabId::Clips => IconName::StageClip,
             TabId::Keybinds => IconName::SettingsTabKeybinds,
             TabId::Network => IconName::SettingsTabNetwork,
             TabId::Codecs => IconName::SettingsTabCodecs,

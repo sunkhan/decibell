@@ -77,7 +77,7 @@ impl TabId {
             TabId::Audit => IconName::ServerTabAudit,
             TabId::Bans => IconName::ServerTabBans,
             TabId::Soundboard => IconName::SettingsMusic,
-            TabId::Clips => IconName::TransfersKindVideo,
+            TabId::Clips => IconName::StageClip,
             TabId::Storage => IconName::ServerTabStorage,
         }
     }

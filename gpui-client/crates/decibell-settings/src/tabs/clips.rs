@@ -342,7 +342,7 @@ fn build_ram_modal_card(selected_duration: u32, on_close: impl Fn(&mut Window, &
                                 .rounded(theme.radius_md)
                                 .bg(theme.color_accent.opacity(0.15))
                                 .child(
-                                    Icon::new(IconName::TransfersKindVideo)
+                                    Icon::new(IconName::StageClip)
                                         .size(px(16.))
                                         .color(theme.color_accent),
                                 ),
@@ -700,7 +700,7 @@ impl Render for ClipsTab {
                                 .items_center()
                                 .gap_2p5()
                                 .child(
-                                    Icon::new(IconName::TransfersKindVideo)
+                                    Icon::new(IconName::StageClip)
                                         .size(px(16.))
                                         .color(theme.color_accent),
                                 )

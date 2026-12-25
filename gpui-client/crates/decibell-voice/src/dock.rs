@@ -523,7 +523,7 @@ impl Render for Dock {
                 dock_button(
                     "dock-save-clip",
                     label,
-                    IconName::TransfersKindVideo,
+                    IconName::StageClip,
                     Tone::Soft,
                     false,
                     cx,
@@ -531,7 +531,7 @@ impl Render for Dock {
                 )
                 .into_any_element()
             } else {
-                departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, false, cx).into_any_element()
+                departing_dock_button(IconName::StageClip, Tone::Soft, false, cx).into_any_element()
             };
             animated_slot(clip_t, BUTTON, btn)
         }).flatten();

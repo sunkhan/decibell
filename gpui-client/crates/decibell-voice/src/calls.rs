@@ -795,7 +795,7 @@ impl Render for CallStage {
                         dock_button(
                             "call-save-clip",
                             label,
-                            IconName::TransfersKindVideo,
+                            IconName::StageClip,
                             Tone::Soft,
                             over_video,
                             cx,
@@ -803,7 +803,7 @@ impl Render for CallStage {
                         )
                         .into_any_element()
                     } else {
-                        crate::dock::departing_dock_button(IconName::TransfersKindVideo, Tone::Soft, over_video, cx)
+                        crate::dock::departing_dock_button(IconName::StageClip, Tone::Soft, over_video, cx)
                             .into_any_element()
                     };
                     crate::dock::animated_slot(call_clip_t, 40., btn)

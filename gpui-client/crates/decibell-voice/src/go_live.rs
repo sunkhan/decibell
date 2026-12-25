@@ -1719,7 +1719,7 @@ fn quick_clip_button(allow_clipping: bool, disabled: bool, cx: &App) -> impl Int
                     actions::voice::update_stream_settings(|st| st.allow_clipping = !st.allow_clipping, cx)
                 })
         })
-        .child(Icon::new(IconName::TransfersKindVideo).size(px(15.)).color(icon_color))
+        .child(Icon::new(IconName::StageClip).size(px(15.)).color(icon_color))
 }
 
 fn settings_button(
@@ -2182,7 +2182,7 @@ fn option_rows(
         cx,
     );
     let allow_clipping_row = compact_option_row(
-        IconName::TransfersKindVideo,
+        IconName::StageClip,
         if s.allow_clipping { cx.theme().color_accent } else { cx.theme().color_text_muted },
         "Allow clipping",
         Switch::new("go-live-allow-clipping", s.allow_clipping)
