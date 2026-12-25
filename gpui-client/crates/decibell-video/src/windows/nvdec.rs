@@ -678,7 +678,7 @@ impl WinNvdecDecoder {
         let mut res_pair = slots.resources[index];
         let uv_scratch = slots.uv_scratch;
         let uv_pitch = slots.uv_pitch;
-        {
+        let copied = {
             let _held = self.device.lock();
             copy_cuda_frame_to_d3d11(
                 &self.cuda,
@@ -687,13 +687,15 @@ impl WinNvdecDecoder {
                 &mut res_pair,
                 uv_scratch,
                 uv_pitch,
-            )?;
-        }
-        // Synchronize `cuda.stream` *after* releasing `self.device.lock()` (so GPUI's render
-        // thread is never stalled) and *before* publishing the slot or calling `unref_frame()`
-        // (`cuvidUnmapVideoFrame64`), guaranteeing the decoded CUVID surface is never unmapped
-        // while `cuMemcpy2DAsync` / `interleave_uv_444` is still reading it in VRAM.
-        self.cuda.sync_stream()?;
+            )
+        };
+        // Synchronize `cuda.stream` unconditionally *after* releasing `self.device.lock()` (so
+        // GPUI's render thread is never stalled) and *before* returning any partial copy error,
+        // publishing the slot, or calling `unref_frame()` (`cuvidUnmapVideoFrame64`), guaranteeing
+        // the decoded CUVID surface is never unmapped while queued async CUDA work is in flight.
+        let synced = self.cuda.sync_stream();
+        copied?;
+        synced?;
         if self.device.lost() {
             return Err(DecodeError::device_lost(
                 "the renderer's GPU device was removed",

@@ -186,7 +186,11 @@ pub struct MessageSlice {
     history_touched: bool,
     /// The newest-page load after a reconnect is in flight (`resyncing`).
     pub resyncing: bool,
+    /// Live rows held while the slice re-syncs (`heldLive`).
     held: Held,
+    /// Session-live P2P transfer cards temporarily parked while the DM slice is showing
+    /// a historical jump window (`has_more_after == true`), restored on return to present.
+    parked_p2p: Vec<Row>,
     scroll: Option<ScrollPosition>,
     pending_deletions: HashMap<i64, PendingDeletion>,
     /// Pending optimistic reaction toggles (keyed by `(message_id, emoji)` → previous reactions snapshot).
@@ -221,6 +225,7 @@ impl MessageSlice {
             history_touched: false,
             resyncing: false,
             held: Held::Off,
+            parked_p2p: Vec::new(),
             scroll: None,
             pending_deletions: HashMap::new(),
             pending_reactions: HashMap::new(),
@@ -298,7 +303,13 @@ impl MessageSlice {
     /// Append a session-live Direct P2P transfer card row if not already in this DM slice.
     pub fn ensure_p2p_transfer(&mut self, row: Row, cx: &mut Context<Self>) {
         let Some(tid) = row.p2p_transfer_id.as_deref() else { return };
-        if self.rows.iter().any(|m| m.p2p_transfer_id.as_deref() == Some(tid)) {
+        if self.rows.iter().any(|m| m.p2p_transfer_id.as_deref() == Some(tid))
+            || self.parked_p2p.iter().any(|m| m.p2p_transfer_id.as_deref() == Some(tid))
+        {
+            return;
+        }
+        if self.has_more_after {
+            self.parked_p2p.push(row);
             return;
         }
         let at = self.rows.len();
@@ -308,10 +319,26 @@ impl MessageSlice {
 
     /// Remove a session-live Direct P2P transfer card row from this DM slice.
     pub fn remove_p2p_transfer(&mut self, transfer_id: &str, cx: &mut Context<Self>) {
+        self.parked_p2p
+            .retain(|m| m.p2p_transfer_id.as_deref() != Some(transfer_id));
         if let Some(idx) = self.rows.iter().position(|m| m.p2p_transfer_id.as_deref() == Some(transfer_id)) {
             self.remove_row(idx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn park_p2p_rows(&mut self, rows: Vec<Row>) {
+        for r in rows {
+            if let Some(tid) = r.p2p_transfer_id.as_deref() {
+                if !self.parked_p2p.iter().any(|m| m.p2p_transfer_id.as_deref() == Some(tid)) {
+                    self.parked_p2p.push(r);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_parked_p2p(&mut self) -> Vec<Row> {
+        std::mem::take(&mut self.parked_p2p)
     }
 
     /// A delete of `id` waits for the server.

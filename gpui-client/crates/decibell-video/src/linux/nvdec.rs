@@ -105,6 +105,7 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn dbv_cuda_free_semaphore(cuda: *mut DbvCuda, semaphore: *mut c_void);
+    fn dbv_cuda_sync(cuda: *mut DbvCuda);
     fn dbv_cuda_copy(
         cuda: *mut DbvCuda,
         frame: *const ff::AVFrame,
@@ -317,6 +318,9 @@ unsafe impl Send for CudaSlots {}
 
 impl Drop for CudaSlots {
     fn drop(&mut self) {
+        // Ensure no async CUDA copies/kernels are still touching `uv_scratch` or imported
+        // Vulkan plane arrays before freeing them (e.g. after a Vulkan submit failure).
+        unsafe { dbv_cuda_sync(self.cuda.raw) };
         if self.uv_scratch.ptr != 0 {
             // Safety: allocated on `self.cuda.raw` when `chroma_full == true`.
             unsafe { dbv_cuda_free_uv_scratch(self.cuda.raw, &mut self.uv_scratch) };
@@ -398,8 +402,9 @@ impl CopyDone {
 
 impl Drop for CopyDone {
     fn drop(&mut self) {
-        // Safety: ours; no submission waiting on the semaphore is pending (each was waited for).
+        // Drain any pending CUDA semaphore signal before destroying the handles.
         unsafe {
+            dbv_cuda_sync(self.cuda.raw);
             dbv_cuda_free_semaphore(self.cuda.raw, self.cuda_handle);
             self.device.raw.destroy_semaphore(self.vulkan, None);
         }
@@ -576,7 +581,12 @@ impl NvdecDecoder {
                 .wait_semaphores(&semaphores)
                 .wait_dst_stage_mask(&stages);
             // Safety: a valid submission for any queue; the semaphore has a signal pending.
-            unsafe { self.work.device.submit_and_wait(&submit, self.work.fence)? };
+            // If Vulkan submission/wait fails, drain CUDA synchronously before `unref_frame()`
+            // unmaps the CUVID surface.
+            if let Err(err) = unsafe { self.work.device.submit_and_wait(&submit, self.work.fence) } {
+                unsafe { dbv_cuda_sync(self.cuda.raw) };
+                return Err(err);
+            }
         }
         if let Some((row, sender)) = cx.capture.take(height) {
             let _ = sender.send(read_luma_row(

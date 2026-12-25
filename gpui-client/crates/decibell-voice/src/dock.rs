@@ -118,8 +118,10 @@ pub struct Dock {
     spatial_audio: bool,
     /// Instant-replay stream clipping enabled at the last settings change.
     clips_enabled: bool,
-    /// Whether our own active stream currently has annotations (tracks transitions cleanly).
+    /// Cached annotation booleans so 30-80 Hz laser/stroke ticks never re-render the dock.
     has_own_annotations: bool,
+    ann_active: bool,
+    ann_focused_blocked: bool,
     audio_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
     on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, &mut App)>>,
@@ -144,8 +146,16 @@ impl Dock {
                 let has_own = me > 0
                     && model.live.voice.own_stream.read(cx).is_live()
                     && ann.has_marks(me, std::time::Instant::now());
-                let own_changed = std::mem::replace(&mut this.has_own_annotations, has_own) != has_own;
-                this.focused.is_some() || own_changed
+                let active = ann.active;
+                let focused_blocked = this
+                    .focused
+                    .is_some_and(|uid| ann.is_blocked_by_host(uid));
+                let changed = (this.has_own_annotations, this.ann_active, this.ann_focused_blocked)
+                    != (has_own, active, focused_blocked);
+                this.has_own_annotations = has_own;
+                this.ann_active = active;
+                this.ann_focused_blocked = focused_blocked;
+                changed
             })
             .store_if(&model.live.friends, cx, |this: &mut Self, _, _| this.focused.is_some())
             // The stream-audio button follows "share sound" (and the dock's size with it);
@@ -173,6 +183,8 @@ impl Dock {
             spatial_audio,
             clips_enabled,
             has_own_annotations: actions::annotations::has_own_stream_annotations(cx),
+            ann_active: model.live.voice.annotations.read(cx).active,
+            ann_focused_blocked: false,
             audio_bounds: BoundsCell::new(),
             spatial_bounds: BoundsCell::new(),
             on_hover_cb: None,

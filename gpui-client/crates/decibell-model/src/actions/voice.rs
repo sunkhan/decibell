@@ -364,8 +364,13 @@ async fn stop_stream_engine(key: Option<&VoiceKey>) {
 /// core re-points the senders and re-announces; capture and the encoder keep running.
 /// On failure the stream ends.
 pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: ChannelId, cx: &mut AsyncApp) {
-    let (live, settings) = cx.update(|cx| {
-        (model.live.voice.own_stream.read(cx).live().cloned(), StreamSettings::of(model.settings.read(cx).get()))
+    let (live, settings, blocked_annotators) = cx.update(|cx| {
+        let s = model.settings.read(cx).get();
+        (
+            model.live.voice.own_stream.read(cx).live().cloned(),
+            StreamSettings::of(s),
+            s.annotation_blocked_uids.clone(),
+        )
     });
     let Some(live) = live else {
         cx.update(|cx| model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx)));
@@ -383,6 +388,7 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
         // The enforcement it was announced with at the start (Auto: none), not the codec
         // it encodes in: a carry must not lock an Auto stream.
         enforced_codec: live.enforced.wire(),
+        blocked_annotators: Some(blocked_annotators),
     }))
     .await;
     match moved {
@@ -1550,6 +1556,7 @@ fn launch_screen_share(
         takeover_friends_only: Some(model.settings.read(cx).get().remote_control_friends_only),
         annotations_enabled: Some(model.settings.read(cx).get().allow_stream_annotations),
         annotations_friends_only: Some(model.settings.read(cx).get().stream_annotations_friends_only),
+        blocked_annotators: Some(model.settings.read(cx).get().annotation_blocked_uids.clone()),
         auto_bitrate: Some(st.auto_bitrate),
     };
     let fps = st.fps;
@@ -1578,6 +1585,8 @@ fn launch_screen_share(
                 model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Live(live.clone()), cx));
                 let me = model.auth.read(cx).uid;
                 if me > 0 {
+                    let focused = model.live.voice.watching.read(cx).focused;
+                    model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(me, focused, cx));
                     model.live.voice.watching.update(cx, |w, cx| w.add(me, cx));
                 }
                 super::calls::announce_stream_start(&model, &live, cx);

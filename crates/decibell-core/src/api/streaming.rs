@@ -78,6 +78,9 @@ pub struct StartScreenShareArgs {
     pub annotations_enabled: Option<bool>,
     /// When true, only accepted friends may annotate this stream. Absent = false.
     pub annotations_friends_only: Option<bool>,
+    /// Optional in-memory list of globally blocked annotator UIDs (avoids reading
+    /// config from disk when starting/moving a stream). Absent = fall back to disk.
+    pub blocked_annotators: Option<Vec<i64>>,
     /// Auto bitrate mode: when true (default when absent), uses the perceptual
     /// sweet-spot ceiling for `(resolution, fps, codec)` and enables AIMD
     /// adaptive congestion control underneath it. When false (Manual mode),
@@ -119,6 +122,13 @@ fn initial_blocked_annotators() -> Vec<i64> {
         .unwrap_or_default()
 }
 
+fn resolve_blocked_annotators(passed: Option<&[i64]>) -> Vec<i64> {
+    match passed {
+        Some(uids) => uids.iter().copied().filter(|&u| u > 0).take(256).collect(),
+        None => initial_blocked_annotators(),
+    }
+}
+
 /// The StartStreamReq announcing this stream, with the size it encodes at
 /// and the codec it is encoded in.
 fn start_stream_packet(
@@ -148,7 +158,7 @@ fn start_stream_packet(
             takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
             annotations_enabled,
             annotations_friends_only,
-            blocked_annotators: initial_blocked_annotators(),
+            blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
         }),
         None,
     )
@@ -594,14 +604,12 @@ async fn discard_session_engines(session_id: u64) {
         let state_arc = state::shared();
         let mut s = state_arc.lock().await;
         if s.video_engine.as_ref().map(|v| v.session_id()) == Some(session_id) {
+            crate::media::clip::recorder().stop_own_stream();
             (s.video_engine.take(), s.audio_stream_engine.take())
         } else {
             (None, None)
         }
     };
-    if video.is_some() {
-        crate::media::clip::recorder().stop_own_stream();
-    }
     if video.is_some() || audio.is_some() {
         // Detached: the error goes back to the renderer now, not after the
         // (bounded) thread joins.
@@ -754,10 +762,7 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
         // A wedged capture / encoder join would otherwise hang silently on a
         // blocking thread (and the next capture session may never get frames),
         // so time the teardown and shout if it overruns.
-        if video.is_some() {
-        crate::media::clip::recorder().stop_own_stream();
-    }
-    if video.is_some() || audio.is_some() {
+        if video.is_some() || audio.is_some() {
             let handle = crate::rt::spawn_blocking(move || {
                 let t0 = std::time::Instant::now();
                 drop(video);
@@ -790,6 +795,8 @@ pub struct MoveStreamToChannelArgs {
     pub share_audio: bool,
     pub initial_codec: u8,
     pub enforced_codec: u8,
+    /// Optional in-memory list of globally blocked annotator UIDs (avoids disk read).
+    pub blocked_annotators: Option<Vec<i64>>,
 }
 
 /// Carry an already-running stream into a new voice channel WITHOUT restarting
@@ -802,6 +809,7 @@ pub struct MoveStreamToChannelArgs {
 /// stop+start.
 pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(), CoreError> {
     crate::rt::run(async move {
+        let blocked_annotators = resolve_blocked_annotators(args.blocked_annotators.as_deref());
         let state_arc = state::shared();
         let send = {
             let mut s = state_arc.lock().await;
@@ -869,7 +877,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
                             annotations_enabled,
                             annotations_friends_only,
-                            blocked_annotators: initial_blocked_annotators(),
+                            blocked_annotators,
                         }),
                         None,
                     );
@@ -933,6 +941,7 @@ pub fn send_video_frame(
     // renderer's WebCodecs encoder (native start failed, or the
     // `decibell.win_native_encode` opt-out); its native pipeline never
     // calls this.
+    crate::media::clip::recorder().record_own_video(codec, keyframe, 0, 0, data, description);
     let _ = video_pipeline::submit_renderer_frame(codec, keyframe, || {
         // For HEVC/AV1 keyframes with a description, prepend the magic-tag
         // length-prefix so receivers strip it back out and surface the

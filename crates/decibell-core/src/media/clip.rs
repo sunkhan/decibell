@@ -52,6 +52,8 @@ static ALLOW_MY_VOICE: AtomicBool = AtomicBool::new(true);
 static CLIP_EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Monotonic clip ID counter.
 static NEXT_CLIP_ID: AtomicU64 = AtomicU64::new(1);
+/// Monotonic counter for unique temporary MP4 / WAV filenames across concurrent operations.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn now_us() -> i64 {
     CLIP_EPOCH.get_or_init(Instant::now).elapsed().as_micros() as i64
@@ -176,6 +178,10 @@ struct BufferedOpusPacket {
     pts_us: i64,
     seq: Option<u16>,
     stereo: bool,
+    /// True when one or more `FLAG_SILENCE` packets (VAD fade-out tails / keepalives)
+    /// were observed before this packet, marking a deliberate talkspurt boundary so the
+    /// offline mixer resets the decoder instead of running PLC/FEC across silence.
+    talkspurt_break: bool,
     opus: Vec<u8>,
 }
 
@@ -288,6 +294,7 @@ impl StreamBuffer {
             pts_us,
             seq,
             stereo: true,
+            talkspurt_break: false,
             opus: opus.to_vec(),
         });
         let cutoff = self
@@ -368,6 +375,7 @@ impl StreamBuffer {
 struct VoicePeerBuffer {
     opted_out: bool,
     is_self: bool,
+    silence_seen: bool,
     last_seen_us: i64,
     packets: VecDeque<BufferedOpusPacket>,
 }
@@ -429,6 +437,9 @@ pub struct ClipRecorder {
     focused_stream: Mutex<Option<StreamBuffer>>,
     voice_peers: Mutex<HashMap<i64, VoicePeerBuffer>>,
     recent_clips: Mutex<VecDeque<RecentClipData>>,
+    /// Serializes `export_edited_clip` read → write → rename → `recent_clips` updates so
+    /// overlapping in-place overwrites on the same clip can never clobber each other.
+    export_lock: Mutex<()>,
 }
 
 static RECORDER: OnceLock<ClipRecorder> = OnceLock::new();
@@ -469,6 +480,7 @@ impl ClipRecorder {
             focused_stream: Mutex::new(None),
             voice_peers: Mutex::new(HashMap::new()),
             recent_clips: Mutex::new(VecDeque::new()),
+            export_lock: Mutex::new(()),
         }
     }
 
@@ -506,32 +518,41 @@ impl ClipRecorder {
             changed
         };
         if !settings.enabled {
-            self.active_streams.store(0, Ordering::Relaxed);
-            self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-            self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-            *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.focused_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            {
+                let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+                *own = None;
+                self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+                self.set_active_bit(ACTIVE_BIT_OWN, false);
+            }
+            {
+                let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                *focused = None;
+                self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+                self.set_active_bit(ACTIVE_BIT_FOCUSED, false);
+            }
             self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         } else if !was_enabled {
             // Re-enabled while already streaming or watching: re-arm active stream buffers.
             if self.own_stream_live.load(Ordering::Acquire) {
                 let uid = self.own_uid.load(Ordering::Relaxed);
                 let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
-                if own.is_none() {
-                    *own = Some(StreamBuffer::new(
-                        uid.to_string(),
-                        uid,
-                        "Your Stream".into(),
-                        16,
-                        16,
-                    ));
+                if is_enabled() && self.own_stream_live.load(Ordering::Acquire) {
+                    if own.is_none() {
+                        *own = Some(StreamBuffer::new(
+                            uid.to_string(),
+                            uid,
+                            "Your Stream".into(),
+                            16,
+                            16,
+                        ));
+                    }
+                    self.set_active_bit(ACTIVE_BIT_OWN, true);
                 }
-                self.set_active_bit(ACTIVE_BIT_OWN, true);
             }
             let meta = self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some((k, suid, label, w, h)) = meta {
-                if self.focused_key.load().as_deref() == Some(k.as_str()) {
-                    let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                if is_enabled() && self.focused_key.load().as_deref() == Some(k.as_str()) {
                     if focused.is_none() {
                         *focused = Some(StreamBuffer::new(k, suid, label, w.max(16), h.max(16)));
                     }
@@ -569,6 +590,9 @@ impl ClipRecorder {
             return;
         }
         let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_enabled() || !self.own_stream_live.load(Ordering::Acquire) {
+            return;
+        }
         match own.as_mut() {
             Some(buf) if buf.streamer_uid == streamer_uid => {
                 // Preserve any Frame #0 IDR already buffered if the encoder started just
@@ -595,9 +619,12 @@ impl ClipRecorder {
     /// Notify that our own screen share stopped; frees the own-stream ring buffer immediately.
     pub fn stop_own_stream(&self) {
         self.own_stream_live.store(false, Ordering::Release);
-        self.set_active_bit(ACTIVE_BIT_OWN, false);
-        self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-        *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+            *own = None;
+            self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            self.set_active_bit(ACTIVE_BIT_OWN, false);
+        }
         if self.active_streams.load(Ordering::Relaxed) == 0 {
             self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -626,6 +653,9 @@ impl ClipRecorder {
             if let Some(key) = stream_key {
                 if is_enabled() {
                     let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+                    if !is_enabled() || self.focused_key.load().as_deref() != Some(key.as_str()) {
+                        return;
+                    }
                     match focused.as_mut() {
                         Some(buf) => {
                             if !source_label.is_empty() {
@@ -652,17 +682,19 @@ impl ClipRecorder {
             return;
         }
         self.focused_key.store(Arc::new(stream_key.clone()));
-        let active = is_enabled() && stream_key.is_some();
-        self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
         {
             let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+            let active = is_enabled()
+                && stream_key.is_some()
+                && self.focused_key.load().as_deref() == stream_key.as_deref();
             *focused = if active {
                 stream_key.map(|k| StreamBuffer::new(k, streamer_uid, source_label, width.max(16), height.max(16)))
             } else {
                 None
             };
+            self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            self.set_active_bit(ACTIVE_BIT_FOCUSED, active);
         }
-        self.set_active_bit(ACTIVE_BIT_FOCUSED, active);
         if self.active_streams.load(Ordering::Relaxed) == 0 {
             self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -673,11 +705,18 @@ impl ClipRecorder {
         self.own_stream_live.store(false, Ordering::Release);
         self.focused_key.store(Arc::new(None));
         *self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.active_streams.store(0, Ordering::Relaxed);
-        self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-        self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-        *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.focused_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+            *own = None;
+            self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            self.set_active_bit(ACTIVE_BIT_OWN, false);
+        }
+        {
+            let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+            *focused = None;
+            self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            self.set_active_bit(ACTIVE_BIT_FOCUSED, false);
+        }
         self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
@@ -686,15 +725,19 @@ impl ClipRecorder {
     pub fn clear_channel_switch(&self, keep_own_stream: bool) {
         self.focused_key.store(Arc::new(None));
         *self.focused_meta.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.set_active_bit(ACTIVE_BIT_FOCUSED, false);
-        self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
         if !keep_own_stream {
             self.own_stream_live.store(false, Ordering::Release);
-            self.set_active_bit(ACTIVE_BIT_OWN, false);
+            let mut own = self.own_stream.lock().unwrap_or_else(|e| e.into_inner());
+            *own = None;
             self.own_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
-            *self.own_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.set_active_bit(ACTIVE_BIT_OWN, false);
         }
-        *self.focused_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut focused = self.focused_stream.lock().unwrap_or_else(|e| e.into_inner());
+            *focused = None;
+            self.focused_oldest_pts_us.store(i64::MAX, Ordering::Relaxed);
+            self.set_active_bit(ACTIVE_BIT_FOCUSED, false);
+        }
         self.voice_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
@@ -815,6 +858,7 @@ impl ClipRecorder {
         let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
             opted_out: false,
             is_self: true,
+            silence_seen: false,
             last_seen_us: pts,
             packets: VecDeque::new(),
         });
@@ -825,6 +869,7 @@ impl ClipRecorder {
             pts_us: pts,
             seq: Some(sequence),
             stereo,
+            talkspurt_break: false,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -857,18 +902,23 @@ impl ClipRecorder {
             let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
                 opted_out: true,
                 is_self: false,
+                silence_seen: true,
                 last_seen_us: pts,
                 packets: VecDeque::new(),
             });
             peer.opted_out = true;
+            peer.silence_seen = true;
             peer.last_seen_us = pts;
             peer.packets.clear();
             return;
         }
         if is_silence || opus.is_empty() {
             // If they previously opted out and now send a packet without FLAG_NO_CLIP, clear opt-out.
+            // Also record that silence/tail frames were dropped so the next voiced packet starts
+            // a clean talkspurt rather than falsely triggering Opus PLC/FEC.
             if let Some(peer) = peers.get_mut(&uid) {
                 peer.opted_out = false;
+                peer.silence_seen = true;
                 peer.last_seen_us = pts;
             }
             return;
@@ -876,15 +926,18 @@ impl ClipRecorder {
         let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
             opted_out: false,
             is_self: false,
+            silence_seen: false,
             last_seen_us: pts,
             packets: VecDeque::new(),
         });
         peer.opted_out = false;
         peer.last_seen_us = pts;
+        let talkspurt_break = std::mem::take(&mut peer.silence_seen);
         peer.packets.push_back(BufferedOpusPacket {
             pts_us: pts,
             seq: Some(sequence),
             stereo,
+            talkspurt_break,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -925,12 +978,6 @@ impl ClipRecorder {
             .map_err(|e| format!("Could not create clips folder {}: {e}", clips_dir.display()))?;
 
         let filename = make_clip_filename(&snapshot.source_label);
-        let path = unique_file_path(&clips_dir, &filename);
-        let final_filename = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(filename);
-
         let muted = HashSet::new();
         let audio_tracks = build_audio_tracks(
             snapshot.duration_us,
@@ -942,14 +989,35 @@ impl ClipRecorder {
             snapshot.settings.export_tracks,
         )?;
 
-        let file_size_bytes = mp4_mux::write_mp4(
-            &path,
+        // Write to a unique sibling `.tmp` first so concurrent `save_clip` calls never
+        // collide on the same destination filename and failed writes never leave truncated MP4s.
+        let temp_seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = clips_dir.join(format!(".clip.{}.{temp_seq}.mp4.tmp", std::process::id()));
+        let file_size_bytes = match mp4_mux::write_mp4(
+            &tmp_path,
             snapshot.codec,
             snapshot.width,
             snapshot.height,
             &snapshot.frames,
             &audio_tracks,
-        )?;
+        ) {
+            Ok(sz) => sz,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        let path = {
+            let _publish_guard = self.export_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let final_path = unique_file_path(&clips_dir, &filename);
+            replace_file_with_retry(&tmp_path, &final_path)?;
+            final_path
+        };
+        let final_filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(filename);
 
         let clip_id = NEXT_CLIP_ID.fetch_add(1, Ordering::Relaxed);
         let info = SavedClipInfo {
@@ -1002,6 +1070,7 @@ impl ClipRecorder {
     /// Trim and/or re-mix audio for a recently saved clip (streaming video losslessly from the
     /// saved MP4 on disk and mixing only the unmuted speakers from the cached Opus tracks).
     pub fn export_edited_clip(&self, req: &ExportEditedClipRequest) -> Result<ExportEditedClipResult, String> {
+        let _export_guard = self.export_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (source_path, source_filename, stream_audio, voice_by_uid) = {
             let recent_list = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
             let recent = recent_list
@@ -1031,6 +1100,7 @@ impl ClipRecorder {
                     pts_us: p.pts_us - actual_start,
                     seq: p.seq,
                     stereo: p.stereo,
+                    talkspurt_break: p.talkspurt_break,
                     opus: p.opus.clone(),
                 })
                 .collect()
@@ -1089,9 +1159,18 @@ impl ClipRecorder {
             unique_file_path(&parent, &format!("{stem}_trimmed.mp4"))
         };
 
-        // Atomic streaming write via sibling `.tmp` so overwriting `source_path` never corrupts
-        // the file we are reading from and uses ~256 KiB instead of buffering the whole video.
-        let tmp_path = dest_path.with_extension("mp4.tmp");
+        // Atomic streaming write via unique sibling `.tmp` so overwriting `source_path` never
+        // corrupts the file we are reading from or collides with concurrent exports, and uses
+        // ~256 KiB instead of buffering the whole video.
+        let temp_seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = dest_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".into());
+        let tmp_path = dest_path.with_file_name(format!(
+            ".{stem}.{}.{temp_seq}.mp4.tmp",
+            std::process::id()
+        ));
         let file_size_bytes = match mp4_mux::write_trimmed_mp4(&source_path, &tmp_path, &trimmed, &audio_tracks) {
             Ok(sz) => sz,
             Err(e) => {
@@ -1182,7 +1261,7 @@ impl ClipRecorder {
         };
         let muted: HashSet<i64> = muted_speaker_uids.iter().copied().collect();
         let empty_voice = BTreeMap::new();
-        let pcm = mix_timeline_pcm(
+        let f32_mix = mix_timeline_f32(
             duration_us,
             if include_stream_audio { &stream_audio } else { &[] },
             if include_voice { &voice_by_uid } else { &empty_voice },
@@ -1190,8 +1269,9 @@ impl ClipRecorder {
         );
         let dir = std::env::temp_dir().join("decibell-clip-preview");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("preview_{clip_id}_{}.wav", now_us()));
-        write_stereo_wav_16(&path, &pcm)?;
+        let temp_seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("preview_{clip_id}_{}_{temp_seq}.wav", std::process::id()));
+        write_stereo_wav_f32(&path, &f32_mix)?;
         Ok(path)
     }
 
@@ -1263,6 +1343,7 @@ impl ClipRecorder {
                 pts_us: p.pts_us - clip_start_us,
                 seq: p.seq,
                 stereo: true,
+                talkspurt_break: p.talkspurt_break,
                 opus: p.opus.clone(),
             })
             .collect();
@@ -1297,6 +1378,7 @@ impl ClipRecorder {
                     pts_us: p.pts_us - clip_start_us,
                     seq: p.seq,
                     stereo: p.stereo,
+                    talkspurt_break: p.talkspurt_break,
                     opus: p.opus.clone(),
                 })
                 .collect();
@@ -1343,15 +1425,17 @@ impl ClipRecorder {
 /// Never pre-deletes `dest_path`, so the original clip remains intact if replacement fails.
 fn replace_file_with_retry(tmp_path: &Path, dest_path: &Path) -> Result<(), String> {
     let mut last_err = None;
-    for attempt in 0..10u32 {
+    // Retry up to ~2.5 s so Windows audio/demux handle release (`Control::close` settle)
+    // never causes spurious sharing-violation errors on in-place clip overwrites.
+    for attempt in 0..25u32 {
         match std::fs::rename(tmp_path, dest_path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let is_retryable = e.kind() == std::io::ErrorKind::PermissionDenied
                     || matches!(e.raw_os_error(), Some(5 | 32 | 33));
                 last_err = Some(e);
-                if is_retryable && attempt < 9 {
-                    std::thread::sleep(Duration::from_millis(50));
+                if is_retryable && attempt < 24 {
+                    std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
                 break;
@@ -1475,46 +1559,89 @@ fn accumulate_opus_stream(
     let mut prev_seq: Option<u16> = None;
     let mut prev_pts_us: Option<i64> = None;
 
+    let mix_stereo = |out: &mut [f32], pcm: &[i16], samples_per_ch: usize, start: i64| {
+        let skip = if start < 0 { (-start) as usize } else { 0 };
+        let dst_start = start.max(0) as usize;
+        if skip < samples_per_ch && dst_start < total_frames {
+            let copy_frames = (samples_per_ch - skip).min(total_frames - dst_start);
+            for i in 0..copy_frames {
+                let src = (skip + i) * 2;
+                let dst = (dst_start + i) * 2;
+                out[dst] += pcm[src] as f32 / 32768.0;
+                out[dst + 1] += pcm[src + 1] as f32 / 32768.0;
+            }
+        }
+    };
+    let mix_mono = |out: &mut [f32], pcm: &[i16], samples: usize, start: i64| {
+        let skip = if start < 0 { (-start) as usize } else { 0 };
+        let dst_start = start.max(0) as usize;
+        if skip < samples && dst_start < total_frames {
+            let copy_frames = (samples - skip).min(total_frames - dst_start);
+            for i in 0..copy_frames {
+                let v = pcm[skip + i] as f32 / 32768.0;
+                let dst = (dst_start + i) * 2;
+                out[dst] += v;
+                out[dst + 1] += v;
+            }
+        }
+    };
+
     for idx in order {
         let pkt = &packets[idx];
         let wall_offset = (pkt.pts_us * SAMPLE_RATE as i64) / 1_000_000;
-        let mut fec_slot_start: Option<i64> = None;
+        // (start_sample, missing_slots_before_pkt): earlier slots use PLC, last slot uses FEC.
+        let mut recovery_span: Option<(i64, usize)> = None;
+        let mut reset_decoder = false;
         let signed_start = match prev_end_signed {
             None => wall_offset,
-            Some(prev_end) => match (prev_seq, pkt.seq) {
-                (Some(ps), Some(cs)) => {
-                    let seq_diff = cs.wrapping_sub(ps) as i16;
-                    if seq_diff <= 0 && prev_pts_us.is_some_and(|pp| (pkt.pts_us - pp).abs() <= 250_000) {
-                        // Duplicate or late packet already passed.
-                        continue;
-                    } else if seq_diff == 1 && (wall_offset - prev_end).abs() <= CONTIGUOUS_DRIFT_SAMPLES {
-                        prev_end
-                    } else if (2..=4).contains(&seq_diff) {
-                        let predicted = prev_end + (seq_diff as i64 - 1) * OPUS_FRAME_SAMPLES as i64;
-                        if (wall_offset - predicted).abs() <= CONTIGUOUS_DRIFT_SAMPLES {
-                            if seq_diff == 2 {
-                                // Single missing 20 ms packet: recover via Opus in-band LBRR FEC.
-                                fec_slot_start = Some(prev_end);
+            Some(prev_end) => {
+                if pkt.talkspurt_break {
+                    // One or more `FLAG_SILENCE` fade-out/keepalive frames preceded this
+                    // packet: anchor cleanly to wall clock and reset decoder state instead
+                    // of synthesizing PLC/FEC across deliberate silence.
+                    reset_decoder = true;
+                    wall_offset.max(prev_end)
+                } else {
+                    let start = match (prev_seq, pkt.seq) {
+                        (Some(ps), Some(cs)) => {
+                            let seq_diff = cs.wrapping_sub(ps) as i16;
+                            if seq_diff <= 0 && prev_pts_us.is_some_and(|pp| (pkt.pts_us - pp).abs() <= 250_000) {
+                                // Duplicate or late packet already passed.
+                                continue;
+                            } else if seq_diff == 1 && (wall_offset - prev_end).abs() <= CONTIGUOUS_DRIFT_SAMPLES {
+                                prev_end
+                            } else if (2..=4).contains(&seq_diff) {
+                                let missing = (seq_diff - 1) as usize;
+                                let predicted = prev_end + (missing as i64) * OPUS_FRAME_SAMPLES as i64;
+                                if (wall_offset - predicted).abs() <= CONTIGUOUS_DRIFT_SAMPLES {
+                                    recovery_span = Some((prev_end, missing));
+                                    predicted
+                                } else {
+                                    wall_offset.max(prev_end)
+                                }
+                            } else {
+                                wall_offset.max(prev_end)
                             }
-                            predicted
-                        } else {
-                            wall_offset.max(prev_end)
                         }
-                    } else {
-                        wall_offset.max(prev_end)
+                        _ => {
+                            if wall_offset >= prev_end - 1_920 && wall_offset <= prev_end + 2_880 {
+                                prev_end
+                            } else {
+                                wall_offset.max(prev_end)
+                            }
+                        }
+                    };
+                    if recovery_span.is_none() && start > prev_end + CONTIGUOUS_DRIFT_SAMPLES {
+                        reset_decoder = true;
                     }
+                    start
                 }
-                _ => {
-                    if wall_offset >= prev_end - 1_920 && wall_offset <= prev_end + 2_880 {
-                        prev_end
-                    } else {
-                        wall_offset.max(prev_end)
-                    }
-                }
-            },
+            }
         };
 
-        if signed_start >= total_frames as i64 && fec_slot_start.is_none_or(|s| s >= total_frames as i64) {
+        if signed_start >= total_frames as i64
+            && recovery_span.is_none_or(|(s, _)| s >= total_frames as i64)
+        {
             continue;
         }
 
@@ -1526,34 +1653,25 @@ fn accumulate_opus_stream(
                     Err(_) => return,
                 },
             };
-            if let Some(fec_start) = fec_slot_start {
-                if let Ok(samples_per_ch) = dec.decode_fec(&pkt.opus, &mut stereo_pcm) {
-                    let skip = if fec_start < 0 { (-fec_start) as usize } else { 0 };
-                    let dst_start = fec_start.max(0) as usize;
-                    if skip < samples_per_ch && dst_start < total_frames {
-                        let copy_frames = (samples_per_ch - skip).min(total_frames - dst_start);
-                        for i in 0..copy_frames {
-                            let src = (skip + i) * 2;
-                            let dst = (dst_start + i) * 2;
-                            out_stereo[dst] += stereo_pcm[src] as f32 / 32768.0;
-                            out_stereo[dst + 1] += stereo_pcm[src + 1] as f32 / 32768.0;
-                        }
+            if reset_decoder {
+                dec.reset();
+            }
+            if let Some((mut slot_start, missing)) = recovery_span {
+                // PLC for any earlier missing frames in a 2-3 packet burst, then LBRR FEC for
+                // the slot immediately preceding `pkt`.
+                for _ in 0..missing.saturating_sub(1) {
+                    if let Ok(n) = dec.decode(&[], &mut stereo_pcm) {
+                        mix_stereo(out_stereo, &stereo_pcm, n, slot_start);
                     }
+                    slot_start += OPUS_FRAME_SAMPLES as i64;
+                }
+                if let Ok(n) = dec.decode_fec(&pkt.opus, &mut stereo_pcm) {
+                    mix_stereo(out_stereo, &stereo_pcm, n, slot_start);
                 }
             }
             match dec.decode(&pkt.opus, &mut stereo_pcm) {
                 Ok(samples_per_ch) => {
-                    let skip = if signed_start < 0 { (-signed_start) as usize } else { 0 };
-                    let dst_start = signed_start.max(0) as usize;
-                    if skip < samples_per_ch && dst_start < total_frames {
-                        let copy_frames = (samples_per_ch - skip).min(total_frames - dst_start);
-                        for i in 0..copy_frames {
-                            let src = (skip + i) * 2;
-                            let dst = (dst_start + i) * 2;
-                            out_stereo[dst] += stereo_pcm[src] as f32 / 32768.0;
-                            out_stereo[dst + 1] += stereo_pcm[src + 1] as f32 / 32768.0;
-                        }
-                    }
+                    mix_stereo(out_stereo, &stereo_pcm, samples_per_ch, signed_start);
                     samples_per_ch
                 }
                 Err(_) => continue,
@@ -1566,34 +1684,23 @@ fn accumulate_opus_stream(
                     Err(_) => return,
                 },
             };
-            if let Some(fec_start) = fec_slot_start {
-                if let Ok(samples) = dec.decode_fec(&pkt.opus, &mut mono_pcm) {
-                    let skip = if fec_start < 0 { (-fec_start) as usize } else { 0 };
-                    let dst_start = fec_start.max(0) as usize;
-                    if skip < samples && dst_start < total_frames {
-                        let copy_frames = (samples - skip).min(total_frames - dst_start);
-                        for i in 0..copy_frames {
-                            let v = mono_pcm[skip + i] as f32 / 32768.0;
-                            let dst = (dst_start + i) * 2;
-                            out_stereo[dst] += v;
-                            out_stereo[dst + 1] += v;
-                        }
+            if reset_decoder {
+                dec.reset();
+            }
+            if let Some((mut slot_start, missing)) = recovery_span {
+                for _ in 0..missing.saturating_sub(1) {
+                    if let Ok(n) = dec.decode(&[], &mut mono_pcm) {
+                        mix_mono(out_stereo, &mono_pcm, n, slot_start);
                     }
+                    slot_start += OPUS_FRAME_SAMPLES as i64;
+                }
+                if let Ok(n) = dec.decode_fec(&pkt.opus, &mut mono_pcm) {
+                    mix_mono(out_stereo, &mono_pcm, n, slot_start);
                 }
             }
             match dec.decode(&pkt.opus, &mut mono_pcm) {
                 Ok(samples) => {
-                    let skip = if signed_start < 0 { (-signed_start) as usize } else { 0 };
-                    let dst_start = signed_start.max(0) as usize;
-                    if skip < samples && dst_start < total_frames {
-                        let copy_frames = (samples - skip).min(total_frames - dst_start);
-                        for i in 0..copy_frames {
-                            let v = mono_pcm[skip + i] as f32 / 32768.0;
-                            let dst = (dst_start + i) * 2;
-                            out_stereo[dst] += v;
-                            out_stereo[dst + 1] += v;
-                        }
-                    }
+                    mix_mono(out_stereo, &mono_pcm, samples, signed_start);
                     samples
                 }
                 Err(_) => continue,
@@ -1612,18 +1719,17 @@ fn padded_audio_frames(duration_us: u64) -> usize {
     total_frames.div_ceil(OPUS_FRAME_SAMPLES as usize) * OPUS_FRAME_SAMPLES as usize
 }
 
-fn float_to_i16_pcm(acc: &[f32]) -> Vec<i16> {
-    acc.iter()
-        .map(|&s| (soft_limit(s) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
-        .collect()
+#[inline]
+fn f32_to_i16_sample(s: f32) -> i16 {
+    (soft_limit(s) * 32767.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
-fn mix_timeline_pcm(
+fn mix_timeline_f32(
     duration_us: u64,
     stream_audio: &[BufferedOpusPacket],
     voice_by_uid: &BTreeMap<i64, Vec<BufferedOpusPacket>>,
     muted_uids: &HashSet<i64>,
-) -> Vec<i16> {
+) -> Vec<f32> {
     let padded_frames = padded_audio_frames(duration_us);
     let mut acc = vec![0.0f32; padded_frames * 2];
 
@@ -1635,21 +1741,44 @@ fn mix_timeline_pcm(
         accumulate_opus_stream(pkts, &mut acc, padded_frames);
     }
 
-    float_to_i16_pcm(&acc)
+    acc
 }
 
-fn encode_stereo_pcm_to_opus(pcm_interleaved: &[i16]) -> Result<Vec<Vec<u8>>, String> {
+fn encode_stereo_f32_to_opus(acc: &[f32]) -> Result<Vec<Vec<u8>>, String> {
     let encoder = StereoOpusEncoder::new_offline(CLIP_AUDIO_BITRATE_BPS)?;
     let mut out_buf = [0u8; MAX_OPUS_FRAME_SIZE];
-    let mut packets = Vec::with_capacity(pcm_interleaved.len() / STEREO_FRAME_SAMPLES + 1);
-    for chunk in pcm_interleaved.chunks(STEREO_FRAME_SAMPLES) {
-        let len = if chunk.len() == STEREO_FRAME_SAMPLES {
-            encoder.encode(chunk, &mut out_buf)?
-        } else {
-            let mut padded = [0i16; STEREO_FRAME_SAMPLES];
-            padded[..chunk.len()].copy_from_slice(chunk);
-            encoder.encode(&padded, &mut out_buf)?
-        };
+    let mut frame_i16 = [0i16; STEREO_FRAME_SAMPLES];
+    let mut packets = Vec::with_capacity(acc.len() / STEREO_FRAME_SAMPLES + 1);
+    for chunk in acc.chunks(STEREO_FRAME_SAMPLES) {
+        for (dst, &s) in frame_i16.iter_mut().zip(chunk.iter()) {
+            *dst = f32_to_i16_sample(s);
+        }
+        if chunk.len() < STEREO_FRAME_SAMPLES {
+            frame_i16[chunk.len()..].fill(0);
+        }
+        let len = encoder.encode(&frame_i16, &mut out_buf)?;
+        packets.push(out_buf[..len].to_vec());
+    }
+    Ok(packets)
+}
+
+fn encode_stereo_f32_sum_to_opus(a: &[f32], b: &[f32]) -> Result<Vec<Vec<u8>>, String> {
+    let encoder = StereoOpusEncoder::new_offline(CLIP_AUDIO_BITRATE_BPS)?;
+    let mut out_buf = [0u8; MAX_OPUS_FRAME_SIZE];
+    let mut frame_i16 = [0i16; STEREO_FRAME_SAMPLES];
+    let total = a.len().min(b.len());
+    let mut packets = Vec::with_capacity(total / STEREO_FRAME_SAMPLES + 1);
+    for (ca, cb) in a[..total]
+        .chunks(STEREO_FRAME_SAMPLES)
+        .zip(b[..total].chunks(STEREO_FRAME_SAMPLES))
+    {
+        for ((dst, &sa), &sb) in frame_i16.iter_mut().zip(ca.iter()).zip(cb.iter()) {
+            *dst = f32_to_i16_sample(sa + sb);
+        }
+        if ca.len() < STEREO_FRAME_SAMPLES {
+            frame_i16[ca.len()..].fill(0);
+        }
+        let len = encoder.encode(&frame_i16, &mut out_buf)?;
         packets.push(out_buf[..len].to_vec());
     }
     Ok(packets)
@@ -1680,8 +1809,8 @@ fn build_audio_tracks(
     match layout {
         ClipExportTracks::Single => {
             let voice_map = if has_voice { voice_by_uid } else { &empty_voice };
-            let pcm = mix_timeline_pcm(duration_us, stream_slice, voice_map, muted_uids);
-            let packets = encode_stereo_pcm_to_opus(&pcm)?;
+            let acc = mix_timeline_f32(duration_us, stream_slice, voice_map, muted_uids);
+            let packets = encode_stereo_f32_to_opus(&acc)?;
             tracks.push(OpusAudioTrack {
                 name: "Mixed Audio".into(),
                 packets,
@@ -1689,23 +1818,23 @@ fn build_audio_tracks(
         }
         ClipExportTracks::Dual => {
             if has_stream {
-                let pcm = mix_timeline_pcm(duration_us, stream_slice, &empty_voice, muted_uids);
+                let acc = mix_timeline_f32(duration_us, stream_slice, &empty_voice, muted_uids);
                 tracks.push(OpusAudioTrack {
                     name: "Stream Audio".into(),
-                    packets: encode_stereo_pcm_to_opus(&pcm)?,
+                    packets: encode_stereo_f32_to_opus(&acc)?,
                 });
             }
             if has_voice {
-                let pcm = mix_timeline_pcm(duration_us, &[], voice_by_uid, muted_uids);
+                let acc = mix_timeline_f32(duration_us, &[], voice_by_uid, muted_uids);
                 tracks.push(OpusAudioTrack {
                     name: "Voice Chat".into(),
-                    packets: encode_stereo_pcm_to_opus(&pcm)?,
+                    packets: encode_stereo_f32_to_opus(&acc)?,
                 });
             }
         }
         ClipExportTracks::Triple => {
-            // Decode stream and voice at most once each; sum float buffers for Track 1 Mixed
-            // instead of decoding every Opus packet twice.
+            // Decode stream and voice at most once each; stream-convert f32 -> i16 per 20 ms
+            // frame directly into stack buffers (zero full-clip Vec<i16> allocations).
             let padded_frames = padded_audio_frames(duration_us);
             let stream_f32 = if has_stream {
                 let mut buf = vec![0.0f32; padded_frames * 2];
@@ -1728,34 +1857,22 @@ fn build_audio_tracks(
 
             match (stream_f32, voice_f32) {
                 (Some(s_buf), Some(v_buf)) => {
-                    let mixed_pcm: Vec<i16> = s_buf
-                        .iter()
-                        .zip(v_buf.iter())
-                        .map(|(&s, &v)| (soft_limit(s + v) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
-                        .collect();
                     tracks.push(OpusAudioTrack {
                         name: "Mixed Audio".into(),
-                        packets: encode_stereo_pcm_to_opus(&mixed_pcm)?,
+                        packets: encode_stereo_f32_sum_to_opus(&s_buf, &v_buf)?,
                     });
-                    drop(mixed_pcm);
-                    let stream_pcm = float_to_i16_pcm(&s_buf);
-                    drop(s_buf);
                     tracks.push(OpusAudioTrack {
                         name: "Stream Audio".into(),
-                        packets: encode_stereo_pcm_to_opus(&stream_pcm)?,
+                        packets: encode_stereo_f32_to_opus(&s_buf)?,
                     });
-                    drop(stream_pcm);
-                    let voice_pcm = float_to_i16_pcm(&v_buf);
-                    drop(v_buf);
+                    drop(s_buf);
                     tracks.push(OpusAudioTrack {
                         name: "Voice Chat".into(),
-                        packets: encode_stereo_pcm_to_opus(&voice_pcm)?,
+                        packets: encode_stereo_f32_to_opus(&v_buf)?,
                     });
                 }
                 (Some(s_buf), None) => {
-                    let pcm = float_to_i16_pcm(&s_buf);
-                    drop(s_buf);
-                    let encoded = encode_stereo_pcm_to_opus(&pcm)?;
+                    let encoded = encode_stereo_f32_to_opus(&s_buf)?;
                     tracks.push(OpusAudioTrack {
                         name: "Mixed Audio".into(),
                         packets: encoded.clone(),
@@ -1766,9 +1883,7 @@ fn build_audio_tracks(
                     });
                 }
                 (None, Some(v_buf)) => {
-                    let pcm = float_to_i16_pcm(&v_buf);
-                    drop(v_buf);
-                    let encoded = encode_stereo_pcm_to_opus(&pcm)?;
+                    let encoded = encode_stereo_f32_to_opus(&v_buf)?;
                     tracks.push(OpusAudioTrack {
                         name: "Mixed Audio".into(),
                         packets: encoded.clone(),
@@ -1785,9 +1900,9 @@ fn build_audio_tracks(
     Ok(tracks)
 }
 
-fn write_stereo_wav_16(path: &Path, pcm: &[i16]) -> Result<(), String> {
+fn write_stereo_wav_f32(path: &Path, acc: &[f32]) -> Result<(), String> {
     use std::io::Write;
-    let data_bytes = (pcm.len() * 2) as u32;
+    let data_bytes = (acc.len() * 2) as u32;
     let mut f = std::fs::File::create(path).map_err(|e| format!("create preview wav: {e}"))?;
     let mut w = std::io::BufWriter::with_capacity(64 * 1024, &mut f);
     w.write_all(b"RIFF").map_err(|e| e.to_string())?;
@@ -1804,9 +1919,9 @@ fn write_stereo_wav_16(path: &Path, pcm: &[i16]) -> Result<(), String> {
     w.write_all(b"data").map_err(|e| e.to_string())?;
     w.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
     let mut chunk_bytes = [0u8; 4096];
-    for samples in pcm.chunks(2048) {
+    for samples in acc.chunks(2048) {
         for (i, &s) in samples.iter().enumerate() {
-            let le = s.to_le_bytes();
+            let le = f32_to_i16_sample(s).to_le_bytes();
             chunk_bytes[i * 2] = le[0];
             chunk_bytes[i * 2 + 1] = le[1];
         }
@@ -2039,6 +2154,7 @@ mod tests {
                 let peer = peers.entry(uid).or_insert_with(|| VoicePeerBuffer {
                     opted_out: false,
                     is_self: false,
+                    silence_seen: false,
                     last_seen_us: 520_000,
                     packets: VecDeque::new(),
                 });
@@ -2046,12 +2162,14 @@ mod tests {
                     pts_us: 500_000,
                     seq: Some(1),
                     stereo: false,
+                    talkspurt_break: false,
                     opus: pkt.to_vec(),
                 });
                 peer.packets.push_back(BufferedOpusPacket {
                     pts_us: 520_000,
                     seq: Some(2),
                     stereo: false,
+                    talkspurt_break: false,
                     opus: pkt.to_vec(),
                 });
             }
@@ -2153,11 +2271,11 @@ mod tests {
         // followed by out-of-order seq 13 arriving before seq 12, then a 300 ms silence pause
         // before seq 14 at pts_us = 480_000.
         let packets = vec![
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, opus: pkt },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, talkspurt_break: false, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, talkspurt_break: false, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, talkspurt_break: false, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, talkspurt_break: false, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, talkspurt_break: true, opus: pkt },
         ];
         let total_frames = 48_000; // 1.0 s
         let mut out = vec![0.0f32; total_frames * 2];

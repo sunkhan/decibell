@@ -712,6 +712,7 @@ impl ReliableSender {
             }
             if !got && !self.unacked.is_empty() {
                 self.maybe_keepalive();
+                self.maybe_zero_window_probe();
                 let wait = self.time_until_next_timer().unwrap_or(MAX_WAIT_SLICE);
                 wait_socket(&self.sock, self.waiter.as_ref(), wait);
             }
@@ -805,24 +806,35 @@ impl ReliableSender {
         let pto = self.current_pto();
         let loss_delay = self.loss_delay();
         let highest_acked_tx = self.top3_acked_tx[0];
+        let rack_armed = self.highest_sacked_seq.is_some();
+        let zero_win = self.rwnd_pkts == 0;
         let mut earliest: Option<Duration> = None;
 
         for info in self.unacked.values() {
             if !info.sacked && !info.lost {
                 let elapsed = now.duration_since(info.sent_at);
-                let pto_rem = pto.saturating_sub(elapsed);
-                let rem = if highest_acked_tx > info.tx_num {
-                    pto_rem.min(loss_delay.saturating_sub(elapsed))
+                // Match `check_timeouts()`'s exact predicates: RACK only runs when
+                // `highest_sacked_seq.is_some()`, and PTO is skipped while zero-windowed.
+                let rack_rem = (rack_armed && highest_acked_tx > info.tx_num)
+                    .then(|| loss_delay.saturating_sub(elapsed));
+                let rem = if zero_win {
+                    rack_rem
                 } else {
-                    pto_rem
+                    let pto_rem = pto.saturating_sub(elapsed);
+                    Some(match rack_rem {
+                        Some(r) => pto_rem.min(r),
+                        None => pto_rem,
+                    })
                 };
-                earliest = Some(earliest.map_or(rem, |e| e.min(rem)));
-                if rem.is_zero() {
-                    break;
+                if let Some(r) = rem {
+                    earliest = Some(earliest.map_or(r, |e| e.min(r)));
+                    if r.is_zero() {
+                        break;
+                    }
                 }
             }
         }
-        if self.rwnd_pkts == 0 {
+        if zero_win {
             let zwp_rem = ZERO_WINDOW_PROBE_INTERVAL.saturating_sub(self.last_zwp.elapsed());
             earliest = Some(earliest.map_or(zwp_rem, |e| e.min(zwp_rem)));
         }
@@ -952,12 +964,12 @@ impl ReliableSender {
         let mut rx_buf = std::mem::take(&mut self.recv_buf);
         let res = (|| -> Result<(), TransportError> {
             for _ in 0..128 {
-                match self.sock.recv(&mut rx_buf) {
-                    Ok(n) if n > 0 => {
+                match self.sock.recv_in_place(&mut rx_buf) {
+                    Ok(range) if !range.is_empty() => {
                         got_any = true;
                         self.recv_errors.ok();
                         self.last_rx = Instant::now();
-                        self.handle_packet(&rx_buf[..n])?;
+                        self.handle_packet(&rx_buf[range])?;
                     }
                     Ok(_) => break,
                     Err(e) if udp_recv::is_idle(&e) => {
@@ -1277,6 +1289,8 @@ pub struct ReliableReceiver {
     next_expected: u64,
     fin_seq: Option<u64>,
     reorder: BTreeMap<u64, (u8, Vec<u8>)>,
+    /// Recycled buffers for out-of-order packets (avoids per-packet alloc/free churn on lossy WANs).
+    free_ooo: Vec<Vec<u8>>,
     ready_bytes: VecDeque<u8>,
     packets_since_ack: u32,
     ooo_since_ack: u32,
@@ -1309,6 +1323,7 @@ impl ReliableReceiver {
             next_expected: 0,
             fin_seq: None,
             reorder: BTreeMap::new(),
+            free_ooo: Vec::with_capacity(64),
             ready_bytes: VecDeque::with_capacity(READY_BYTES_CAP),
             packets_since_ack: 0,
             ooo_since_ack: 0,
@@ -1331,6 +1346,22 @@ impl ReliableReceiver {
     }
 
     pub fn send_keepalive_if_due(&mut self) {
+        self.maybe_keepalive();
+    }
+
+    /// Pump a few non-blocking socket reads (so `MediaSocket` reflects the sender's PINGs)
+    /// and emit our own keepalive if due while the receiver is waiting on slow disk flush/rename.
+    pub fn pump_keepalives_nonblocking(&mut self) {
+        let mut rx_buf = std::mem::take(&mut self.recv_buf);
+        for _ in 0..8 {
+            match self.sock.recv_in_place(&mut rx_buf) {
+                Ok(range) if !range.is_empty() => {
+                    self.last_rx = Instant::now();
+                }
+                _ => break,
+            }
+        }
+        self.recv_buf = rx_buf;
         self.maybe_keepalive();
     }
 
@@ -1369,12 +1400,13 @@ impl ReliableReceiver {
         let mut need_ack = false;
         let res = (|| -> Result<(), TransportError> {
             for _ in 0..32 {
-                match self.sock.recv(&mut rx_buf) {
-                    Ok(n) if n > 0 => {
+                match self.sock.recv_in_place(&mut rx_buf) {
+                    Ok(range) if !range.is_empty() => {
                         self.recv_errors.ok();
                         self.last_rx = Instant::now();
-                        if rx_buf[0] == PKT_CTRL {
-                            if let Some(ctrl) = decode_ctrl(&rx_buf[..n]) {
+                        let pkt = &rx_buf[range];
+                        if pkt[0] == PKT_CTRL {
+                            if let Some(ctrl) = decode_ctrl(pkt) {
                                 if ctrl.kind == CTRL_PAUSE {
                                     return Err(TransportError::PausedByPeer);
                                 }
@@ -1521,9 +1553,13 @@ impl ReliableReceiver {
                     }
                     self.next_expected += 1;
                     let mut filled_gap = false;
-                    while let Some((f, p)) = self.reorder.remove(&self.next_expected) {
+                    while let Some((f, mut p)) = self.reorder.remove(&self.next_expected) {
                         filled_gap = true;
-                        self.ready_bytes.extend(p);
+                        self.ready_bytes.extend(&p);
+                        if self.free_ooo.len() < 256 {
+                            p.clear();
+                            self.free_ooo.push(p);
+                        }
                         if (f & FLAG_FIN) != 0 {
                             self.fin_seq = Some(self.next_expected);
                         }
@@ -1536,7 +1572,15 @@ impl ReliableReceiver {
                 } else if (seq - self.next_expected) <= REORDER_CAP as u64
                     && self.reorder.len() < REORDER_CAP
                 {
-                    self.reorder.entry(seq).or_insert_with(|| (flags, payload.to_vec()));
+                    if let std::collections::btree_map::Entry::Vacant(v) = self.reorder.entry(seq) {
+                        let mut buf = self
+                            .free_ooo
+                            .pop()
+                            .unwrap_or_else(|| Vec::with_capacity(SEND_CHUNK_SIZE));
+                        buf.clear();
+                        buf.extend_from_slice(payload);
+                        v.insert((flags, buf));
+                    }
                     self.ooo_since_ack += 1;
                 }
             }
@@ -1565,12 +1609,12 @@ impl ReliableReceiver {
                 if self.ready_bytes.len() >= READY_BYTES_CAP {
                     break;
                 }
-                match self.sock.recv(&mut rx_buf) {
-                    Ok(n) if n > 0 => {
+                match self.sock.recv_in_place(&mut rx_buf) {
+                    Ok(range) if !range.is_empty() => {
                         got_any = true;
                         self.recv_errors.ok();
                         self.last_rx = Instant::now();
-                        let immediate = self.process_incoming_packet(&rx_buf[..n])?;
+                        let immediate = self.process_incoming_packet(&rx_buf[range])?;
                         // Send ACKs continuously inside the drain loop so the sender's
                         // ACK clock and SACK loss detector stay smooth rather than
                         // getting compressed into 1 ACK per 128 packets.

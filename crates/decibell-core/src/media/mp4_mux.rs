@@ -167,11 +167,15 @@ pub fn write_mp4(
     }
 
     let config_payload = extract_codec_config(codec, slice)?;
+    let prefer_lp = codec == ClipVideoCodec::Hevc
+        && slice
+            .iter()
+            .any(|f| f.description.as_deref().is_some_and(is_iso_hvcc));
     let durations = compute_video_durations_ticks(slice);
     let mut sizes = Vec::with_capacity(slice.len());
     let mut is_key = Vec::with_capacity(slice.len());
     for frame in slice {
-        let sz = formatted_frame_len(codec, &frame.data);
+        let sz = formatted_frame_len(codec, &frame.data, prefer_lp);
         sizes.push(sz.min(u32::MAX as usize) as u32);
         is_key.push(frame.is_keyframe);
     }
@@ -190,7 +194,7 @@ pub fn write_mp4(
 
     write_mp4_with_video_writer(dest, &meta, audio_tracks, |writer| {
         for frame in slice {
-            write_formatted_frame(codec, &frame.data, writer)?;
+            write_formatted_frame(codec, &frame.data, prefer_lp, writer)?;
         }
         Ok(())
     })
@@ -360,7 +364,9 @@ fn compute_video_durations_ticks(slice: &[VideoInputFrame]) -> Vec<u32> {
         VIDEO_TIMESCALE / 30
     } else {
         positive_deltas.sort_unstable();
-        positive_deltas[positive_deltas.len() / 2]
+        // Cap the trailing frame's synthetic duration to 200 ms so static/idle low-FPS
+        // streams don't stretch the MP4 video track seconds past audio and clip metadata.
+        positive_deltas[positive_deltas.len() / 2].min(VIDEO_TIMESCALE / 5)
     };
     deltas_ticks.push(fallback_delta);
     deltas_ticks
@@ -383,12 +389,16 @@ pub fn format_video_track(
     }
 
     let config_payload = extract_codec_config(codec, slice)?;
+    let prefer_lp = codec == ClipVideoCodec::Hevc
+        && slice
+            .iter()
+            .any(|f| f.description.as_deref().is_some_and(is_iso_hvcc));
     let deltas_ticks = compute_video_durations_ticks(slice);
 
     let mut samples = Vec::with_capacity(slice.len());
     for (f, duration) in slice.iter().zip(deltas_ticks) {
-        let mut data = Vec::with_capacity(formatted_frame_len(codec, &f.data));
-        write_formatted_frame(codec, &f.data, &mut data)?;
+        let mut data = Vec::with_capacity(formatted_frame_len(codec, &f.data, prefer_lp));
+        write_formatted_frame(codec, &f.data, prefer_lp, &mut data)?;
         samples.push(FormattedVideoSample {
             duration,
             is_keyframe: f.is_keyframe,
@@ -473,9 +483,10 @@ fn split_length_prefixed_nals(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Split 4-byte big-endian length-prefixed AVCC/HVCC NAL units, succeeding ONLY if the
-/// entire buffer is partitioned cleanly with no trailing bytes and every NAL has >= 2 bytes
-/// (prevents misclassifying a `00 00 00 01` Annex B start code as a 1-byte NAL).
-fn split_length_prefixed_nals_exact(data: &[u8]) -> Option<Vec<&[u8]>> {
+/// entire buffer is partitioned cleanly with no trailing bytes, every NAL has >= 2 bytes,
+/// and every NAL header satisfies the codec's wire invariants (`forbidden_zero_bit == 0`,
+/// non-zero H.264 NAL type / non-zero HEVC `nuh_temporal_id_plus1`).
+fn split_length_prefixed_nals_exact(data: &[u8], codec: ClipVideoCodec) -> Option<Vec<&[u8]>> {
     if data.len() < 6 {
         return None;
     }
@@ -490,7 +501,24 @@ fn split_length_prefixed_nals_exact(data: &[u8]) -> Option<Vec<&[u8]>> {
         if len < 2 || pos.checked_add(len).is_none_or(|end| end > data.len()) {
             return None;
         }
-        nals.push(&data[pos..pos + len]);
+        let nal = &data[pos..pos + len];
+        if (nal[0] & 0x80) != 0 {
+            return None;
+        }
+        match codec {
+            ClipVideoCodec::H264 => {
+                if (nal[0] & 0x1F) == 0 {
+                    return None;
+                }
+            }
+            ClipVideoCodec::Hevc => {
+                if (nal[1] & 0x07) == 0 {
+                    return None;
+                }
+            }
+            ClipVideoCodec::Av1 => return None,
+        }
+        nals.push(nal);
         pos += len;
     }
     if nals.is_empty() {
@@ -501,13 +529,16 @@ fn split_length_prefixed_nals_exact(data: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// Split a frame or description buffer into NAL units, auto-detecting Annex B vs 4-byte
-/// length-prefixed HVCC/AVCC framing.
-fn split_nals_auto(data: &[u8]) -> Vec<&[u8]> {
-    // Try exact 4-byte length-prefixed framing BEFORE Annex B detection: a length-prefixed
-    // NAL of size 256..=511 begins with `00 00 01 xx`, which would otherwise look like an
-    // Annex B 3-byte start code.
-    if let Some(lp) = split_length_prefixed_nals_exact(data) {
+/// length-prefixed HVCC/AVCC framing with codec-aware NAL header validation.
+fn split_nals_for_codec(data: &[u8], codec: ClipVideoCodec, prefer_length_prefixed: bool) -> Vec<&[u8]> {
+    if let Some(lp) = split_length_prefixed_nals_exact(data, codec) {
         return lp;
+    }
+    if prefer_length_prefixed {
+        let lp = split_length_prefixed_nals(data);
+        if !lp.is_empty() {
+            return lp;
+        }
     }
     if is_annex_b(data) {
         split_annex_b_nals(data)
@@ -628,11 +659,11 @@ fn extract_codec_config(codec: ClipVideoCodec, frames: &[VideoInputFrame]) -> Re
     }
 }
 
-fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8]) -> usize {
+fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8], prefer_length_prefixed: bool) -> usize {
     match codec {
         ClipVideoCodec::H264 => {
             let mut total = 0usize;
-            for nal in split_nals_auto(data) {
+            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
                 let nal_type = nal[0] & 0x1F;
                 if matches!(nal_type, 7 | 8 | 9) {
                     continue;
@@ -643,7 +674,7 @@ fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8]) -> usize {
         }
         ClipVideoCodec::Hevc => {
             let mut total = 0usize;
-            for nal in split_nals_auto(data) {
+            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
                 if nal.len() < 2 {
                     continue;
                 }
@@ -669,11 +700,12 @@ fn formatted_frame_len(codec: ClipVideoCodec, data: &[u8]) -> usize {
 fn write_formatted_frame(
     codec: ClipVideoCodec,
     data: &[u8],
+    prefer_length_prefixed: bool,
     writer: &mut impl Write,
 ) -> Result<(), String> {
     match codec {
         ClipVideoCodec::H264 => {
-            for nal in split_nals_auto(data) {
+            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
                 let nal_type = nal[0] & 0x1F;
                 if matches!(nal_type, 7 | 8 | 9) {
                     continue;
@@ -688,7 +720,7 @@ fn write_formatted_frame(
             Ok(())
         }
         ClipVideoCodec::Hevc => {
-            for nal in split_nals_auto(data) {
+            for nal in split_nals_for_codec(data, codec, prefer_length_prefixed) {
                 if nal.len() < 2 {
                     continue;
                 }
@@ -732,7 +764,7 @@ pub fn keyframe_param_fingerprint(
         ClipVideoCodec::H264 => {
             let mut out = Vec::new();
             if let Some(d) = description {
-                for nal in split_nals_auto(d) {
+                for nal in split_nals_for_codec(d, ClipVideoCodec::H264, false) {
                     if matches!(nal[0] & 0x1F, 7 | 8) {
                         out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
                         out.extend_from_slice(nal);
@@ -740,7 +772,7 @@ pub fn keyframe_param_fingerprint(
                 }
             }
             if out.is_empty() {
-                for nal in split_nals_auto(data) {
+                for nal in split_nals_for_codec(data, ClipVideoCodec::H264, false) {
                     if matches!(nal[0] & 0x1F, 7 | 8) {
                         out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
                         out.extend_from_slice(nal);
@@ -755,7 +787,7 @@ pub fn keyframe_param_fingerprint(
             }
             let mut out = Vec::new();
             let scan = |buf: &[u8], dst: &mut Vec<u8>| {
-                for nal in split_nals_auto(buf) {
+                for nal in split_nals_for_codec(buf, ClipVideoCodec::Hevc, false) {
                     if nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 32 | 33 | 34) {
                         dst.extend_from_slice(&(nal.len() as u16).to_be_bytes());
                         dst.extend_from_slice(nal);
@@ -791,7 +823,7 @@ fn extract_h264_avcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
     // Scan description + keyframes for SPS (7) and PPS (8).
     for frame in frames.iter().filter(|f| f.is_keyframe) {
         if let Some(desc) = &frame.description {
-            for nal in split_nals_auto(desc) {
+            for nal in split_nals_for_codec(desc, ClipVideoCodec::H264, false) {
                 match nal[0] & 0x1F {
                     7 if sps.is_none() => sps = Some(nal.to_vec()),
                     8 if pps.is_none() => pps = Some(nal.to_vec()),
@@ -799,7 +831,7 @@ fn extract_h264_avcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        for nal in split_nals_auto(&frame.data) {
+        for nal in split_nals_for_codec(&frame.data, ClipVideoCodec::H264, false) {
             match nal[0] & 0x1F {
                 7 if sps.is_none() => sps = Some(nal.to_vec()),
                 8 if pps.is_none() => pps = Some(nal.to_vec()),
@@ -815,6 +847,9 @@ fn extract_h264_avcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
     let pps = pps.ok_or_else(|| "H.264 clip missing PPS NAL unit".to_string())?;
     if sps.len() < 4 {
         return Err("H.264 SPS NAL unit too short".into());
+    }
+    if sps.len() > u16::MAX as usize || pps.len() > u16::MAX as usize {
+        return Err("H.264 SPS/PPS NAL unit exceeds 65535-byte avcC limit".into());
     }
 
     // Build avcC box payload (ISO/IEC 14496-15 §5.2.4.1).
@@ -873,7 +908,7 @@ fn extract_hevc_hvcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
 
     for frame in frames.iter().filter(|f| f.is_keyframe) {
         if let Some(desc) = &frame.description {
-            for nal in split_nals_auto(desc) {
+            for nal in split_nals_for_codec(desc, ClipVideoCodec::Hevc, false) {
                 if nal.len() < 2 {
                     continue;
                 }
@@ -885,7 +920,7 @@ fn extract_hevc_hvcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        for nal in split_nals_auto(&frame.data) {
+        for nal in split_nals_for_codec(&frame.data, ClipVideoCodec::Hevc, false) {
             if nal.len() < 2 {
                 continue;
             }
@@ -903,6 +938,12 @@ fn extract_hevc_hvcc(frames: &[VideoInputFrame]) -> Result<Vec<u8>, String> {
 
     let sps = sps.ok_or_else(|| "HEVC clip missing SPS NAL unit".to_string())?;
     let pps = pps.ok_or_else(|| "HEVC clip missing PPS NAL unit".to_string())?;
+    if sps.len() > u16::MAX as usize
+        || pps.len() > u16::MAX as usize
+        || vps.as_ref().is_some_and(|v| v.len() > u16::MAX as usize)
+    {
+        return Err("HEVC VPS/SPS/PPS NAL unit exceeds 65535-byte hvcC limit".into());
+    }
 
     let rbsp = unescape_rbsp(&sps);
     let (ptl_0, compat, constraint, level_idc, num_temporal_layers, temporal_nested) = if rbsp.len() >= 15 {
@@ -1096,13 +1137,16 @@ fn build_moov(
 ) -> Vec<u8> {
     let video_dur_ticks: u64 = video.durations.iter().map(|&d| d as u64).sum();
     let movie_timescale: u32 = 1000; // ms
-    let video_dur_ms = (video_dur_ticks * movie_timescale as u64) / video.timescale.max(1) as u64;
+    let video_dur_ms = ((video_dur_ticks as u128 * movie_timescale as u128)
+        / video.timescale.max(1) as u128)
+        .min(u64::MAX as u128) as u64;
     let audio_max_ms = audio_tracks
         .iter()
         .map(|t| {
             let total_samples = t.packets.len() as u64 * OPUS_FRAME_SAMPLES as u64;
             let playable = total_samples.saturating_sub(OPUS_PRE_SKIP as u64);
-            (playable * movie_timescale as u64) / AUDIO_TIMESCALE as u64
+            ((playable as u128 * movie_timescale as u128) / AUDIO_TIMESCALE as u128)
+                .min(u64::MAX as u128) as u64
         })
         .max()
         .unwrap_or(0);
@@ -1694,14 +1738,16 @@ pub fn read_video_slice_meta(path: &Path, start_us: u64, end_us: u64) -> Result<
             return Err("stsc/stco sample count mismatch".into());
         }
 
-        // Compute per-sample start/end timestamps in microseconds.
+        // Compute per-sample start/end timestamps in microseconds (u128 intermediate avoids
+        // overflow on corrupted/long MP4 tick sums).
         let mut sample_pts_us = Vec::with_capacity(sample_count + 1);
         let mut ticks_acc: u64 = 0;
+        let ts = timescale.max(1) as u128;
         for &d in &durations {
-            sample_pts_us.push((ticks_acc * 1_000_000) / timescale as u64);
-            ticks_acc += d as u64;
+            sample_pts_us.push(((ticks_acc as u128 * 1_000_000) / ts).min(u64::MAX as u128) as u64);
+            ticks_acc = ticks_acc.saturating_add(d as u64);
         }
-        let source_duration_us = (ticks_acc * 1_000_000) / timescale as u64;
+        let source_duration_us = ((ticks_acc as u128 * 1_000_000) / ts).min(u64::MAX as u128) as u64;
         sample_pts_us.push(source_duration_us);
 
         // Snap start back to the greatest keyframe with pts <= start_us.
@@ -1908,7 +1954,7 @@ mod tests {
         let mut lp_320 = Vec::with_capacity(4 + 320);
         lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
         lp_320.extend_from_slice(&nal_320);
-        let parsed_320 = split_nals_auto(&lp_320);
+        let parsed_320 = split_nals_for_codec(&lp_320, ClipVideoCodec::Hevc, false);
         assert_eq!(parsed_320.len(), 1);
         assert_eq!(parsed_320[0], nal_320.as_slice());
 
@@ -1942,7 +1988,7 @@ mod tests {
         let mut lp_320 = Vec::with_capacity(4 + 320);
         lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
         lp_320.extend_from_slice(&nal_320);
-        let parsed_320 = split_nals_auto(&lp_320);
+        let parsed_320 = split_nals_for_codec(&lp_320, ClipVideoCodec::Hevc, false);
         assert_eq!(parsed_320.len(), 1);
         assert_eq!(parsed_320[0], nal_320.as_slice());
 
@@ -2021,7 +2067,7 @@ mod tests {
         let mut lp_320 = Vec::with_capacity(4 + 320);
         lp_320.extend_from_slice(&(320u32).to_be_bytes()); // starts with 00 00 01 40!
         lp_320.extend_from_slice(&nal_320);
-        let parsed_320 = split_nals_auto(&lp_320);
+        let parsed_320 = split_nals_for_codec(&lp_320, ClipVideoCodec::Hevc, false);
         assert_eq!(parsed_320.len(), 1);
         assert_eq!(parsed_320[0], nal_320.as_slice());
 

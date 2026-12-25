@@ -272,6 +272,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         engine.set_mic(s.voice_mic);
         crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
         crate::api::annotations::set_community_transport(Some((
+            server_id.clone(),
             uid,
             ring_for_ann,
             join_tx,

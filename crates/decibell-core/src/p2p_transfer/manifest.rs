@@ -219,8 +219,8 @@ pub fn scan_local_paths(paths: &[PathBuf]) -> Result<LocalBatch, String> {
     })
 }
 
-fn unique_rel(candidate: &str, seen: &mut HashSet<String>) -> String {
-    if seen.insert(candidate.to_string()) {
+fn unique_rel(candidate: &str, seen_lower: &mut HashSet<String>) -> String {
+    if seen_lower.insert(candidate.to_ascii_lowercase()) {
         return candidate.to_string();
     }
     let path = Path::new(candidate);
@@ -233,7 +233,7 @@ fn unique_rel(candidate: &str, seen: &mut HashSet<String>) -> String {
             _ => format!("{stem} ({n})"),
         };
         let full = if parent.is_empty() { name } else { format!("{parent}/{name}") };
-        if seen.insert(full.clone()) {
+        if seen_lower.insert(full.to_ascii_lowercase()) {
             return full;
         }
     }
@@ -317,6 +317,9 @@ pub fn validate_remote_manifest(
     if manifest.items.is_empty() || manifest.items.len() > MAX_BATCH_ITEMS {
         return Err("Manifest item count out of bounds".into());
     }
+    if !manifest.is_folder && (manifest.items.len() != 1 || manifest.items[0].is_dir) {
+        return Err("Single-file manifest must contain exactly one file".into());
+    }
     let max_dirs = (expected_file_count as usize).saturating_add(4096);
     let mut actual_files: u32 = 0;
     let mut actual_dirs: usize = 0;
@@ -368,16 +371,16 @@ pub fn validate_remote_manifest(
             if dir_paths.contains(&lower) {
                 return Err("Manifest file conflicts with directory path".into());
             }
-            // Reject `.part` sidecar collisions within the same batch ("x" and "x.part").
+            // Reject `.part` sidecar collisions within the same batch ("x" and "x.part",
+            // as well as chained "a.part" and "a.part.part" against files or directories).
             if let Some(stem) = lower.strip_suffix(".part") {
                 if file_paths.contains(stem) {
                     return Err("Manifest file collides with .part sidecar".into());
                 }
-            } else {
-                let part_name = format!("{lower}.part");
-                if file_paths.contains(&part_name) || dir_paths.contains(&part_name) {
-                    return Err("Manifest file collides with .part sidecar".into());
-                }
+            }
+            let part_name = format!("{lower}.part");
+            if file_paths.contains(&part_name) || dir_paths.contains(&part_name) {
+                return Err("Manifest file collides with .part sidecar".into());
             }
             file_paths.insert(lower);
             actual_files = actual_files.saturating_add(1);
@@ -420,6 +423,7 @@ pub fn unique_dest_path_avoiding(
         p.exists()
             || with_part(p).exists()
             || reserved_lower.contains(&p.to_string_lossy().to_ascii_lowercase())
+            || reserved_lower.contains(&with_part(p).to_string_lossy().to_ascii_lowercase())
     };
     let clean = sanitize_segment(raw_name);
     let candidate = dir.join(&clean);

@@ -119,7 +119,7 @@ fn unchanged(a: &Message, b: &Message) -> bool {
 
 /// Weave session-live P2P transfer cards (`id == 0`, `p2p_transfer_id.is_some()`) into
 /// `stored` chronologically by `timestamp`, then append any optimistic send `tail`.
-fn weave_p2p(mut stored: Vec<Row>, mut p2p: Vec<Row>, tail: Vec<Row>) -> Vec<Row> {
+pub(crate) fn weave_p2p(mut stored: Vec<Row>, mut p2p: Vec<Row>, tail: Vec<Row>) -> Vec<Row> {
     if p2p.is_empty() {
         stored.extend(tail);
         return stored;

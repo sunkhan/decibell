@@ -1009,6 +1009,9 @@ struct Decoding {
     decoder: Option<Box<dyn PictureDecoder>>,
     codec: Option<Codec>,
     description: Vec<u8>,
+    /// Codec that `description` belongs to; preserved across `failed()` / device loss so
+    /// recovery keyframes omitting out-of-band `hvcC`/`av1C` still reuse cached extradata.
+    description_codec: Option<Codec>,
     /// The picture size last announced with [`StreamEvent::Picture`] (reset with the decoder).
     announced: (u32, u32),
     /// The decoder is new and the queue still gives it room (see `queue.rs`).
@@ -1031,6 +1034,7 @@ fn decoder_thread(hub: Arc<HubInner>, stream: Arc<StreamShared>) {
         decoder: None,
         codec: None,
         description: Vec::new(),
+        description_codec: None,
         announced: (0, 0),
         catching_up: true,
         pictures: 0,
@@ -1156,6 +1160,14 @@ fn decode_one(
         counters.set_encode_backend(crate::packet::extract_encoder_tag(codec, packet.bytes()));
     }
 
+    // Retain the active codec's cached configuration record when a subsequent keyframe
+    // omits an out-of-band `description` (including after `failed()` or device loss) so
+    // 4:4:4 detection and decoder reopen stay intact.
+    let active_description = description.as_deref().or_else(|| {
+        (decoding.description_codec == Some(codec) && !decoding.description.is_empty())
+            .then_some(decoding.description.as_slice())
+    });
+
     // For live HEVC keyframes, detect unsubsampled 4:4:4 (RExt) directly from
     // the hvcC description or inline SPS before opening any decoder. Switching
     // between 4:2:0 and 4:4:4 (or switching away from HEVC) reopens the
@@ -1163,7 +1175,7 @@ fn decode_one(
     // an explicit `set_software_only(true)` override.
     let chroma_switched = if keyframe && !stream.target.reorder() {
         let is_444 = codec == Codec::Hevc
-            && crate::packet::is_hevc_444(packet.bytes(), description.as_deref());
+            && crate::packet::is_hevc_444(packet.bytes(), active_description);
         let was_444 = stream.target.chroma_444();
         if is_444 != was_444 {
             stream.target.chroma_444.store(is_444, RELAXED);
@@ -1180,9 +1192,9 @@ fn decode_one(
     // A new codec, or a keyframe with a new configuration record, needs a new decoder (the
     // renderer's reconfigure).
     let new_description = keyframe
-        && description
-            .as_deref()
-            .is_some_and(|bytes| bytes != decoding.description.as_slice());
+        && description.as_deref().is_some_and(|bytes| {
+            decoding.description_codec != Some(codec) || bytes != decoding.description.as_slice()
+        });
     if decoding.decoder.is_none() || decoding.codec != Some(codec) || new_description || chroma_switched {
         if !keyframe {
             // A decoder can only start on a keyframe.
@@ -1191,6 +1203,22 @@ fn decode_one(
             hub.request_keyframe(stream);
             return;
         }
+        // Persist incoming extradata before any early return (`!backend.ready()` or
+        // `open_decoder` failure) so recovery keyframes without out-of-band description
+        // still reopen with the right config.
+        let open_desc: Option<Vec<u8>> = if let Some(desc) = &description {
+            decoding.description = desc.to_vec();
+            decoding.description_codec = Some(codec);
+            Some(decoding.description.clone())
+        } else if decoding.description_codec == Some(codec) && !decoding.description.is_empty() {
+            Some(decoding.description.clone())
+        } else {
+            if decoding.description_codec != Some(codec) {
+                decoding.description.clear();
+                decoding.description_codec = None;
+            }
+            None
+        };
         decoding.decoder = None;
         counters.clear_decoder();
         if !hub.backend.ready() {
@@ -1204,7 +1232,7 @@ fn decode_one(
             hub.signal.notify();
             return;
         }
-        let decoder = match open_decoder(hub, stream, decoding, codec, description.as_deref()) {
+        let decoder = match open_decoder(hub, stream, decoding, codec, open_desc.as_deref()) {
             Ok(decoder) => decoder,
             Err(error) => {
                 counters.shed.fetch_add(1, RELAXED);
@@ -1232,10 +1260,6 @@ fn decode_one(
         decoding.codec = Some(codec);
         decoding.announced = (0, 0);
         decoding.catching_up = true;
-        decoding.description.clear();
-        if let Some(description) = &description {
-            decoding.description.extend_from_slice(description);
-        }
     }
     let Some(decoder) = decoding.decoder.as_mut() else {
         return;
@@ -1369,7 +1393,10 @@ fn open_decoder(
             Err(error) if error.failure == Failure::DeviceLost => return Err(error),
             Err(error) => {
                 // A 10-bit or 4:4:4 stream's failure says nothing about the codec's 8-bit 4:2:0 streams.
-                if stream.target.chroma_444() && !stream.target.deep() {
+                if backend.path() == DecodePath::Hardware
+                    && stream.target.chroma_444()
+                    && !stream.target.deep()
+                {
                     hub.selector.skip_wide(codec, backend, &error.message);
                 } else if !stream.target.deep()
                     && !stream.target.wide_chroma()

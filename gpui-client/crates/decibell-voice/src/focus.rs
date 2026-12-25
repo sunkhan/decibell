@@ -205,7 +205,12 @@ impl FocusView {
         }
         if focused != self.focused() {
             let prev = self.focused();
-            self.annotations.cancel_active(prev, cx);
+            let prev_live = prev.is_some_and(|u| live.contains(&u));
+            if prev_live && crate::annotations::can_annotate_focused(prev, cx) {
+                self.annotations.cancel_active(prev, cx);
+            } else {
+                self.annotations.discard_active(prev, cx);
+            }
             self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
             self.sampler = StatsSampler::new();
             self.rates = None;
@@ -797,12 +802,27 @@ impl Render for FocusView {
             )
         };
         let kbm_engaged_now = takeover_kbm && takeover_engaged;
+        if !window.is_window_active() && self.annotations.space_held() {
+            self.annotations.set_space_held(false);
+        }
         if kbm_engaged_now {
             // Remote control uses exact unzoomed stream coordinates and disables annotations.
             self.zoom.reset_immediate();
-            self.annotations.cancel_active(Some(uid), cx);
-            if model.live.voice.annotations.read(cx).active {
-                model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+            let (had_laser, stroke_id) = self.annotations.take_discard_state();
+            let deactivate = model.live.voice.annotations.read(cx).active;
+            if had_laser || stroke_id.is_some() || deactivate {
+                window.defer(cx, move |_, cx| {
+                    crate::annotations::AnnotationController::apply_discard_locally(
+                        uid,
+                        had_laser,
+                        stroke_id,
+                        cx,
+                    );
+                    if deactivate {
+                        let annotations = Model::global(cx).live.voice.annotations.clone();
+                        annotations.update(cx, |a, cx| a.set_active(false, cx));
+                    }
+                });
             }
         }
         let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
@@ -812,7 +832,17 @@ impl Render for FocusView {
                 || self.annotations.is_editing_text()
                 || self.annotations.space_held())
         {
-            self.annotations.cancel_active(Some(uid), cx);
+            let (had_laser, stroke_id) = self.annotations.take_discard_state();
+            if had_laser || stroke_id.is_some() {
+                window.defer(cx, move |_, cx| {
+                    crate::annotations::AnnotationController::apply_discard_locally(
+                        uid,
+                        had_laser,
+                        stroke_id,
+                        cx,
+                    );
+                });
+            }
         }
         if kbm_engaged_now && !window.is_window_active() {
             window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));

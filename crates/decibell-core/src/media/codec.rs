@@ -280,4 +280,10 @@ impl OpusDecoder {
             .decode(Some(packet), mut_signals, true)
             .map_err(|e| format!("Opus FEC decode error: {}", e))
     }
+
+    /// Back to the state of a new decoder (`OPUS_RESET_STATE`). Allocates nothing.
+    pub fn reset(&mut self) {
+        use audiopus::coder::GenericCtl;
+        let _ = self.decoder.reset_state();
+    }
 }

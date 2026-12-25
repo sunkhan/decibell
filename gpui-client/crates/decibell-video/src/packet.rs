@@ -410,11 +410,45 @@ pub(crate) fn is_hevc_444(data: &[u8], description: Option<&[u8]>) -> bool {
             return (desc[16] & 0x03) == 3;
         }
     }
-    // Bitstream path: scan Annex B start codes first, then 4-byte length-prefixed NALs.
-    if let Some(sps) = find_hevc_sps_annexb(data).or_else(|| find_hevc_sps_hvcc(data)) {
+    // Bitstream path: check exact 4-byte length-prefixed HVCC framing FIRST so an HVCC
+    // NAL of length 322/323 (`00 00 01 42`/`43`) cannot be mistaken for an Annex B SPS
+    // and HVCC keyframes without `description` don't scan linearly byte-by-byte.
+    let sps = if looks_like_exact_hvcc(data) {
+        find_hevc_sps_hvcc(data)
+    } else {
+        find_hevc_sps_annexb(data).or_else(|| find_hevc_sps_hvcc(data))
+    };
+    if let Some(sps) = sps {
         return hevc_sps_chroma_format_idc(sps) == Some(3);
     }
     false
+}
+
+/// True iff `data` partitions cleanly into one or more 4-byte BE length-prefixed HEVC
+/// NAL units with valid HEVC header bits (`forbidden_zero_bit == 0` and
+/// `nuh_temporal_id_plus1 >= 1`).
+fn looks_like_exact_hvcc(data: &[u8]) -> bool {
+    if data.len() < 6 {
+        return false;
+    }
+    let mut i = 0;
+    let mut count = 0usize;
+    while i < data.len() {
+        if i + 4 > data.len() {
+            return false;
+        }
+        let nal_len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        i += 4;
+        if nal_len < 2 || i.checked_add(nal_len).is_none_or(|end| end > data.len()) {
+            return false;
+        }
+        if (data[i] & 0x80) != 0 || (data[i + 1] & 0x07) == 0 {
+            return false;
+        }
+        i += nal_len;
+        count += 1;
+    }
+    count > 0
 }
 
 fn find_hevc_sps_annexb(data: &[u8]) -> Option<&[u8]> {
@@ -431,6 +465,12 @@ fn find_hevc_sps_annexb(data: &[u8]) -> Option<&[u8]> {
         if let Some(nal_start) = start {
             if nal_start + 2 <= len {
                 let nal_type = (data[nal_start] >> 1) & 0x3F;
+                // Parameter sets always precede VCL slice NALs (`nal_type < 32`) in Annex B
+                // access units; bail BEFORE scanning the slice body so keyframes without an
+                // inline SPS stay O(1) instead of linearly scanning 100-300 KB.
+                if nal_type < 32 {
+                    return None;
+                }
                 let mut end = nal_start + 2;
                 while end + 3 <= len {
                     if data[end] == 0 && data[end + 1] == 0 && (data[end + 2] == 1 || (end + 4 <= len && data[end + 2] == 0 && data[end + 3] == 1)) {
@@ -443,11 +483,6 @@ fn find_hevc_sps_annexb(data: &[u8]) -> Option<&[u8]> {
                 }
                 if nal_type == 33 {
                     return Some(&data[nal_start..end]);
-                }
-                // Parameter sets always precede VCL slice NALs (`nal_type < 32`) in Annex B
-                // access units; stop early so keyframes without an inline SPS stay O(1).
-                if nal_type < 32 {
-                    return None;
                 }
                 i = end;
                 continue;
@@ -469,6 +504,9 @@ fn find_hevc_sps_hvcc(data: &[u8]) -> Option<&[u8]> {
         let nal_type = (data[i] >> 1) & 0x3F;
         if nal_type == 33 {
             return Some(&data[i..i + nal_len]);
+        }
+        if nal_type < 32 {
+            return None;
         }
         i += nal_len;
     }

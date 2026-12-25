@@ -776,7 +776,7 @@ impl Control {
                     break;
                 }
             }
-            if self.ended() {
+            if self.inner.state.lock().seek.is_none() && self.ended() {
                 continue;
             }
             if worked {

@@ -347,7 +347,16 @@ impl CallStage {
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
-            cx.observe(&voice.annotations, |_, _, cx| cx.notify()),
+            {
+                let mut last_has_own = actions::annotations::has_own_stream_annotations(cx);
+                cx.observe(&voice.annotations, move |this, _, cx| {
+                    let has_own = actions::annotations::has_own_stream_annotations(cx);
+                    let own_changed = std::mem::replace(&mut last_has_own, has_own) != has_own;
+                    if this.focused.is_some() || own_changed {
+                        cx.notify();
+                    }
+                })
+            },
             cx.observe(&model.plugins, move |this, _, cx| {
                 this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();
@@ -431,9 +440,10 @@ impl CallStage {
         let model = Model::global(cx).clone();
         let me = model.auth.read(cx).uid;
         let Some((peer, status)) = Self::call(cx) else {
+            let prev = self.focused.take().map(|(u, _)| u);
+            self.annotations.discard_active(prev, cx);
             self.tiles.clear();
             self.streams.clear();
-            self.focused = None;
             self.zoom.reset_immediate();
             self.hide_timer = None;
             self.duration_timer = None;
@@ -522,7 +532,12 @@ impl CallStage {
             .filter(|u| (*u == peer || *u == me) && watching.is_watching(*u) && streams.iter().any(|s| s.owner_uid == *u));
         if focused != self.focused.as_ref().map(|(u, _)| *u) {
             let prev = self.focused.as_ref().map(|(u, _)| *u);
-            self.annotations.cancel_active(prev, cx);
+            let prev_live = prev.is_some_and(|u| streams.iter().any(|s| s.owner_uid == u));
+            if prev_live && crate::annotations::can_annotate_focused(prev, cx) {
+                self.annotations.cancel_active(prev, cx);
+            } else {
+                self.annotations.discard_active(prev, cx);
+            }
             self.focused = focused.map(|u| (u, crate::players::viewer(u, cx)));
             self.sampler = decibell_video::StatsSampler::new();
             self.rates = None;
@@ -1027,17 +1042,46 @@ impl Render for CallStage {
                 )
             };
             let kbm_engaged_now = takeover_kbm && takeover_engaged;
+            if !window.is_window_active() && self.annotations.space_held() {
+                self.annotations.set_space_held(false);
+            }
             if kbm_engaged_now {
                 self.zoom.reset_immediate();
-                self.annotations.cancel_active(Some(uid), cx);
-                if model.live.voice.annotations.read(cx).active {
-                    model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+                let (had_laser, stroke_id) = self.annotations.take_discard_state();
+                let deactivate = model.live.voice.annotations.read(cx).active;
+                if had_laser || stroke_id.is_some() || deactivate {
+                    window.defer(cx, move |_, cx| {
+                        crate::annotations::AnnotationController::apply_discard_locally(
+                            uid,
+                            had_laser,
+                            stroke_id,
+                            cx,
+                        );
+                        if deactivate {
+                            let annotations = Model::global(cx).live.voice.annotations.clone();
+                            annotations.update(cx, |a, cx| a.set_active(false, cx));
+                        }
+                    });
                 }
             }
             let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
             let annotate_active = can_annotate && !kbm_engaged_now && model.live.voice.annotations.read(cx).active;
-            if !annotate_active && (self.annotations.is_dragging() || self.annotations.is_editing_text()) {
-                self.annotations.cancel_active(Some(uid), cx);
+            if !annotate_active
+                && (self.annotations.is_dragging()
+                    || self.annotations.is_editing_text()
+                    || self.annotations.space_held())
+            {
+                let (had_laser, stroke_id) = self.annotations.take_discard_state();
+                if had_laser || stroke_id.is_some() {
+                    window.defer(cx, move |_, cx| {
+                        crate::annotations::AnnotationController::apply_discard_locally(
+                            uid,
+                            had_laser,
+                            stroke_id,
+                            cx,
+                        );
+                    });
+                }
             }
             if kbm_engaged_now && !window.is_window_active() {
                 window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));

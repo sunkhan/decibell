@@ -203,12 +203,14 @@ impl D3d11Uploader {
                 "Map returned an invalid pitch or null pointer for upload textures",
             ));
         }
-        // Safety: `Map` succeeded on `height` / `chroma_height` rows of `RowPitch` bytes.
+        // Safety: D3D11 `Map` guarantees `RowPitch * (rows - 1) + row_bytes` bytes are
+        // mapped and writable (the trailing `RowPitch - row_bytes` padding after the final
+        // row is not guaranteed backed by valid memory).
+        let luma_mapped_len = luma_pitch * (height as usize - 1) + luma_row;
+        let chroma_mapped_len = chroma_pitch * (chroma_height as usize - 1) + chroma_row;
         unsafe {
-            let luma_dst = std::slice::from_raw_parts_mut(
-                luma_map.pData.cast::<u8>(),
-                luma_pitch * height as usize,
-            );
+            let luma_dst =
+                std::slice::from_raw_parts_mut(luma_map.pData.cast::<u8>(), luma_mapped_len);
             if picture.luma.stride == luma_pitch && luma_pitch == luma_row {
                 let bytes = luma_row * height as usize;
                 luma_dst[..bytes].copy_from_slice(&picture.luma.bytes[..bytes]);
@@ -219,10 +221,8 @@ impl D3d11Uploader {
                 }
             }
 
-            let chroma_dst = std::slice::from_raw_parts_mut(
-                chroma_map.pData.cast::<u8>(),
-                chroma_pitch * chroma_height as usize,
-            );
+            let chroma_dst =
+                std::slice::from_raw_parts_mut(chroma_map.pData.cast::<u8>(), chroma_mapped_len);
             match &picture.chroma {
                 Chroma::Interleaved(plane) => {
                     if plane.stride == chroma_pitch && chroma_pitch == chroma_row {

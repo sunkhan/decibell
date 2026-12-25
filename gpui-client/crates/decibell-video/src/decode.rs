@@ -672,30 +672,79 @@ pub(crate) fn widen_row(out: &mut [u8], row: &[u8], shift: u32) {
 }
 
 /// Interleaves planar 8-bit `u` and `v` chroma rows (`len = n`) into `dst` (`len = 2 * n`)
-/// as `[u0, v0, u1, v1, ...]`, writing 8 bytes (`u64`, 4 pixels) at a time to reduce
-/// write-combined (`D3D11_MAP_WRITE_DISCARD` / `HOST_COHERENT`) bus transactions by 4×.
+/// as `[u0, v0, u1, v1, ...]`. Uses 16-byte SIMD unpack+store on x86_64 (SSE2) and aarch64
+/// (NEON) to minimize write-combined (`D3D11_MAP_WRITE_DISCARD` / `HOST_COHERENT`) bus
+/// transactions for software 4:4:4 viewers, with an 8-byte `u64` + scalar tail.
 pub(crate) fn interleave_uv_row(dst: &mut [u8], u: &[u8], v: &[u8]) {
     let n = u.len().min(v.len()).min(dst.len() / 2);
-    let chunks = n / 4;
-    let dst_u64 = &mut dst[..chunks * 8];
-    for i in 0..chunks {
-        let base = i * 4;
+    let mut offset = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+        };
+        let simd_end = n & !15;
+        // Safety: SSE2 is mandatory on x86_64, and `offset + 16 <= n` guarantees
+        // `u[offset..offset+16]`, `v[offset..offset+16]`, and `dst[offset*2..offset*2+32]`
+        // are all in-bounds.
+        unsafe {
+            let u_ptr = u.as_ptr();
+            let v_ptr = v.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+            while offset < simd_end {
+                let vu = _mm_loadu_si128(u_ptr.add(offset).cast::<__m128i>());
+                let vv = _mm_loadu_si128(v_ptr.add(offset).cast::<__m128i>());
+                let lo = _mm_unpacklo_epi8(vu, vv);
+                let hi = _mm_unpackhi_epi8(vu, vv);
+                let out = d_ptr.add(offset * 2);
+                _mm_storeu_si128(out.cast::<__m128i>(), lo);
+                _mm_storeu_si128(out.add(16).cast::<__m128i>(), hi);
+                offset += 16;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_u8, vst1q_u8, vzip1q_u8, vzip2q_u8};
+        let simd_end = n & !15;
+        unsafe {
+            let u_ptr = u.as_ptr();
+            let v_ptr = v.as_ptr();
+            let d_ptr = dst.as_mut_ptr();
+            while offset < simd_end {
+                let vu = vld1q_u8(u_ptr.add(offset));
+                let vv = vld1q_u8(v_ptr.add(offset));
+                let lo = vzip1q_u8(vu, vv);
+                let hi = vzip2q_u8(vu, vv);
+                let out = d_ptr.add(offset * 2);
+                vst1q_u8(out, lo);
+                vst1q_u8(out.add(16), hi);
+                offset += 16;
+            }
+        }
+    }
+
+    while offset + 4 <= n {
         let packed = [
-            u[base],
-            v[base],
-            u[base + 1],
-            v[base + 1],
-            u[base + 2],
-            v[base + 2],
-            u[base + 3],
-            v[base + 3],
+            u[offset],
+            v[offset],
+            u[offset + 1],
+            v[offset + 1],
+            u[offset + 2],
+            v[offset + 2],
+            u[offset + 3],
+            v[offset + 3],
         ];
         let word = u64::from_ne_bytes(packed);
-        dst_u64[i * 8..i * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        dst[offset * 2..offset * 2 + 8].copy_from_slice(&word.to_ne_bytes());
+        offset += 4;
     }
-    for i in (chunks * 4)..n {
-        dst[i * 2] = u[i];
-        dst[i * 2 + 1] = v[i];
+    while offset < n {
+        dst[offset * 2] = u[offset];
+        dst[offset * 2 + 1] = v[offset];
+        offset += 1;
     }
 }
 

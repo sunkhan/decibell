@@ -317,6 +317,18 @@ void dbv_cuda_free_semaphore(DbvCuda *cuda, CUexternalSemaphore semaphore)
 // With `semaphore`: the copies and then the semaphore's signal are queued on the context's stream and this
 // returns at once; the Vulkan side waits on the semaphore, so the GPU orders "copy, then anything that samples
 // the image". Without (a CUDA library that cannot import semaphores): waits here until the copies have run.
+void dbv_cuda_sync(DbvCuda *cuda)
+{
+    if (!cuda)
+        return;
+    CudaFunctions *cu = cuda->cu;
+    CUcontext dummy;
+    if (cu->cuCtxPushCurrent(cuda->ctx) != CUDA_SUCCESS)
+        return;
+    cu->cuStreamSynchronize(cuda->stream);
+    cu->cuCtxPopCurrent(&dummy);
+}
+
 int dbv_cuda_copy(DbvCuda *cuda, const AVFrame *frame, int width, int height, const DbvCudaPlane *luma,
                   const DbvCudaPlane *chroma, CUexternalSemaphore semaphore, char *err, int err_len)
 {
@@ -326,6 +338,7 @@ int dbv_cuda_copy(DbvCuda *cuda, const AVFrame *frame, int width, int height, co
     if (result != CUDA_SUCCESS)
         return fail(err, err_len, "cuCtxPushCurrent", result);
     const char *what = "cuMemcpy2DAsync";
+    int queued = 0;
     for (int plane = 0; plane < 2 && result == CUDA_SUCCESS; ++plane) {
         CUDA_MEMCPY2D copy = {
             .srcMemoryType = CU_MEMORYTYPE_DEVICE,
@@ -338,6 +351,8 @@ int dbv_cuda_copy(DbvCuda *cuda, const AVFrame *frame, int width, int height, co
             .Height = plane ? (size_t)((height + 1) / 2) : (size_t)height,
         };
         result = cu->cuMemcpy2DAsync(&copy, cuda->stream);
+        if (result == CUDA_SUCCESS)
+            queued = 1;
     }
     if (result == CUDA_SUCCESS) {
         if (semaphore) {
@@ -347,8 +362,12 @@ int dbv_cuda_copy(DbvCuda *cuda, const AVFrame *frame, int width, int height, co
         } else {
             what = "cuStreamSynchronize";
             result = cu->cuStreamSynchronize(cuda->stream);
+            if (result == CUDA_SUCCESS)
+                queued = 0;
         }
     }
+    if (result != CUDA_SUCCESS && queued)
+        cu->cuStreamSynchronize(cuda->stream);
     cu->cuCtxPopCurrent(&dummy);
     return result == CUDA_SUCCESS ? 0 : fail(err, err_len, what, result);
 }
@@ -438,6 +457,7 @@ int dbv_cuda_copy_444(DbvCuda *cuda, const AVFrame *frame, int width, int height
     if (result != CUDA_SUCCESS)
         return fail(err, err_len, "cuCtxPushCurrent", result);
     const char *what = "cuMemcpy2DAsync (Y 4:4:4)";
+    int queued = 0;
     CUDA_MEMCPY2D copy_y = {
         .srcMemoryType = CU_MEMORYTYPE_DEVICE,
         .srcDevice = (CUdeviceptr)frame->data[0],
@@ -449,6 +469,7 @@ int dbv_cuda_copy_444(DbvCuda *cuda, const AVFrame *frame, int width, int height
     };
     result = cu->cuMemcpy2DAsync(&copy_y, cuda->stream);
     if (result == CUDA_SUCCESS) {
+        queued = 1;
         uint64_t u_ptr = (uint64_t)(CUdeviceptr)frame->data[1];
         uint32_t u_pitch = (uint32_t)frame->linesize[1];
         uint64_t v_ptr = (uint64_t)(CUdeviceptr)frame->data[2];
@@ -495,8 +516,12 @@ int dbv_cuda_copy_444(DbvCuda *cuda, const AVFrame *frame, int width, int height
         } else {
             what = "cuStreamSynchronize";
             result = cu->cuStreamSynchronize(cuda->stream);
+            if (result == CUDA_SUCCESS)
+                queued = 0;
         }
     }
+    if (result != CUDA_SUCCESS && queued)
+        cu->cuStreamSynchronize(cuda->stream);
     cu->cuCtxPopCurrent(&dummy);
     return result == CUDA_SUCCESS ? 0 : fail(err, err_len, what, result);
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui::Context;
 
-use crate::chat::merge::merge_stored_page;
+use crate::chat::merge::{merge_stored_page, weave_p2p};
 use crate::chat::message::Message;
 use crate::chat::slice::MessageSlice;
 use crate::ids::Uid;
@@ -104,7 +104,7 @@ impl MessageSlice {
         let skip = self.pending_deletion_ids();
         let r = merge_stored_page(&existing, page, own_uid, 0, skip.as_ref(), latest);
         let base = r.list.unwrap_or(existing);
-        let (merged, released) = if self.resyncing && r.reached_newest {
+        let (mut merged, released) = if self.resyncing && r.reached_newest {
             let before = base.len();
             let list = self.release_held(base);
             let changed = list.len() != before;
@@ -112,6 +112,12 @@ impl MessageSlice {
         } else {
             (base, false)
         };
+        if r.reached_newest {
+            let parked = self.take_parked_p2p();
+            if !parked.is_empty() {
+                merged = weave_p2p(merged, parked, Vec::new());
+            }
+        }
         let slice_time = merged.iter().filter_map(|m| m.timestamp).max().unwrap_or(0);
         let newest = if released { newest_of(&merged) } else { newest_of(page) };
         self.set_rows_for(merged);
@@ -126,11 +132,24 @@ impl MessageSlice {
         DmPage { newest, slice_time }
     }
 
-    /// A jump window (`setDmWindow`).
+    /// A jump window (`setDmWindow`). Session-live P2P cards are woven back in when
+    /// the window reaches the present, or parked until the user returns to present.
     pub fn dm_set_window(&mut self, page: &[Row], has_more_older: bool, has_more_newer: bool, cx: &mut Context<Self>) -> Option<Row> {
+        let mut p2p: Vec<Row> = self
+            .rows()
+            .iter()
+            .filter(|m| m.p2p_transfer_id.is_some())
+            .cloned()
+            .collect();
+        p2p.extend(self.take_parked_p2p());
         let mut list: Vec<Row> = page.to_vec();
         list.sort_by_key(|m| m.id);
         let newest = newest_of(&list);
+        if has_more_newer {
+            self.park_p2p_rows(p2p);
+        } else if !p2p.is_empty() {
+            list = weave_p2p(list, p2p, Vec::new());
+        }
         self.set_rows_for(list);
         self.has_more_before = has_more_older;
         self.has_more_after = has_more_newer;
@@ -147,12 +166,19 @@ impl MessageSlice {
         let windowed = self.has_more_after;
         let mut list = r.list;
         let mut released = false;
-        if r.applied && windowed && !has_more_newer && self.resyncing {
-            let base = list.take().unwrap_or(existing);
-            let before = base.len();
-            let l = self.release_held(base);
-            released = l.len() != before;
-            list = Some(l);
+        if r.applied && windowed && !has_more_newer {
+            if self.resyncing {
+                let base = list.take().unwrap_or_else(|| existing.clone());
+                let before = base.len();
+                let l = self.release_held(base);
+                released = l.len() != before;
+                list = Some(l);
+            }
+            let parked = self.take_parked_p2p();
+            if !parked.is_empty() {
+                let base = list.take().unwrap_or(existing);
+                list = Some(weave_p2p(base, parked, Vec::new()));
+            }
         }
         let newest = match &list {
             Some(l) if released => newest_of(l),
@@ -171,12 +197,13 @@ impl MessageSlice {
 
     /// Jump to present (`resetDmForJump`): unconfirmed sends and session P2P cards stay.
     pub fn dm_reset_for_jump(&mut self, cx: &mut Context<Self>) {
-        let keep: Vec<Row> = self
+        let mut keep: Vec<Row> = self
             .rows()
             .iter()
             .filter(|m| (m.id == 0 && m.nonce.is_some()) || m.p2p_transfer_id.is_some())
             .cloned()
             .collect();
+        keep.extend(self.take_parked_p2p());
         self.set_rows_for(keep);
         self.has_more_before = true;
         self.has_more_after = false;
@@ -202,12 +229,13 @@ impl MessageSlice {
             }
             return;
         }
-        let p2p: Vec<Row> = self
+        let mut p2p: Vec<Row> = self
             .rows()
             .iter()
             .filter(|m| m.p2p_transfer_id.is_some())
             .cloned()
             .collect();
+        p2p.extend(self.take_parked_p2p());
         self.set_rows_for(p2p);
         self.fetched = false;
         self.has_more_before = true;
@@ -229,12 +257,13 @@ impl MessageSlice {
     /// Session-live P2P transfer cards are preserved across history invalidation.
     pub fn dm_invalidate(&mut self, cx: &mut Context<Self>) {
         self.clear_held();
-        let p2p: Vec<Row> = self
+        let mut p2p: Vec<Row> = self
             .rows()
             .iter()
             .filter(|m| m.p2p_transfer_id.is_some())
             .cloned()
             .collect();
+        p2p.extend(self.take_parked_p2p());
         self.set_rows_for(p2p);
         self.has_more_before = true;
         self.has_more_after = false;

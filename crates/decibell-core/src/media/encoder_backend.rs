@@ -637,13 +637,26 @@ impl ProbeReport {
     /// drop the cap that promised it.
     pub fn mark_failed(&mut self, candidate: Candidate, adapters: &[Adapter], codec: CodecKind, reason: &str) {
         let vendor_id = vendor_of(candidate, adapters);
-        if codec == CodecKind::H265
-            && self
+        if codec == CodecKind::H265 {
+            let label = backend_label(candidate.backend, vendor_id);
+            let cleared_owner = self
                 .chroma_444_owner
                 .as_ref()
-                .is_some_and(|(b, v, _)| *b == candidate.backend && *v == vendor_id)
-        {
-            self.chroma_444_owner = None;
+                .is_some_and(|(b, v, _)| *b == candidate.backend && *v == vendor_id);
+            if cleared_owner {
+                self.chroma_444_owner = None;
+            }
+            if let Some(hevc) = self.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware) {
+                let matches_owner = cleared_owner
+                    || hevc.chroma_444_label.as_deref() == Some(label.as_str())
+                    || (hevc.chroma_444_label.is_none()
+                        && hevc.backend == candidate.backend
+                        && hevc.vendor_id == vendor_id);
+                if matches_owner {
+                    hevc.chroma_444 = false;
+                    hevc.chroma_444_label = None;
+                }
+            }
         }
         self.caps.retain(|c| !(c.codec == codec && c.backend == candidate.backend && c.vendor_id == vendor_id));
         if !self.skipped.iter().any(|s| s.backend == candidate.backend && s.vendor_id == vendor_id && s.codec == codec) {
@@ -687,8 +700,8 @@ impl ProbeReport {
 
     /// A 4:4:4 stream is running on `candidate`: record its 4:4:4 capability
     /// and label without overwriting a different primary 4:2:0 HEVC cap on
-    /// hybrid GPU machines.
-    pub fn mark_working_444(&mut self, candidate: Candidate, adapters: &[Adapter]) {
+    /// hybrid GPU machines (or insert a hardware H265 cap if none exists yet).
+    pub fn mark_working_444(&mut self, os: Os, candidate: Candidate, adapters: &[Adapter]) {
         let vendor_id = vendor_of(candidate, adapters);
         let label = backend_label(candidate.backend, vendor_id);
         self.chroma_444_owner = Some((candidate.backend, vendor_id, label.clone()));
@@ -698,6 +711,33 @@ impl ProbeReport {
         if let Some(hevc) = self.caps.iter_mut().find(|c| c.codec == CodecKind::H265 && c.hardware) {
             hevc.chroma_444 = true;
             hevc.chroma_444_label = Some(label);
+        } else if let Some(name) = candidate.backend.encoder_name(CodecKind::H265) {
+            let (max_width, max_height, max_fps) = hardware_ceiling(os, CodecKind::H265);
+            self.caps.retain(|c| c.hardware && c.codec != CodecKind::H265);
+            self.caps.push(EncoderCap {
+                codec: CodecKind::H265,
+                backend: candidate.backend,
+                vendor_id,
+                encoder_name: name.to_string(),
+                label: label.clone(),
+                hardware: true,
+                max_width,
+                max_height,
+                max_fps,
+                max_pixel_rate: 0,
+                render_node: candidate
+                    .adapter
+                    .and_then(|i| adapters.get(i))
+                    .and_then(|a| a.render_node.clone()),
+                chroma_444: true,
+                chroma_444_label: Some(label),
+            });
+            self.caps.sort_by_key(|c| {
+                STREAM_CODECS
+                    .iter()
+                    .position(|k| *k == c.codec)
+                    .unwrap_or(usize::MAX)
+            });
         }
     }
 
@@ -774,7 +814,7 @@ impl ProbeReport {
 /// the forced backend, and the build (crate version + which encoders the
 /// linked FFmpeg has). Any change re-probes.
 pub fn fingerprint(os: Os, adapters: &[Adapter], forced: Option<Backend>, build: &str) -> String {
-    let mut s = format!("v3|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
+    let mut s = format!("v4|{os:?}|{build}|force={}", forced.map_or("none", Backend::id));
     for a in adapters {
         s.push_str(&format!(
             "|{:04x}:{:04x}:{}:{}:{}",
@@ -1158,7 +1198,7 @@ mod tests {
         let qsv_cand = Candidate { backend: Backend::Qsv, adapter: Some(2) };
 
         // Hybrid GPU: primary 4:2:0 HEVC is AMF, 4:4:4 runs on NVENC.
-        report.mark_working_444(nv_cand, &adapters);
+        report.mark_working_444(Os::Windows, nv_cand, &adapters);
         let hevc = report.cap(H265).unwrap();
         assert_eq!(hevc.backend, Backend::Amf, "4:2:0 primary cap stays AMF");
         assert!(hevc.chroma_444);

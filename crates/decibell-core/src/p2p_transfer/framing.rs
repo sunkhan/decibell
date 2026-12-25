@@ -96,22 +96,25 @@ pub fn run_sender_stream(
     tx.write_control(&header, false)?;
 
     // Compute baseline already-completed bytes before `resume_item`.
-    let mut completed_bytes: u64 = batch
-        .manifest
-        .items
-        .iter()
-        .take(resume_item)
-        .filter(|i| !i.is_dir)
-        .map(|i| i.size_bytes)
-        .sum();
-    if resume_item < batch.manifest.items.len() {
-        completed_bytes = completed_bytes.saturating_add(resume_offset);
-    }
+    let initial_completed_bytes: u64 = {
+        let mut b: u64 = batch
+            .manifest
+            .items
+            .iter()
+            .take(resume_item)
+            .filter(|i| !i.is_dir)
+            .map(|i| i.size_bytes)
+            .sum();
+        if resume_item < batch.manifest.items.len() {
+            b = b.saturating_add(resume_offset);
+        }
+        b
+    };
 
     let total_bytes = batch.manifest.total_bytes;
     let mut buf = vec![0u8; IO_BUF_SIZE];
+    let initial_acked: u64 = tx.bytes_acked;
     let mut last_base_acked: u64 = tx.bytes_acked;
-    let mut last_base_completed: u64 = completed_bytes;
     let mut last_item_idx: u32 = resume_item as u32;
     let mut last_item_start: u64 = resume_offset;
     let mut last_item_size: u64 = 0;
@@ -169,15 +172,15 @@ pub fn run_sender_stream(
 
         let mut remaining = item.size_bytes.saturating_sub(start_offset);
         let base_acked = tx.bytes_acked;
-        let base_completed = completed_bytes;
         last_base_acked = base_acked;
-        last_base_completed = base_completed;
         last_item_idx = item.index;
         last_item_start = start_offset;
         last_item_size = item.size_bytes;
 
         on_progress(ProgressUpdate {
-            transferred_bytes: base_completed.min(total_bytes),
+            transferred_bytes: initial_completed_bytes
+                .saturating_add(tx.bytes_acked.saturating_sub(initial_acked))
+                .min(total_bytes),
             total_bytes,
             current_item_index: item.index,
             current_item_offset: start_offset,
@@ -195,9 +198,12 @@ pub fn run_sender_stream(
             hasher.update(&buf[..n]);
             let cur_idx = item.index;
             tx.write_all(&buf[..n], false, |acked| {
-                let delta = acked.saturating_sub(base_acked);
-                let transferred = base_completed.saturating_add(delta).min(total_bytes);
-                let item_off = start_offset.saturating_add(delta).min(item.size_bytes);
+                let total_delta = acked.saturating_sub(initial_acked);
+                let transferred = initial_completed_bytes
+                    .saturating_add(total_delta)
+                    .min(total_bytes);
+                let file_delta = acked.saturating_sub(base_acked);
+                let item_off = start_offset.saturating_add(file_delta).min(item.size_bytes);
                 on_progress(ProgressUpdate {
                     transferred_bytes: transferred,
                     total_bytes,
@@ -209,7 +215,6 @@ pub fn run_sender_stream(
             remaining -= n as u64;
         }
 
-        completed_bytes = base_completed.saturating_add(item.size_bytes.saturating_sub(start_offset));
         let digest = hasher.finish();
         let mut end_rec = [0u8; 1 + 4 + 32];
         end_rec[0] = REC_FILE_END;
@@ -222,9 +227,12 @@ pub fn run_sender_stream(
     //    real ACKed progress (crucial for small files whose whole body fits in cwnd).
     tx.write_control(&[REC_BATCH_END], true)?;
     tx.finish(|acked| {
-        let delta = acked.saturating_sub(last_base_acked);
-        let transferred = last_base_completed.saturating_add(delta).min(total_bytes);
-        let item_off = last_item_start.saturating_add(delta).min(last_item_size);
+        let total_delta = acked.saturating_sub(initial_acked);
+        let transferred = initial_completed_bytes
+            .saturating_add(total_delta)
+            .min(total_bytes);
+        let file_delta = acked.saturating_sub(last_base_acked);
+        let item_off = last_item_start.saturating_add(file_delta).min(last_item_size);
         on_progress(ProgressUpdate {
             transferred_bytes: transferred,
             total_bytes,
@@ -247,6 +255,9 @@ pub struct ReceiverSpec {
     pub resume_byte_offset: u64,
     /// Path to the existing `.part` file for `resume_item_index` if resuming.
     pub resume_part_path: Option<PathBuf>,
+    /// Set alongside `stop` when cancelling (vs pausing) so `DiskWorker` aborts immediately
+    /// instead of flushing queued files to disk.
+    pub abort: Option<Arc<AtomicBool>>,
 }
 
 enum DiskCmd {
@@ -267,6 +278,7 @@ enum DiskCmd {
 struct DiskWorker {
     tx: Option<mpsc::SyncSender<DiskCmd>>,
     free_rx: mpsc::Receiver<Vec<u8>>,
+    done_rx: mpsc::Receiver<()>,
     abort_flag: Arc<AtomicBool>,
     err_flag: Arc<AtomicBool>,
     err_msg: Arc<Mutex<Option<String>>>,
@@ -278,6 +290,7 @@ impl DiskWorker {
     fn spawn(initial_item: u32, initial_offset: u64) -> Result<Self, TransportError> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DiskCmd>(DISK_QUEUE_DEPTH);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(DISK_QUEUE_DEPTH + 2);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         for _ in 0..(DISK_QUEUE_DEPTH + 2) {
             let _ = free_tx.send(Vec::with_capacity(IO_BUF_SIZE));
         }
@@ -437,12 +450,14 @@ impl DiskWorker {
                 if let Some((_, _, _, _, mut file, _, _)) = active.take() {
                     let _ = file.flush();
                 }
+                let _ = done_tx.try_send(());
             })
             .map_err(|e| TransportError::Io(format!("Failed to spawn disk writer thread: {e}")))?;
 
         Ok(Self {
             tx: Some(cmd_tx),
             free_rx,
+            done_rx,
             abort_flag,
             err_flag,
             err_msg,
@@ -484,8 +499,22 @@ impl DiskWorker {
         Ok(())
     }
 
-    fn flush_and_join(mut self) -> Result<(u32, u64), TransportError> {
+    /// Flush remaining queued disk ops and join the worker while periodically pumping
+    /// receiver UDP keepalives so slow disk flushes / Defender scans never trigger sender
+    /// `PEER_SILENCE_TIMEOUT`.
+    fn flush_and_join_with_keepalive(
+        mut self,
+        rx: &mut ReliableReceiver,
+    ) -> Result<(u32, u64), TransportError> {
         self.tx.take();
+        loop {
+            match self.done_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    rx.pump_keepalives_nonblocking();
+                }
+            }
+        }
         if let Some(h) = self.handle.take() {
             h.join()
                 .map_err(|_| TransportError::Io("Disk writer panicked".into()))?;
@@ -701,11 +730,12 @@ pub fn run_receiver_stream(
                         pre_hasher,
                     })?;
 
+                    let (flushed_idx, flushed_off) = disk.flushed_pos();
                     on_progress(ProgressUpdate {
                         transferred_bytes: completed_bytes.min(total_bytes),
                         total_bytes,
-                        current_item_index: item_idx as u32,
-                        current_item_offset: start_offset,
+                        current_item_index: flushed_idx,
+                        current_item_offset: flushed_off,
                         item_changed: true,
                     });
 
@@ -776,7 +806,7 @@ pub fn run_receiver_stream(
     // pause/stop/error, and report the final flushed position before returning!
     match res {
         Ok(()) => {
-            let (final_idx, final_off) = disk.flush_and_join()?;
+            let (final_idx, final_off) = disk.flush_and_join_with_keepalive(rx)?;
             on_progress(ProgressUpdate {
                 transferred_bytes: completed_bytes.min(total_bytes),
                 total_bytes,
@@ -788,21 +818,35 @@ pub fn run_receiver_stream(
             Ok(manifest)
         }
         Err(err) => {
-            let flushed = if matches!(err, TransportError::PeerAborted(_)) {
+            let is_abort = matches!(err, TransportError::PeerAborted(_))
+                || spec.abort.as_ref().is_some_and(|a| a.load(Ordering::Acquire));
+            let flushed = if is_abort {
                 disk.cancel_and_join()
             } else {
-                disk.flush_and_join()
+                disk.flush_and_join_with_keepalive(rx)
             };
-            if let Ok((final_idx, final_off)) = flushed {
-                on_progress(ProgressUpdate {
-                    transferred_bytes: completed_bytes.min(total_bytes),
-                    total_bytes,
-                    current_item_index: final_idx,
-                    current_item_offset: final_off,
-                    item_changed: true,
-                });
+            match flushed {
+                Ok((final_idx, final_off)) => {
+                    on_progress(ProgressUpdate {
+                        transferred_bytes: completed_bytes.min(total_bytes),
+                        total_bytes,
+                        current_item_index: final_idx,
+                        current_item_offset: final_off,
+                        item_changed: true,
+                    });
+                    Err(err)
+                }
+                Err(disk_err) => {
+                    // Surface real disk/SHA-256 failures instead of hiding them behind
+                    // a concurrent `Stopped` or `Timeout` so the cursor cannot advance past
+                    // a failed file.
+                    if matches!(err, TransportError::Stopped | TransportError::Timeout) {
+                        Err(disk_err)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
-            Err(err)
         }
     }
 }
@@ -883,6 +927,7 @@ mod tests {
             resume_item_index: 0,
             resume_byte_offset: 150_000,
             resume_part_path: Some(part0),
+            abort: None,
         };
         let manifest = run_receiver_stream(&mut rx, &spec, |_| {}, |_| {}).unwrap();
         tx_handle.join().unwrap();

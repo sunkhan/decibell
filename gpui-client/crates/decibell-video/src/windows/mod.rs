@@ -72,7 +72,7 @@ use crate::decode::{
 use crate::hub::StreamTarget;
 use crate::select::Order;
 
-/// `AVD3D11VADeviceContext` (libavutil/hwcontext_d3d11va.h, FFmpeg 8.0 and 8.1: the same nine
+/// `AVD3D11VADeviceContext` (libavutil/hwcontext_d3d11va.h, FFmpeg 8.0 and 8.1: seven
 /// fields in this order). ffmpeg-sys-next binds none of that header (it needs `d3d11.h`), so
 /// it is declared here, field for field. The COM pointers are raw: FFmpeg owns one reference
 /// to each that is set and releases it with the context.
@@ -93,10 +93,6 @@ struct AvD3d11vaDeviceContext {
     unlock: Option<unsafe extern "C" fn(*mut c_void)>,
     /// `void *lock_ctx`.
     lock_ctx: *mut c_void,
-    /// `UINT BindFlags`: for frames allocated from this device context.
-    bind_flags: u32,
-    /// `UINT MiscFlags`.
-    misc_flags: u32,
 }
 
 /// FFmpeg's `lock`: enters the immediate context's critical section.

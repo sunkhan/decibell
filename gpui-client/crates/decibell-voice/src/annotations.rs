@@ -261,8 +261,54 @@ impl AnnotationController {
         })
     }
 
-    /// Cleanly abort any in-progress laser, drag, or text callout (e.g., on
-    /// permission revocation, Takeover engagement, or closing annotation mode).
+    /// Synchronously clear local drag/laser/text/space state and return `(had_laser, stroke_id)`
+    /// so callers inside `Render::render` can defer any store cleanup via `window.defer`
+    /// without mutating observed entities mid-render or broadcasting after revocation.
+    pub fn take_discard_state(&mut self) -> (bool, Option<u32>) {
+        self.space_held = false;
+        let had_laser = std::mem::take(&mut self.laser_down);
+        self.last_laser_local = None;
+        let stroke_id = self.stroke.take().map(|s| s.id);
+        self.text_draft = None;
+        (had_laser, stroke_id)
+    }
+
+    /// Apply local-only cleanup for a discarded in-progress laser/stroke (never broadcasts
+    /// a finalized stroke after permission revocation or stage teardown).
+    pub fn apply_discard_locally(
+        stream_owner: Uid,
+        had_laser: bool,
+        stroke_id: Option<u32>,
+        cx: &mut App,
+    ) {
+        if !had_laser && stroke_id.is_none() {
+            return;
+        }
+        let model = Model::global(cx).clone();
+        let me = model.auth.read(cx).uid;
+        let focused = model.live.voice.watching.read(cx).focused;
+        let now = Instant::now();
+        model.live.voice.annotations.update(cx, |a, cx| {
+            if had_laser {
+                a.apply(stream_owner, me, &AnnotationMsg::LaserEnd, now, focused, cx);
+            }
+            if let Some(id) = stroke_id {
+                a.apply(stream_owner, me, &AnnotationMsg::RemoveItem { id }, now, focused, cx);
+            }
+        });
+    }
+
+    /// Discard any in-progress laser, drag, or text draft locally (without broadcasting
+    /// a finalized stroke — used when permission is revoked or the call/stage tears down).
+    pub fn discard_active(&mut self, stream_owner: Option<Uid>, cx: &mut App) {
+        let (had_laser, stroke_id) = self.take_discard_state();
+        if let Some(owner) = stream_owner {
+            Self::apply_discard_locally(owner, had_laser, stroke_id, cx);
+        }
+    }
+
+    /// Cleanly finish or abort any in-progress laser, drag, or text callout (e.g., on
+    /// user-initiated Escape, stream switch, or closing annotation mode).
     pub fn cancel_active(&mut self, stream_owner: Option<Uid>, cx: &mut App) {
         self.space_held = false;
         if self.laser_down {

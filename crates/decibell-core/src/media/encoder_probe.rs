@@ -547,7 +547,7 @@ fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String
             );
             match result {
                 Ok(()) => {
-                    report.mark_working_444(candidate, &adapters);
+                    report.mark_working_444(os(), candidate, &adapters);
                     break;
                 }
                 Err(reason) => {
@@ -658,7 +658,7 @@ pub fn note_working(candidate: Candidate, codec: CodecKind) {
 pub fn note_working_444(candidate: Candidate) {
     update(|p| {
         let adapters = p.adapters.clone();
-        p.report.mark_working_444(candidate, &adapters);
+        p.report.mark_working_444(os(), candidate, &adapters);
     });
 }
 

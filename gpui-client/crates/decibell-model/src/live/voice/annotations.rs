@@ -533,9 +533,12 @@ impl Annotations {
             AnnotationMsg::RemoveItem { id } => {
                 if let Some(board) = self.boards.get_mut(&stream_owner) {
                     let before = board.items.len();
+                    // Always key item removal strictly by `(author_uid, id)`: each client's
+                    // `next_item_id` starts at 1, so matching `is_owner` without `author_uid`
+                    // would delete other viewers' items sharing the same sequential ID.
                     board
                         .items
-                        .retain(|it| !(it.id == *id && (is_owner || it.author_uid == from_uid)));
+                        .retain(|it| !(it.id == *id && it.author_uid == from_uid));
                     if board.items.len() != before {
                         cx.notify();
                     }

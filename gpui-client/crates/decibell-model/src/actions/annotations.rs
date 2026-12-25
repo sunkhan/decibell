@@ -185,7 +185,7 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
     let stream_owner = if p.stream_owner_uid > 0 {
         p.stream_owner_uid
     } else {
-        // DM call fallback if stream_owner_uid was 0: peer's stream if they are live, else ours.
+        // Legacy fallback when stream_owner_uid is 0: our stream if live, else peer's stream.
         if model.live.voice.own_stream.read(cx).is_live() {
             me
         } else {
@@ -195,6 +195,11 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
 
     // Host-side authority enforcement for our own active stream.
     if stream_owner == me && p.from_uid != me {
+        // Ignore annotations/sync requests targeting our board when we are not live,
+        // preventing pre-stream or post-stream board poisoning in P2P calls or late packets.
+        if !model.live.voice.own_stream.read(cx).is_live() {
+            return;
+        }
         let (allow, friends_only, blocked) = {
             let s = model.settings.read(cx).get();
             (
@@ -205,6 +210,10 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
         };
         let is_friend = model.live.friends.read(cx).is_friend(p.from_uid);
         let permitted = allow && (!friends_only || is_friend) && !blocked;
+        let in_call = model.live.voice.session.read(cx).call_peer.is_some();
+        // In P2P DM calls, piggyback current policy flags onto unicast replies so any
+        // >400 ms UDP loss of a live policy toggle self-heals with zero extra packets.
+        let p2p_policy = in_call.then_some((allow, friends_only));
 
         if matches!(msg, AnnotationMsg::RequestSync) {
             let now = Instant::now();
@@ -221,11 +230,20 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
                     me,
                     p.from_uid,
                     AnnotationMsg::PermissionState { allowed: false }.encode(),
-                    None,
+                    p2p_policy,
+                    cx,
+                );
+            } else {
+                // Self-heal any previously lost unblock packet (and P2P policy) on resync.
+                dispatch(
+                    me,
+                    p.from_uid,
+                    AnnotationMsg::PermissionState { allowed: true }.encode(),
+                    p2p_policy,
                     cx,
                 );
             }
-            let max_chunk_bytes = if model.live.voice.session.read(cx).call_peer.is_some() {
+            let max_chunk_bytes = if in_call {
                 decibell_core::annotations::SYNC_CHUNK_P2P_BYTES
             } else {
                 decibell_core::annotations::SYNC_CHUNK_COMMUNITY_BYTES
@@ -242,30 +260,36 @@ pub fn on_inbound_annotation(model: &Model, p: &StreamAnnotationPayload, cx: &mu
         }
 
         if !permitted {
-            // Rate-limit revocation replies so blocked or non-friend watchers cannot
-            // amplify host outbound traffic; send both a unicast revocation (which also
-            // populates the server's `blocked_annotators`) and a broadcast `ClearUser`
-            // to purge any marks that leaked to other watchers before the server blocked them.
+            // Rate-limit enforcement replies so blocked or non-friend watchers cannot
+            // amplify host outbound traffic. Only send `PermissionState { allowed: false }`
+            // and `ClearUser` when explicitly blocked — never when annotations are merely
+            // paused or friends-only, otherwise a 20 ms in-flight packet would permanently
+            // block an innocent viewer or erase their earlier legitimate marks.
             let should_enforce = model
                 .live
                 .voice
                 .annotations
                 .update(cx, |a, _| a.allow_deny_reply(me, p.from_uid, Instant::now()));
             if should_enforce {
-                dispatch(
-                    me,
-                    p.from_uid,
-                    AnnotationMsg::PermissionState { allowed: false }.encode(),
-                    None,
-                    cx,
-                );
-                dispatch(
-                    me,
-                    0,
-                    AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
-                    None,
-                    cx,
-                );
+                if blocked {
+                    dispatch(
+                        me,
+                        p.from_uid,
+                        AnnotationMsg::PermissionState { allowed: false }.encode(),
+                        p2p_policy,
+                        cx,
+                    );
+                    dispatch(
+                        me,
+                        0,
+                        AnnotationMsg::ClearUser { target_uid: p.from_uid }.encode(),
+                        None,
+                        cx,
+                    );
+                } else if p2p_policy.is_some() {
+                    // Self-heal dropped P2P policy toggle without touching block state or marks.
+                    dispatch(me, p.from_uid, Vec::new(), p2p_policy, cx);
+                }
             }
             return;
         }

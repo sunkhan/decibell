@@ -194,6 +194,7 @@ struct PendingHandshake {
 
 struct ActiveHandle {
     stop: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
     sock: Option<Arc<MediaSocket>>,
 }
 
@@ -223,6 +224,12 @@ struct TransferEntry {
     /// Deferred `.part` cleanup when cancelling an active receiver worker (deleted after
     /// `DiskWorker` closes its file handle).
     pending_delete_part: Option<PathBuf>,
+    /// Held by the active worker task through `DiskWorker::flush_and_join()` and
+    /// `finish_worker()`, serializing pause -> immediate resume on the same `.part` file.
+    worker_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cooldown for counter-resumes triggered by a peer whose `resume_epoch` lagged behind
+    /// after receiver auto-retries.
+    last_counter_resume: Option<Instant>,
 }
 
 /// Process-global manager stored on `AppState`. Zero threads/sockets at rest.
@@ -275,7 +282,8 @@ impl P2pTransferManager {
                     };
                     let _ = sock.send(&transport::encode_ctrl(&msg));
                 }
-                active.stop.store(true, Ordering::Relaxed);
+                active.abort.store(true, Ordering::Release);
+                active.stop.store(true, Ordering::Release);
             }
             entry.pending_handshake = None;
             entry.outbound_resume_epoch = None;
@@ -518,6 +526,8 @@ pub async fn start_send(
                 active: None,
                 dest_root: None,
                 pending_delete_part: None,
+                worker_lock: Arc::new(tokio::sync::Mutex::new(())),
+                last_counter_resume: None,
             },
         );
     }
@@ -675,7 +685,12 @@ pub async fn accept_offer(
             .values()
             .filter(|e| !e.snapshot.state.is_terminal())
             .filter_map(|e| e.dest_root.as_ref())
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .flat_map(|p| {
+                [
+                    p.to_string_lossy().to_ascii_lowercase(),
+                    with_part(p).to_string_lossy().to_ascii_lowercase(),
+                ]
+            })
             .collect();
         let entry = s
             .p2p_transfers
@@ -701,8 +716,6 @@ pub async fn accept_offer(
             )
         });
         entry.dest_root = Some(dest_root.clone());
-        entry.accepted = true;
-        entry.snapshot.resumable = true;
         entry.snapshot.dest_path = Some(dest_root.to_string_lossy().into_owned());
         entry.snapshot.state = TransferState::Connecting;
         events::emit_p2p_transfer_update(entry.snapshot.clone());
@@ -728,14 +741,14 @@ pub async fn accept_offer(
         let (sock, candidates) = match gathered {
             Ok(g) => g,
             Err(e) => {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_transfer_for_epoch(&state_arc, &transfer_id, 0, e).await;
                 return;
             }
         };
         let local = match call_crypto::generate() {
             Ok(k) => k,
             Err(e) => {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_transfer_for_epoch(&state_arc, &transfer_id, 0, e).await;
                 return;
             }
         };
@@ -754,7 +767,7 @@ pub async fn accept_offer(
         let keys = match crypto::derive_socket_keys(local, &remote_pub, &transfer_id, 0, self_uid, peer_uid) {
             Ok(k) => k,
             Err(e) => {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_transfer_for_epoch(&state_arc, &transfer_id, 0, e).await;
                 return;
             }
         };
@@ -793,8 +806,23 @@ pub async fn accept_offer(
             reason: String::new(),
         };
         if let Err(e) = send_central_signal(&state_arc, sig).await {
-            fail_transfer(&state_arc, &transfer_id, e).await;
+            fail_transfer_for_epoch(&state_arc, &transfer_id, 0, e).await;
             return;
+        }
+
+        // Only mark accepted/resumable once `Accept` was actually handed to Central.
+        {
+            let mut s = state_arc.lock().await;
+            if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
+                if entry.snapshot.state != TransferState::Connecting || entry.resume_epoch != 0 {
+                    return;
+                }
+                entry.accepted = true;
+                entry.snapshot.resumable = true;
+                events::emit_p2p_transfer_update(entry.snapshot.clone());
+            } else {
+                return;
+            }
         }
 
         let spec = ReceiverSpec {
@@ -805,6 +833,7 @@ pub async fn accept_offer(
             resume_item_index: 0,
             resume_byte_offset: 0,
             resume_part_path: None,
+            abort: None,
         };
         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, 0, sock, keys, remote_cands, spec).await;
     });
@@ -888,6 +917,20 @@ pub async fn resume_transfer(
     state_arc: Arc<tokio::sync::Mutex<AppState>>,
     transfer_id: String,
 ) -> Result<(), String> {
+    // Wait for any prior worker (including `DiskWorker::flush_and_join`) to exit before
+    // reading `current_item_index` / `current_item_offset` so Pause -> immediate Resume
+    // never races on the same `.part` file or reads stale offsets.
+    let worker_lock = {
+        let s = state_arc.lock().await;
+        s.p2p_transfers
+            .entries
+            .get(&transfer_id)
+            .map(|e| e.worker_lock.clone())
+    };
+    if let Some(wl) = worker_lock {
+        let _ = wl.lock().await;
+    }
+
     let (peer_uid, peer_name, next_epoch, item_idx, item_off, stun_servers) = {
         let mut s = state_arc.lock().await;
         if s.uid <= 0 {
@@ -903,6 +946,11 @@ pub async fn resume_transfer(
             entry.snapshot.state,
             TransferState::Paused | TransferState::Failed | TransferState::Reconnecting
         ) || !entry.accepted
+            || !entry.snapshot.resumable
+            || match entry.snapshot.direction {
+                TransferDirection::Send => entry.local_batch.is_none(),
+                TransferDirection::Receive => entry.dest_root.is_none(),
+            }
         {
             return Ok(());
         }
@@ -935,14 +983,14 @@ pub async fn resume_transfer(
         let (sock, candidates) = match gathered {
             Ok(g) => g,
             Err(e) => {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_or_retry_reconnect(&state_arc, &transfer_id, Some(next_epoch), e).await;
                 return;
             }
         };
         let local = match call_crypto::generate() {
             Ok(k) => k,
             Err(e) => {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_or_retry_reconnect(&state_arc, &transfer_id, Some(next_epoch), e).await;
                 return;
             }
         };
@@ -980,42 +1028,50 @@ pub async fn resume_transfer(
         sig.resume_item_index = item_idx;
         sig.resume_byte_offset = item_off;
         if let Err(e) = send_central_signal(&state_arc, sig).await {
-            fail_transfer(&state_arc, &transfer_id, e).await;
+            fail_or_retry_reconnect(&state_arc, &transfer_id, Some(next_epoch), e).await;
             return;
         }
 
         // Guard against unanswered Resume signals (e.g. peer offline or lost central frame)
         // so the transfer never stays wedged in Connecting/Reconnecting indefinitely.
+        // If this was an automatic receiver reconnect with attempts remaining, schedule the
+        // next backoff retry instead of aborting at attempt 1/3.
         let state_to = state_arc.clone();
         let tid_to = transfer_id.clone();
         crate::rt::spawn(async move {
             tokio::time::sleep(RESUME_HANDSHAKE_TIMEOUT).await;
-            let mut s = state_to.lock().await;
-            if let Some(entry) = s.p2p_transfers.entries.get_mut(&tid_to) {
-                if entry.resume_epoch == next_epoch
-                    && entry.outbound_resume_epoch == Some(next_epoch)
-                    && entry.active.is_none()
-                    && matches!(
-                        entry.snapshot.state,
-                        TransferState::Connecting | TransferState::Reconnecting
-                    )
-                {
-                    entry.outbound_resume_epoch = None;
-                    entry.pending_handshake = None;
-                    entry.snapshot.state = TransferState::Failed;
-                    entry.snapshot.retry_attempt = 0;
-                    entry.snapshot.speed_bps = 0.0;
-                    entry.snapshot.eta_s = -1;
-                    entry.snapshot.finished_at = Some(now_ms());
-                    entry.snapshot.resumable = entry.accepted;
-                    entry.snapshot.error = Some("Resume timed out — peer did not respond".into());
-                    events::emit_p2p_transfer_update(entry.snapshot.clone());
-                }
+            let timed_out = {
+                let s = state_to.lock().await;
+                s.p2p_transfers.entries.get(&tid_to).is_some_and(|entry| {
+                    entry.resume_epoch == next_epoch
+                        && entry.outbound_resume_epoch == Some(next_epoch)
+                        && entry.active.is_none()
+                        && matches!(
+                            entry.snapshot.state,
+                            TransferState::Connecting | TransferState::Reconnecting
+                        )
+                })
+            };
+            if timed_out {
+                fail_or_retry_reconnect(
+                    &state_to,
+                    &tid_to,
+                    Some(next_epoch),
+                    "Resume timed out — peer did not respond".into(),
+                )
+                .await;
             }
         });
     });
 
     Ok(())
+}
+
+fn resume_transfer_boxed(
+    state_arc: Arc<tokio::sync::Mutex<AppState>>,
+    transfer_id: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+    Box::pin(resume_transfer(state_arc, transfer_id))
 }
 
 pub async fn cancel_transfer(
@@ -1044,7 +1100,8 @@ pub async fn cancel_transfer(
                     let _ = sock.send(&transport::encode_ctrl(&msg));
                 }
             }
-            active.stop.store(true, Ordering::Relaxed);
+            active.abort.store(true, Ordering::Release);
+            active.stop.store(true, Ordering::Release);
             true
         } else {
             false
@@ -1146,6 +1203,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             let preview_items: Vec<TransferItemSummary> = sig
                 .preview_items
                 .iter()
+                .take(MAX_OFFER_PREVIEW_ITEMS)
                 .filter_map(|p| {
                     let (clean, _) = sanitize_remote_rel_path(&p.rel_path).ok()?;
                     Some(TransferItemSummary {
@@ -1205,6 +1263,8 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                         pending_offer_candidates: remote_cands,
                         pending_handshake: None,
                         active: None,
+                        worker_lock: Arc::new(tokio::sync::Mutex::new(())),
+                        last_counter_resume: None,
                         dest_root: None,
                         pending_delete_part: None,
                     },
@@ -1286,7 +1346,11 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
         Kind::Decline => {
             let mut s = state_arc.lock().await;
             if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
+                if entry.snapshot.peer_uid != sig.from_uid
+                    || entry.snapshot.state.is_terminal()
+                    || !entry.accepted
+                    || !entry.snapshot.resumable
+                {
                     return;
                 }
                 clear_entry_payloads(entry);
@@ -1321,7 +1385,13 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
         }
 
         Kind::PeerOffline => {
-            fail_transfer(&state_arc, &transfer_id, "Recipient is offline".into()).await;
+            fail_or_retry_reconnect(
+                &state_arc,
+                &transfer_id,
+                None,
+                "Recipient is offline".into(),
+            )
+            .await;
         }
 
         Kind::NotAllowed => {
@@ -1339,11 +1409,16 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
-                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
+                if entry.snapshot.peer_uid != sig.from_uid
+                    || entry.snapshot.state.is_terminal()
+                    || !entry.accepted
+                    || !entry.snapshot.resumable
+                {
                     return;
                 }
                 let had_active = if let Some(active) = entry.active.take() {
-                    active.stop.store(true, Ordering::Relaxed);
+                    active.abort.store(true, Ordering::Release);
+                    active.stop.store(true, Ordering::Release);
                     true
                 } else {
                     false
@@ -1454,28 +1529,53 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 if entry.snapshot.peer_uid != sig.from_uid {
                     return;
                 }
-                if !matches!(
-                    entry.snapshot.state,
-                    TransferState::Paused
-                        | TransferState::Failed
-                        | TransferState::Connecting
-                        | TransferState::Reconnecting
-                ) {
+                if !entry.accepted
+                    || !entry.snapshot.resumable
+                    || !matches!(
+                        entry.snapshot.state,
+                        TransferState::Paused
+                            | TransferState::Failed
+                            | TransferState::Connecting
+                            | TransferState::Reconnecting
+                    )
+                    || match entry.snapshot.direction {
+                        TransferDirection::Send => entry.local_batch.is_none(),
+                        TransferDirection::Receive => entry.dest_root.is_none(),
+                    }
+                {
                     return;
                 }
-                // Guard against epoch rollback and simultaneous Resume glare:
-                // - Strictly older epoch: ignore.
+                // Guard against epoch rollback, asymmetric epoch skew, and simultaneous glare:
                 // - Equal epoch with our own outbound Resume (including mid-STUN gather):
                 //   lower UID wins as initiator (keeps waiting for ResumeAccept); higher UID
                 //   yields and accepts the peer's Resume.
-                // - Equal epoch without outbound Resume: ignore duplicate.
-                if epoch < entry.resume_epoch {
-                    return;
-                }
-                if epoch == entry.resume_epoch {
-                    if entry.outbound_resume_epoch != Some(epoch)
-                        || self_uid < entry.snapshot.peer_uid
-                    {
+                // - Older/equal epoch while we are Paused/Failed with no outbound Resume
+                //   (e.g. our receiver auto-retries advanced our epoch while peer was offline):
+                //   counter-initiate `resume_transfer()` at `resume_epoch + 1` (rate-limited)
+                //   so both sides synchronize in 1 RTT instead of failing 4 × 25 s.
+                if epoch <= entry.resume_epoch {
+                    let is_glare = epoch == entry.resume_epoch
+                        && entry.outbound_resume_epoch == Some(epoch);
+                    if is_glare {
+                        if self_uid < entry.snapshot.peer_uid {
+                            return;
+                        }
+                    } else {
+                        let should_counter = entry.outbound_resume_epoch.is_none()
+                            && entry.accepted
+                            && entry.snapshot.resumable
+                            && matches!(
+                                entry.snapshot.state,
+                                TransferState::Paused | TransferState::Failed
+                            )
+                            && entry
+                                .last_counter_resume
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                        if should_counter {
+                            entry.last_counter_resume = Some(Instant::now());
+                            drop(s);
+                            let _ = resume_transfer(state_arc.clone(), transfer_id.clone()).await;
+                        }
                         return;
                     }
                 }
@@ -1490,24 +1590,22 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 entry.snapshot.retry_attempt = 0;
                 entry.snapshot.error = None;
                 events::emit_p2p_transfer_update(entry.snapshot.clone());
-                let part = current_part_path(entry);
                 (
                     self_uid,
                     entry.snapshot.peer_uid,
                     entry.snapshot.peer_name.clone(),
                     entry.snapshot.direction,
-                    entry.local_batch.clone(),
-                    entry.dest_root.clone(),
-                    entry.snapshot.is_folder,
-                    entry.snapshot.file_count,
-                    entry.snapshot.total_bytes,
-                    entry.current_item_index,
-                    entry.current_item_offset,
-                    part,
+                    entry.worker_lock.clone(),
                     stun_servers,
                 )
             };
-            let (self_uid, peer_uid, peer_name, dir, batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path, stun_servers) = info;
+            let (self_uid, peer_uid, peer_name, dir, worker_lock, stun_servers) = info;
+
+            // Ensure any previous worker's `DiskWorker::flush_and_join()` has finished so
+            // we read exact flushed offsets and never race on the same `.part` file.
+            {
+                let _ = worker_lock.lock().await;
+            }
 
             let gathered = crate::rt::spawn_blocking(move || gather_single_socket(stun_servers))
                 .await
@@ -1516,14 +1614,14 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             let (sock, candidates) = match gathered {
                 Ok(g) => g,
                 Err(e) => {
-                    fail_transfer(&state_arc, &transfer_id, e).await;
+                    fail_transfer_for_epoch(&state_arc, &transfer_id, epoch, e).await;
                     return;
                 }
             };
             let local = match call_crypto::generate() {
                 Ok(k) => k,
                 Err(e) => {
-                    fail_transfer(&state_arc, &transfer_id, e).await;
+                    fail_transfer_for_epoch(&state_arc, &transfer_id, epoch, e).await;
                     return;
                 }
             };
@@ -1541,20 +1639,44 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             let keys = match crypto::derive_socket_keys(local, &sig.pub_key, &transfer_id, epoch, self_uid, peer_uid) {
                 Ok(k) => k,
                 Err(e) => {
-                    fail_transfer(&state_arc, &transfer_id, e).await;
+                    fail_transfer_for_epoch(&state_arc, &transfer_id, epoch, e).await;
                     return;
                 }
             };
-            // Re-check state after STUN gather: user may have cancelled/paused or a newer epoch arrived.
-            {
+            // Re-check state after STUN gather & snapshot flushed resume offsets after `worker_lock`.
+            let resume_data = {
                 let s = state_arc.lock().await;
-                let still_valid = s.p2p_transfers.entries.get(&transfer_id).is_some_and(|e| {
-                    e.snapshot.state == TransferState::Connecting && e.resume_epoch == epoch
-                });
-                if !still_valid {
-                    return;
-                }
-            }
+                s.p2p_transfers
+                    .entries
+                    .get(&transfer_id)
+                    .filter(|e| {
+                        e.snapshot.state == TransferState::Connecting
+                            && e.resume_epoch == epoch
+                            && e.accepted
+                            && e.snapshot.resumable
+                            && match dir {
+                                TransferDirection::Send => e.local_batch.is_some(),
+                                TransferDirection::Receive => e.dest_root.is_some(),
+                            }
+                    })
+                    .map(|e| {
+                        (
+                            e.local_batch.clone(),
+                            e.dest_root.clone(),
+                            e.snapshot.is_folder,
+                            e.snapshot.file_count,
+                            e.snapshot.total_bytes,
+                            e.current_item_index,
+                            e.current_item_offset,
+                            current_part_path(e),
+                        )
+                    })
+            };
+            let Some((batch, dest_root, is_folder, file_count, total_bytes, item_idx, item_off, part_path)) =
+                resume_data
+            else {
+                return;
+            };
             let mut reply = empty_signal(Kind::ResumeAccept, transfer_id.clone(), peer_uid);
             reply.pub_key = pub_key;
             reply.pub_key_sig = pub_key_sig;
@@ -1562,7 +1684,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
             reply.candidates = candidates;
             reply.resume_epoch = epoch;
             if let Err(e) = send_central_signal(&state_arc, reply).await {
-                fail_transfer(&state_arc, &transfer_id, e).await;
+                fail_transfer_for_epoch(&state_arc, &transfer_id, epoch, e).await;
                 return;
             }
             match dir {
@@ -1581,6 +1703,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_item_index: item_idx,
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
+                            abort: None,
                         };
                         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, sock, keys, remote_cands, spec).await;
                     }
@@ -1636,7 +1759,11 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                 let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
                     return;
                 };
-                if entry.snapshot.peer_uid != sig.from_uid || entry.snapshot.state.is_terminal() {
+                if entry.snapshot.peer_uid != sig.from_uid
+                    || entry.snapshot.state.is_terminal()
+                    || !entry.accepted
+                    || !entry.snapshot.resumable
+                {
                     return;
                 }
                 let Some(hs) = entry.pending_handshake.take() else {
@@ -1686,6 +1813,7 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
                             resume_item_index: item_idx,
                             resume_byte_offset: item_off,
                             resume_part_path: part_path,
+                            abort: None,
                         };
                         spawn_receiver_worker(state_arc, transfer_id, self_uid, peer_uid, epoch, hs.sock, keys, remote_cands, spec).await;
                     }
@@ -1697,18 +1825,34 @@ async fn dispatch_signal(state_arc: Arc<tokio::sync::Mutex<AppState>>, sig: P2pT
     }
 }
 
-fn current_part_path(entry: &TransferEntry) -> Option<PathBuf> {
-    if entry.snapshot.direction != TransferDirection::Receive {
+fn part_path_for(
+    direction: TransferDirection,
+    dest_root: Option<&std::path::Path>,
+    is_folder: bool,
+    manifest: Option<&BatchManifest>,
+    item_index: u32,
+) -> Option<PathBuf> {
+    if direction != TransferDirection::Receive {
         return None;
     }
-    let dest_root = entry.dest_root.as_ref()?;
-    if !entry.snapshot.is_folder {
+    let dest_root = dest_root?;
+    if !is_folder {
         return Some(with_part(dest_root));
     }
-    let manifest = entry.remote_manifest.as_ref()?;
-    let item = manifest.items.get(entry.current_item_index as usize)?;
+    let manifest = manifest?;
+    let item = manifest.items.get(item_index as usize)?;
     let (_, rel) = sanitize_remote_rel_path(&item.rel_path).ok()?;
     Some(with_part(&dest_root.join(rel)))
+}
+
+fn current_part_path(entry: &TransferEntry) -> Option<PathBuf> {
+    part_path_for(
+        entry.snapshot.direction,
+        entry.dest_root.as_deref(),
+        entry.snapshot.is_folder,
+        entry.remote_manifest.as_ref(),
+        entry.current_item_index,
+    )
 }
 
 fn empty_signal(kind: p2p_transfer_signal::Kind, transfer_id: String, to_uid: i64) -> P2pTransferSignal {
@@ -1733,6 +1877,121 @@ fn empty_signal(kind: p2p_transfer_signal::Kind, transfer_id: String, to_uid: i6
         resume_item_index: 0,
         resume_byte_offset: 0,
         reason: String::new(),
+    }
+}
+
+async fn fail_transfer_for_epoch(
+    state_arc: &Arc<tokio::sync::Mutex<AppState>>,
+    transfer_id: &str,
+    expected_epoch: u32,
+    reason: String,
+) {
+    let mut s = state_arc.lock().await;
+    if let Some(entry) = s.p2p_transfers.entries.get_mut(transfer_id) {
+        if entry.resume_epoch != expected_epoch
+            || !matches!(
+                entry.snapshot.state,
+                TransferState::Preparing | TransferState::Connecting | TransferState::Reconnecting
+            )
+        {
+            return;
+        }
+        entry.active = None;
+        entry.pending_handshake = None;
+        entry.outbound_resume_epoch = None;
+        if !entry.snapshot.resumable {
+            clear_entry_payloads(entry);
+        }
+        entry.snapshot.state = TransferState::Failed;
+        entry.snapshot.retry_attempt = 0;
+        entry.snapshot.speed_bps = 0.0;
+        entry.snapshot.eta_s = -1;
+        entry.snapshot.error = Some(reason);
+        entry.snapshot.finished_at = Some(now_ms());
+        events::emit_p2p_transfer_update(entry.snapshot.clone());
+    }
+}
+
+/// Handle a transient reconnect/resume failure (gather/send error, 25 s timeout, or
+/// `PeerOffline`). When the receiver is in `Reconnecting` with auto-retry attempts left,
+/// schedules the next backoff attempt instead of aborting at attempt 1/3.
+async fn fail_or_retry_reconnect(
+    state_arc: &Arc<tokio::sync::Mutex<AppState>>,
+    transfer_id: &str,
+    expected_epoch: Option<u32>,
+    reason: String,
+) {
+    let next_auto_retry = {
+        let mut s = state_arc.lock().await;
+        let Some(entry) = s.p2p_transfers.entries.get_mut(transfer_id) else {
+            return;
+        };
+        if entry.snapshot.state.is_terminal() {
+            return;
+        }
+        if let Some(ep) = expected_epoch {
+            if entry.resume_epoch != ep {
+                return;
+            }
+        } else if matches!(
+            entry.snapshot.state,
+            TransferState::Paused | TransferState::Active
+        ) {
+            // Do not overwrite Paused/Active with Failed on a bounced `PeerOffline`.
+            return;
+        }
+        if entry.snapshot.state == TransferState::Reconnecting
+            && entry.snapshot.direction == TransferDirection::Receive
+            && entry.accepted
+            && entry.snapshot.resumable
+            && entry.auto_retries_used < MAX_AUTO_RETRIES
+        {
+            entry.outbound_resume_epoch = None;
+            entry.pending_handshake = None;
+            entry.auto_retries_used += 1;
+            let attempt = entry.auto_retries_used;
+            entry.snapshot.retry_attempt = attempt;
+            events::emit_p2p_transfer_update(entry.snapshot.clone());
+            Some((attempt, entry.resume_epoch))
+        } else {
+            entry.active = None;
+            entry.pending_handshake = None;
+            entry.outbound_resume_epoch = None;
+            entry.snapshot.resumable = entry.accepted && entry.snapshot.resumable;
+            if !entry.snapshot.resumable {
+                clear_entry_payloads(entry);
+            }
+            entry.snapshot.state = TransferState::Failed;
+            entry.snapshot.retry_attempt = 0;
+            entry.snapshot.speed_bps = 0.0;
+            entry.snapshot.eta_s = -1;
+            entry.snapshot.error = Some(reason);
+            entry.snapshot.finished_at = Some(now_ms());
+            events::emit_p2p_transfer_update(entry.snapshot.clone());
+            None
+        }
+    };
+
+    if let Some((attempt, epoch_snap)) = next_auto_retry {
+        let state_retry = state_arc.clone();
+        let tid_retry = transfer_id.to_string();
+        crate::rt::spawn(async move {
+            let delay = RETRY_BACKOFFS_SECS
+                .get((attempt as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(10);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let still_reconnecting = {
+                let s = state_retry.lock().await;
+                s.p2p_transfers.entries.get(&tid_retry).is_some_and(|e| {
+                    e.snapshot.state == TransferState::Reconnecting
+                        && e.resume_epoch == epoch_snap
+                })
+            };
+            if still_reconnecting {
+                let _ = resume_transfer_boxed(state_retry, tid_retry).await;
+            }
+        });
     }
 }
 
@@ -1777,28 +2036,40 @@ async fn spawn_sender_worker(
     let self_id = self_uid.to_string();
     let sealed = Arc::new(MediaSocket::sealed(sock, keys, &self_id));
     let stop = Arc::new(AtomicBool::new(false));
-    let upload_limit = {
+    let abort = Arc::new(AtomicBool::new(false));
+    let (upload_limit, worker_lock) = {
         let mut s = state_arc.lock().await;
-        if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-            if entry.resume_epoch != epoch || entry.snapshot.state.is_terminal() {
+        let wl = if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
+            if entry.resume_epoch != epoch
+                || !matches!(
+                    entry.snapshot.state,
+                    TransferState::Connecting | TransferState::Reconnecting
+                )
+            {
                 return;
             }
             if let Some(prev) = entry.active.replace(ActiveHandle {
                 stop: stop.clone(),
+                abort: abort.clone(),
                 sock: Some(sealed.clone()),
             }) {
                 prev.stop.store(true, Ordering::Relaxed);
             }
+            entry.worker_lock.clone()
         } else {
             return;
-        }
-        s.p2p_transfers.upload_limit_bps.clone()
+        };
+        (s.p2p_transfers.upload_limit_bps.clone(), wl)
     };
 
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
     let stop_finish = stop.clone();
     crate::rt::spawn(async move {
+        let _worker_guard = worker_lock.lock_owned().await;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let stop_w = stop.clone();
         let sealed_w = sealed.clone();
         let state_prog = state_bg.clone();
@@ -1947,35 +2218,60 @@ async fn spawn_receiver_worker(
     let self_id = self_uid.to_string();
     let sealed = Arc::new(MediaSocket::sealed(sock, keys, &self_id));
     let stop = Arc::new(AtomicBool::new(false));
-    let download_limit = {
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut spec = spec;
+    spec.abort = Some(abort.clone());
+    let (download_limit, worker_lock) = {
         let mut s = state_arc.lock().await;
-        if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
-            if entry.resume_epoch != epoch || entry.snapshot.state.is_terminal() {
+        let wl = if let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) {
+            if entry.resume_epoch != epoch
+                || !matches!(
+                    entry.snapshot.state,
+                    TransferState::Connecting | TransferState::Reconnecting
+                )
+            {
                 return;
             }
             if let Some(prev) = entry.active.replace(ActiveHandle {
                 stop: stop.clone(),
+                abort: abort.clone(),
                 sock: Some(sealed.clone()),
             }) {
                 prev.stop.store(true, Ordering::Relaxed);
             }
+            entry.worker_lock.clone()
         } else {
             return;
-        }
-        s.p2p_transfers.download_limit_bps.clone()
+        };
+        (s.p2p_transfers.download_limit_bps.clone(), wl)
     };
 
     let state_bg = state_arc.clone();
     let tid = transfer_id.clone();
     let stop_finish = stop.clone();
     crate::rt::spawn(async move {
+        let _worker_guard = worker_lock.lock_owned().await;
+        if stop.load(Ordering::Relaxed) {
+            finish_worker(
+                state_bg,
+                tid,
+                peer_uid,
+                epoch,
+                stop_finish,
+                Ok(Err(TransportError::Stopped)),
+                None,
+                None,
+            )
+            .await;
+            return;
+        }
         let stop_w = stop.clone();
         let sealed_w = sealed.clone();
         let state_prog = state_bg.clone();
         let tid_prog = tid.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
-        let outcome = crate::rt::spawn_blocking(move || -> (Result<BatchManifest, TransportError>, Option<(u32, u64, u64)>) {
+        let outcome = crate::rt::spawn_blocking(move || -> (Result<BatchManifest, TransportError>, Option<BatchManifest>, Option<(u32, u64, u64)>) {
             let punched = match punch::punch(&sealed_w, &self_id, &remote_cands, PUNCH_DEADLINE, &stop_w) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1987,6 +2283,7 @@ async fn spawn_receiver_worker(
                             ),
                             PunchError::Io(m) => TransportError::Io(m),
                         }),
+                        None,
                         None,
                     );
                 }
@@ -2031,6 +2328,7 @@ async fn spawn_receiver_worker(
             let mut last_speed_bytes: Option<u64> = None;
             let mut ewma_bps: f64 = 0.0;
             let mut latest_pos: Option<(u32, u64, u64)> = None;
+            let mut captured_manifest: Option<BatchManifest> = None;
 
             let state_m = state_prog.clone();
             let tid_m = tid_prog.clone();
@@ -2040,6 +2338,7 @@ async fn spawn_receiver_worker(
                 &mut receiver,
                 &spec,
                 |manifest| {
+                    captured_manifest = Some(manifest.clone());
                     let st = state_m.clone();
                     let id = tid_m.clone();
                     let stop_chk = stop_m.clone();
@@ -2111,16 +2410,16 @@ async fn spawn_receiver_worker(
                     }
                 },
             );
-            (res, latest_pos)
+            (res, captured_manifest, latest_pos)
         })
         .await;
 
         match outcome {
-            Ok((Ok(manifest), latest_pos)) => {
+            Ok((Ok(manifest), _, latest_pos)) => {
                 finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Ok(())), Some(manifest), latest_pos).await
             }
-            Ok((Err(e), latest_pos)) => {
-                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), None, latest_pos).await
+            Ok((Err(e), captured_manifest, latest_pos)) => {
+                finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Ok(Err(e)), captured_manifest, latest_pos).await
             }
             Err(j) => {
                 finish_worker(state_bg, tid, peer_uid, epoch, stop_finish, Err(j), None, None).await
@@ -2147,25 +2446,56 @@ async fn finish_worker(
         let Some(entry) = s.p2p_transfers.entries.get_mut(&transfer_id) else {
             return;
         };
-        // Even if `pause_transfer` or `cancel_transfer` already took `entry.active`,
-        // persist flushed resume offsets (for pause) and run any deferred `.part` cleanup
-        // now that `DiskWorker` has closed its file handle.
-        if matches!(outcome, Ok(Err(TransportError::Stopped))) {
-            if entry.resume_epoch == epoch && entry.snapshot.state == TransferState::Paused {
-                if let Some((idx, off, xfer)) = final_pos {
-                    entry.current_item_index = idx;
-                    entry.current_item_offset = off;
-                    entry.snapshot.transferred_bytes = xfer.max(entry.snapshot.transferred_bytes);
+        // 1. If the transfer was already cancelled (local Cancel or Central Kind::Cancel
+        //    already transitioned state and stashed `pending_delete_part`), always drain
+        //    `pending_delete_part` AND clean up any active `.part` from `final_pos` regardless
+        //    of whether the worker exited with `Stopped` or `PeerAborted`.
+        if entry.snapshot.state == TransferState::Cancelled {
+            let mut dels = Vec::new();
+            if let Some(p) = entry.pending_delete_part.take() {
+                dels.push(p);
+            }
+            if let Some((idx, _, _)) = final_pos {
+                if let Some(p) = part_path_for(
+                    entry.snapshot.direction,
+                    entry.dest_root.as_deref(),
+                    entry.snapshot.is_folder,
+                    received_manifest.as_ref().or(entry.remote_manifest.as_ref()),
+                    idx,
+                ) {
+                    if !dels.contains(&p) {
+                        dels.push(p);
+                    }
                 }
             }
-            let pending_del = entry.pending_delete_part.take();
             drop(s);
-            if let Some(p) = pending_del {
+            if !dels.is_empty() {
                 let _ = crate::rt::spawn_blocking(move || {
-                    let _ = std::fs::remove_file(p);
+                    for p in dels {
+                        let _ = std::fs::remove_file(p);
+                    }
                 })
                 .await;
             }
+            return;
+        }
+
+        // 2. Because `worker_lock` strictly serializes worker execution, persist flushed
+        //    resume offsets and `received_manifest` for any non-terminal transfer even if
+        //    `Kind::Pause` already took `entry.active` or a fast `Kind::Resume` already
+        //    bumped `entry.resume_epoch` while awaiting `worker_lock`.
+        if !entry.snapshot.state.is_terminal() && epoch <= entry.resume_epoch {
+            if let Some((idx, off, xfer)) = final_pos {
+                entry.current_item_index = idx;
+                entry.current_item_offset = off;
+                entry.snapshot.transferred_bytes = xfer.max(entry.snapshot.transferred_bytes);
+            }
+            if let Some(m) = received_manifest {
+                entry.remote_manifest = Some(m);
+            }
+        }
+
+        if matches!(outcome, Ok(Err(TransportError::Stopped))) {
             return;
         }
         // Ignore exits from superseded workers (e.g. a slow-exiting prior epoch).
@@ -2178,14 +2508,6 @@ async fn finish_worker(
             return;
         }
         entry.active = None;
-        if let Some((idx, off, xfer)) = final_pos {
-            entry.current_item_index = idx;
-            entry.current_item_offset = off;
-            entry.snapshot.transferred_bytes = xfer.max(entry.snapshot.transferred_bytes);
-        }
-        if let Some(m) = received_manifest {
-            entry.remote_manifest = Some(m);
-        }
         match outcome {
             Ok(Ok(())) => {
                 clear_entry_payloads(entry);
