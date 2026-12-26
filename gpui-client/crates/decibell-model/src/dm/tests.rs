@@ -166,3 +166,159 @@ fn deletes_and_edits_move_the_preview(cx: &mut TestAppContext) {
         assert_eq!(&*l.sorted(), &[5, PEER]);
     });
 }
+
+#[gpui::test]
+fn close_dm_hides_persists_and_reopens_on_new_message_or_open(cx: &mut TestAppContext) {
+    use decibell_core::events::{DmConversationPreviewPayload, DmConversationsReceivedPayload, MessageReceivedPayload};
+    use crate::Model;
+    use crate::stores::navigation::ActiveView;
+
+    let model = cx.update(|cx| {
+        let model = Model::init(cx, None);
+        model.auth.update(cx, |a, cx| {
+            a.uid = ME;
+            a.username = Some("me".into());
+            a.is_authenticated = true;
+            cx.notify();
+        });
+        model.dm.list.update(cx, |l, _| l.set_own_uid(ME));
+        model
+    });
+
+    let preview = |peer_uid: Uid, name: &str, last_message_id: i64, unread_count: i64| DmConversationPreviewPayload {
+        peer: name.into(),
+        peer_uid,
+        last_message_id,
+        last_message_sender: name.into(),
+        last_message_sender_uid: peer_uid,
+        last_message_content: format!("msg {last_message_id}"),
+        last_timestamp: 1000 + last_message_id,
+        unread_count,
+        encrypted: false,
+        decrypt_error: String::new(),
+    };
+
+    // Hydrate two conversations and open PEER (4) while peer 5 stays inactive.
+    cx.update(|cx| {
+        crate::events::dm::dm_conversations_received(
+            &model,
+            DmConversationsReceivedPayload {
+                conversations: vec![preview(PEER, "carol", 10, 0), preview(5, "dave", 20, 1)],
+            },
+            cx,
+        );
+        crate::actions::dm::open_dm(PEER, "carol".into(), cx);
+    });
+    cx.read(|cx| {
+        assert_eq!(model.nav.read(cx).active_view, ActiveView::Dm);
+        assert_eq!(model.dm.list.read(cx).active_peer, Some(PEER));
+        assert!(model.dm.list.read(cx).get(5).is_some());
+    });
+
+    // 1. Closing inactive peer 5 removes it from the list without leaving PEER's view.
+    cx.update(|cx| crate::actions::dm::close_dm(5, cx));
+    cx.read(|cx| {
+        assert!(model.dm.list.read(cx).get(5).is_none());
+        assert_eq!(model.dm.list.read(cx).active_peer, Some(PEER));
+        assert_eq!(model.nav.read(cx).active_view, ActiveView::Dm);
+        assert_eq!(model.settings.read(cx).get().closed_dm_uids.get("5"), Some(&20));
+    });
+
+    // 2. Closing active PEER removes it, clears active_peer, and switches view to Home.
+    cx.update(|cx| crate::actions::dm::close_dm(PEER, cx));
+    cx.read(|cx| {
+        assert!(model.dm.list.read(cx).get(PEER).is_none());
+        assert_eq!(model.dm.list.read(cx).active_peer, None);
+        assert_eq!(model.nav.read(cx).active_view, ActiveView::Home);
+        assert_eq!(model.settings.read(cx).get().closed_dm_uids.get(&PEER.to_string()), Some(&10));
+    });
+
+    // 3. Re-hydration on reconnect/restart with no newer messages keeps both closed.
+    cx.update(|cx| {
+        crate::events::dm::dm_conversations_received(
+            &model,
+            DmConversationsReceivedPayload {
+                conversations: vec![preview(PEER, "carol", 10, 0), preview(5, "dave", 20, 1)],
+            },
+            cx,
+        );
+    });
+    cx.read(|cx| {
+        assert!(model.dm.list.read(cx).is_empty(), "closed DMs stay hidden until a newer message arrives");
+    });
+
+    // 4. Re-hydration with a newer message for peer 5 (id 21 > 20) reopens peer 5 only.
+    cx.update(|cx| {
+        crate::events::dm::dm_conversations_received(
+            &model,
+            DmConversationsReceivedPayload {
+                conversations: vec![preview(PEER, "carol", 10, 0), preview(5, "dave", 21, 2)],
+            },
+            cx,
+        );
+    });
+    cx.read(|cx| {
+        assert!(model.dm.list.read(cx).get(PEER).is_none());
+        assert!(model.dm.list.read(cx).get(5).is_some());
+        assert!(!model.settings.read(cx).get().closed_dm_uids.contains_key("5"));
+    });
+
+    // 5. Live incoming DM for closed PEER automatically un-closes and reappears with unread.
+    cx.update(|cx| {
+        crate::events::dm::message_received(
+            &model,
+            MessageReceivedPayload {
+                context: "dm".into(),
+                server_id: String::new(),
+                id: 11,
+                sender: "carol".into(),
+                sender_uid: PEER,
+                recipient: "me".into(),
+                recipient_uid: ME,
+                content: "hey again".into(),
+                timestamp: "2000".into(),
+                nonce: String::new(),
+                encrypted: false,
+                decrypt_error: String::new(),
+                reply_to: 0,
+                reply_to_sender: String::new(),
+                reply_to_sender_uid: 0,
+                reply_to_content: String::new(),
+                reply_to_attachment_kinds: Vec::new(),
+                edited_at: 0,
+                attachments: Vec::new(),
+                encrypted_attachments: Vec::new(),
+                suppress_embeds: false,
+                thread_id: String::new(),
+                thread_name: String::new(),
+                thread_message_count: 0,
+                thread_last_activity_at: 0,
+                thread_archived: false,
+                thread_locked: false,
+                mentions_everyone: false,
+                mentioned_uids: Vec::new(),
+                mentioned_role_ids: Vec::new(),
+                reactions: Vec::new(),
+            },
+            cx,
+        );
+    });
+    cx.read(|cx| {
+        let conv = model.dm.list.read(cx).get(PEER).expect("reappeared on live DM");
+        assert_eq!(conv.unread, 1);
+        assert!(!model.settings.read(cx).get().closed_dm_uids.contains_key(&PEER.to_string()));
+    });
+
+    // 6. Closing again and manually re-opening via open_dm restores it and clears closed_dm_uids.
+    cx.update(|cx| {
+        crate::actions::dm::close_dm(PEER, cx);
+        assert!(model.dm.list.read(cx).get(PEER).is_none());
+        crate::actions::dm::open_dm(PEER, "carol".into(), cx);
+    });
+    cx.read(|cx| {
+        assert!(model.dm.list.read(cx).get(PEER).is_some());
+        assert_eq!(model.dm.list.read(cx).active_peer, Some(PEER));
+        assert_eq!(model.nav.read(cx).active_view, ActiveView::Dm);
+        assert!(!model.settings.read(cx).get().closed_dm_uids.contains_key(&PEER.to_string()));
+    });
+}

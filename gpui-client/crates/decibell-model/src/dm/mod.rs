@@ -233,6 +233,33 @@ impl DmList {
         }
     }
 
+    /// Close a DM conversation locally (removes it from the sidebar list while keeping history on
+    /// central). Clears `active_peer` / `displayed` / `reading` if they pointed to `peer`.
+    pub fn close(&mut self, peer: Uid, cx: &mut Context<Self>) -> bool {
+        let removed = self.conversations.remove(&peer).is_some();
+        let was_active = self.active_peer == Some(peer);
+        if was_active {
+            self.active_peer = None;
+        }
+        if self.displayed == Some(peer) {
+            self.displayed = None;
+        }
+        if self.reading == Some(peer) {
+            self.reading = None;
+        }
+        self.sending.remove(&peer);
+        if self.send_error.as_ref().is_some_and(|(p, _)| *p == peer) {
+            self.send_error = None;
+        }
+        if was_active {
+            cx.emit(DmEvent::ActiveChanged);
+        }
+        if removed || was_active {
+            self.changed(peer, cx);
+        }
+        removed || was_active
+    }
+
     fn changed(&mut self, peer: Uid, cx: &mut Context<Self>) {
         *self.sorted.borrow_mut() = None;
         cx.emit(DmEvent::Changed(peer));

@@ -6,8 +6,10 @@
 //! focus ring (after keyboard input only); Enter / Space open the conversation; ↑ / ↓ (Home / End)
 //! move along the list, which keeps the focused row in view. Nothing changes for the pointer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use decibell_common::{
     ActivityBadge, ActivityLine, AvatarDot, StatusMessageText, StreamingBadge, StreamingLine, UserAvatar, Watch,
@@ -18,6 +20,7 @@ use decibell_model::regional::Regional;
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::notifications::{NotificationKey, NotificationSettingsEvent, unix_now_secs};
 use decibell_model::{Model, Uid, actions};
+use decibell_ui::motion;
 use decibell_ui::{
     ActiveTheme as _, ContextMenu, DismissEvent, FontRole, Icon, IconName, Label, MenuEntry, MenuItem, ScrollAlign,
     ScrollArea, ScrollHandle, StripHandle, title_tooltip,
@@ -64,13 +67,36 @@ fn unread_badge(unread: i64, border: gpui::Hsla, ink: &Ink, min_width: bool) -> 
         .child(Label::new(unread_label(unread)).size(10.).line_height(10.).weight(600.).color(gpui::white()))
 }
 
+/// Smooth exit animation when closing a DM row: content glides subtly left and fades out
+/// over the first 60%, while the row's height collapses gracefully so rows beneath rise up.
+const CLOSE_DURATION: Duration = Duration::from_millis(250);
+const CLOSE_SLIDE_PX: f32 = 14.;
+
+/// Snapshot of a DM row currently animating out after being closed.
+struct ClosingRow {
+    peer: Uid,
+    name: SharedString,
+    was_active: bool,
+    is_muted: bool,
+    height: f32,
+    /// Peers visually below this row when closed, preserving exact slot order across rapid closes.
+    after_peers: Vec<Uid>,
+    started: Instant,
+}
+
 /// The conversation list (the default of [`crate::Slot::DmList`]).
 pub struct DmRows {
     scroll: ScrollHandle,
     /// Each row's focus handle.
     focus: HashMap<Uid, FocusHandle>,
-    /// The rows in drawn order (the arrow keys' path).
+    /// The live rows in drawn order (the arrow keys' path).
     order: Vec<Uid>,
+    /// Combined visual order (live + closing rows) as last drawn, for anchoring rapid closes.
+    visual_order: Vec<Uid>,
+    /// Last measured height of each live row, so height collapse starts pixel-exact.
+    row_heights: Rc<RefCell<HashMap<Uid, f32>>>,
+    /// Rows currently animating out after being closed.
+    closing: Vec<ClosingRow>,
     /// The row that had the focus at the last render: a newly focused one is brought into view.
     focused: Option<Uid>,
     /// Right-click context menu on a DM row: `(position, peer_uid)`.
@@ -94,11 +120,53 @@ impl DmRows {
             scroll: ScrollHandle::new(),
             focus: HashMap::new(),
             order: Vec::new(),
+            visual_order: Vec::new(),
+            row_heights: Rc::new(RefCell::new(HashMap::new())),
+            closing: Vec::new(),
             focused: None,
             dm_menu: None,
             dm_menu_expand: NotifMenuExpand::default(),
             _watch: watch,
         }
+    }
+
+    /// Close `peer`'s DM conversation with a smooth exit animation (or immediately with reduced motion).
+    fn close_row(&mut self, peer: Uid, cx: &mut Context<Self>) {
+        if !cx.reduce_motion() {
+            let model = Model::global(cx);
+            let in_dm = model.nav.read(cx).active_view == ActiveView::Dm;
+            let now = unix_now_secs();
+            let is_muted = model.notifications.read(cx).is_dm_muted(peer, now);
+            let snapshot = {
+                let list = model.dm.list.read(cx);
+                list.get(peer).map(|c| {
+                    let was_active = in_dm && list.active_peer == Some(peer);
+                    (name_of(c, cx), was_active)
+                })
+            };
+            if let Some((name, was_active)) = snapshot {
+                let scale = cx.theme().scaled.list_row_avatar_scale;
+                let height = self.row_heights.borrow().get(&peer).copied().unwrap_or(50. * scale);
+                let after_peers = self
+                    .visual_order
+                    .iter()
+                    .position(|&p| p == peer)
+                    .map(|idx| self.visual_order[idx + 1..].to_vec())
+                    .unwrap_or_default();
+                self.closing.retain(|c| c.peer != peer);
+                self.closing.push(ClosingRow {
+                    peer,
+                    name,
+                    was_active,
+                    is_muted,
+                    height,
+                    after_peers,
+                    started: motion::now(cx),
+                });
+            }
+        }
+        actions::dm::close_dm(peer, cx);
+        cx.notify();
     }
 
     /// ↑ / ↓ / Home / End move along the rows; Enter / Space are the focused row's (its click).
@@ -152,8 +220,14 @@ impl Render for DmRows {
         let in_dm = model.nav.read(cx).active_view == ActiveView::Dm;
         let list = model.dm.list.read(cx);
         let active = list.active_peer.filter(|_| in_dm);
-        let mut rows: Vec<AnyElement> = Vec::new();
         let order: Vec<Uid> = list.sorted().iter().copied().filter(|p| list.get(*p).is_some()).collect();
+        let now_instant = motion::now(cx);
+        self.closing.retain(|c| !order.contains(&c.peer) && now_instant.saturating_duration_since(c.started) < CLOSE_DURATION);
+        if !self.closing.is_empty() {
+            window.request_animation_frame();
+        }
+        self.row_heights.borrow_mut().retain(|p, _| order.contains(p));
+        let mut combined: Vec<(Uid, AnyElement)> = Vec::with_capacity(order.len() + self.closing.len());
         self.focus.retain(|p, _| order.contains(p));
         for peer in &order {
             if !self.focus.contains_key(peer) {
@@ -182,12 +256,31 @@ impl Render for DmRows {
             let (peer, unread) = (*peer, if is_muted { 0 } else { c.unread });
             let open_name = name.clone();
             let ring = ring.clone();
-            rows.push(
+            let row_group: SharedString = format!("dm-row-grp-{peer}").into();
+            let close_group: SharedString = format!("dm-row-close-grp-{peer}").into();
+            let close_hover_bg = ink.color_surface_active;
+            let row_heights = self.row_heights.clone();
+            combined.push((
+                peer,
                 div()
                     .id(("dm-row", peer as u64))
+                    .group(row_group.clone())
                     .track_focus(&self.focus[&peer])
                     .focus_visible(move |s| s.shadow(ring))
                     .when(reveal == Some(peer), |this| this.child(reveal_row(self.scroll.clone())))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let h = f32::from(bounds.size.height);
+                                if h > 0. {
+                                    row_heights.borrow_mut().insert(peer, h);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .flex()
                     .w_full()
                     .items_center()
@@ -302,21 +395,190 @@ impl Render for DmRows {
                                 (None, false, None) => None,
                             }),
                     )
-                    .when(is_muted, |this| {
-                        this.child(
-                            Icon::new(IconName::ContentVolumeMuted)
-                                .size(px(13.))
-                                .color(ink.color_text_muted),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(is_muted, |this| {
+                                this.child(
+                                    Icon::new(IconName::ContentVolumeMuted)
+                                        .size(px(13.))
+                                        .color(ink.color_text_muted),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("dm-row-close", peer as u64))
+                                    .group(close_group.clone())
+                                    .relative()
+                                    .children(crate::probes::probe(format!("dm-row-close:{peer}")))
+                                    .flex()
+                                    .flex_none()
+                                    .size(px(20.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(ink.radius_sm)
+                                    .cursor_pointer()
+                                    .invisible()
+                                    .group_hover(row_group, |s| s.visible())
+                                    .hover(move |s| s.bg(close_hover_bg))
+                                    .tooltip(title_tooltip("Close DM"))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_row(peer, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Close)
+                                            .size(px(13.))
+                                            .color(ink.color_text_muted)
+                                            .group_hover(close_group, ink.color_text_bright),
+                                    ),
+                            ),
+                    )
                     .into_any_element(),
-            );
+            ));
+        }
+        // Interleave any closing DM rows back into their exact original visual positions while
+        // they glide left, dissolve, and collapse to 0 px height.
+        for closing in &self.closing {
+            let raw = (now_instant.saturating_duration_since(closing.started).as_secs_f32()
+                / CLOSE_DURATION.as_secs_f32())
+            .clamp(0., 1.);
+            let fade_e = motion::EASE_OUT.y(((raw / 0.6).clamp(0., 1.)) as f64) as f32;
+            let height_e = motion::TAILWIND.y(raw as f64) as f32;
+            let h = (closing.height * (1. - height_e)).max(0.);
+            let base_opacity = if closing.is_muted && !closing.was_active { 0.45 } else { 1. };
+            let opacity = (1. - fade_e) * base_opacity;
+            let shift_x = -CLOSE_SLIDE_PX * fade_e;
+            let peer = closing.peer;
+            let status = presence_of(peer, false, cx);
+            let message = status_message_of(peer, cx);
+            let activity = activity_of(peer, cx);
+            let streaming = is_streaming(peer, cx);
+            let ghost = div()
+                .w_full()
+                .h(px(h))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .relative()
+                        .left(px(shift_x))
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .py(px(8. * scale))
+                        .px(px(10. * scale))
+                        .gap(px(10. * scale))
+                        .rounded(ink.radius_md)
+                        .opacity(opacity)
+                        .text_color(if closing.was_active {
+                            ink.color_text_bright
+                        } else if closing.is_muted {
+                            ink.color_text_muted
+                        } else {
+                            ink.color_text_secondary
+                        })
+                        .bg(if closing.was_active { ink.color_accent_soft } else { ink.color_surface_hover })
+                        .child(
+                            div().relative().flex_none().child(
+                                UserAvatar::new(peer, closing.name.clone(), 34. * scale)
+                                    .dot(AvatarDot::new(status, dmbar, 12. * scale).ring_width(2.)),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Label::new(closing.name.clone())
+                                        .font(FontRole::Channel)
+                                        .size(text_member + 1.5)
+                                        .line_height(20.)
+                                        .weight(400.)
+                                        .truncate(),
+                                )
+                                .children(match (message, streaming, activity) {
+                                    (Some(message), streaming, activity) => Some(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .when(streaming, |row| {
+                                                row.child(StreamingBadge::new(("dm-row-closing-live", peer as u64)).size(14.))
+                                            })
+                                            .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                                                row.child(
+                                                    ActivityBadge::new(("dm-row-closing-act", peer as u64), act)
+                                                        .size(16.)
+                                                        .glyph_size(14.),
+                                                )
+                                            })
+                                            .child(
+                                                div().min_w_0().child(
+                                                    StatusMessageText::new(message)
+                                                        .size(text_micro + 1.5)
+                                                        .line_height(16.)
+                                                        .emoji_size(14.)
+                                                        .color(ink.color_text_secondary),
+                                                ),
+                                            )
+                                            .into_any_element(),
+                                    ),
+                                    (None, true, _) => Some(
+                                        StreamingLine::new()
+                                            .size(text_micro)
+                                            .line_height(16.)
+                                            .icon_size(14.)
+                                            .into_any_element(),
+                                    ),
+                                    (None, false, Some(activity)) => Some(
+                                        ActivityLine::new(activity)
+                                            .size(text_micro)
+                                            .line_height(16.)
+                                            .icon_size(14.)
+                                            .color(ink.color_text_muted)
+                                            .into_any_element(),
+                                    ),
+                                    (None, false, None) => None,
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .when(closing.is_muted, |this| {
+                                    this.child(
+                                        Icon::new(IconName::ContentVolumeMuted)
+                                            .size(px(13.))
+                                            .color(ink.color_text_muted),
+                                    )
+                                })
+                                .child(div().flex_none().size(px(20.))),
+                        ),
+                )
+                .into_any_element();
+            let insert_at = closing
+                .after_peers
+                .iter()
+                .find_map(|after| combined.iter().position(|(u, _)| u == after))
+                .unwrap_or(combined.len());
+            combined.insert(insert_at, (peer, ghost));
         }
         // The self-tests read the drawn order (only with probes on: nothing is built otherwise).
         if crate::probes::enabled() {
             let drawn: String = order.iter().map(|peer| format!("{peer}\n")).collect();
             crate::probes::text("dm-rows", &drawn.into());
         }
+        self.visual_order = combined.iter().map(|(peer, _)| *peer).collect();
+        let rows: Vec<AnyElement> = combined.into_iter().map(|(_, el)| el).collect();
         let empty = rows.is_empty();
         self.order = order;
         let dm_menu = self.dm_menu.map(|(at, peer)| {
@@ -359,6 +621,16 @@ impl Render for DmRows {
                     });
                 }),
                 cx,
+            );
+            entries.push(MenuEntry::Separator);
+            let weak_close = cx.weak_entity();
+            entries.push(
+                MenuItem::new("Close DM")
+                    .icon(IconName::Close)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_close.update(cx, |this, cx| this.close_row(peer, cx));
+                    })
+                    .into(),
             );
             ContextMenu::new("dm-row-menu", at)
                 .width(px(210.))

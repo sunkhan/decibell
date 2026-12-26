@@ -477,6 +477,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                     }
                     crate::live::transfers::P2pTransferDirection::Receive => (snap.peer_uid, peer_name.clone()),
                 };
+                crate::actions::dm::unclose_dm(model, snap.peer_uid, cx);
                 let slice = model
                     .dm
                     .list

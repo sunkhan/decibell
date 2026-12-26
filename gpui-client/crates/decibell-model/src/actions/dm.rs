@@ -44,15 +44,68 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Remove `peer` from the persisted closed-DM map if present (called whenever a DM is
+/// explicitly opened or receives a new message/notification).
+pub fn unclose_dm(model: &Model, peer: Uid, cx: &mut App) {
+    if peer <= 0 {
+        return;
+    }
+    let key = peer.to_string();
+    if model.settings.read(cx).get().closed_dm_uids.contains_key(&key) {
+        model.settings.update(cx, |s, cx| {
+            s.change(
+                |cfg| {
+                    cfg.closed_dm_uids.remove(&key);
+                },
+                cx,
+            );
+        });
+    }
+}
+
 /// Open a conversation (the friends list, a profile's Message button): the DM view with
 /// `peer` active, the conversation created when new.
 pub fn open_dm(peer: Uid, name: SharedString, cx: &mut App) {
     let Some(model) = model(cx) else { return };
+    unclose_dm(&model, peer, cx);
     model.dm.list.update(cx, |l, cx| {
         l.ensure(peer, name, cx);
         l.set_active(Some(peer), cx);
     });
     model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Dm, cx));
+}
+
+/// Close a DM conversation from the sidebar (Discord-style): hides it locally and persists the
+/// highest seen message id so it stays closed across restarts until a newer message or
+/// notification arrives, or the user re-opens it. History remains untouched on central.
+pub fn close_dm(peer: Uid, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if peer <= 0 {
+        return;
+    }
+    let (closed_at_id, was_active) = {
+        let list = model.dm.list.read(cx);
+        let from_slice = list.newest_loaded_id(peer, cx);
+        let from_last = list.get(peer).and_then(|c| c.last_message.as_ref()).map_or(0, |m| m.id);
+        let from_read = list.get(peer).map_or(0, |c| c.last_read_id);
+        (from_slice.max(from_last).max(from_read).max(0), list.active_peer == Some(peer))
+    };
+    let key = peer.to_string();
+    model.settings.update(cx, |s, cx| {
+        s.change(
+            |cfg| {
+                let entry = cfg.closed_dm_uids.entry(key).or_insert(0);
+                *entry = (*entry).max(closed_at_id);
+            },
+            cx,
+        );
+    });
+    model.dm.list.update(cx, |l, cx| {
+        l.close(peer, cx);
+    });
+    if was_active && model.nav.read(cx).active_view == ActiveView::Dm {
+        model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Home, cx));
+    }
 }
 
 /// A conversation's newest page (`loadLatestDmPage`), shared by concurrent callers; up to

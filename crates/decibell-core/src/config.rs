@@ -146,6 +146,12 @@ pub struct AppSettings {
     /// Accounts (uid, decimal) locally muted by this client.
     #[serde(default)]
     pub local_muted_uids: Vec<String>,
+    /// Closed DM conversations keyed by peer account uid (decimal) -> highest
+    /// message id known when closed. Hidden from the DM sidebar on hydration
+    /// until a newer message (`last_message_id > closed_at_id`) or live
+    /// notification arrives, or the user explicitly re-opens the conversation.
+    #[serde(default)]
+    pub closed_dm_uids: std::collections::HashMap<String, i64>,
     /// Per-user soundboard volume in dB by account uid (decimal). 0 = default (100%).
     #[serde(default)]
     pub soundboard_volumes_by_uid: std::collections::HashMap<String, f64>,

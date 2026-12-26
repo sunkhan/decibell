@@ -100,6 +100,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
         Default::default()
     };
 
+    crate::actions::dm::unclose_dm(model, other, cx);
     model.dm.list.update(cx, |l, cx| {
         l.add_message(other, message.clone(), from_self, other_name.clone(), viewing || p2p_receipt.is_some(), cx)
     });
@@ -139,11 +140,23 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
 
 /// Central's conversation previews (on every sign-in).
 pub fn dm_conversations_received(model: &Model, p: DmConversationsReceivedPayload, cx: &mut App) {
-    let previews: Vec<PreviewInput> = p
-        .conversations
-        .into_iter()
-        .filter(|c| c.peer_uid > 0)
-        .map(|c| PreviewInput {
+    let closed = model.settings.read(cx).get().closed_dm_uids.clone();
+    let mut reopened: Vec<String> = Vec::new();
+    let mut previews: Vec<PreviewInput> = Vec::new();
+    for c in p.conversations {
+        if c.peer_uid <= 0 {
+            continue;
+        }
+        let key = c.peer_uid.to_string();
+        if let Some(&closed_at_id) = closed.get(&key) {
+            if c.last_message_id > closed_at_id {
+                // A newer message arrived after the user closed this DM: reopen it.
+                reopened.push(key);
+            } else {
+                continue;
+            }
+        }
+        previews.push(PreviewInput {
             peer: c.peer_uid,
             username: c.peer.into(),
             row: Arc::new(
@@ -160,8 +173,20 @@ pub fn dm_conversations_received(model: &Model, p: DmConversationsReceivedPayloa
             ),
             last_timestamp: c.last_timestamp,
             unread: c.unread_count,
-        })
-        .collect();
+        });
+    }
+    if !reopened.is_empty() {
+        model.settings.update(cx, |s, cx| {
+            s.change(
+                |cfg| {
+                    for key in reopened {
+                        cfg.closed_dm_uids.remove(&key);
+                    }
+                },
+                cx,
+            );
+        });
+    }
     model.dm.list.update(cx, |l, cx| l.hydrate(previews, cx));
 }
 
@@ -206,6 +231,16 @@ pub fn dm_history_received(model: &Model, p: DmHistoryReceivedPayload, cx: &mut 
 /// Another device of ours read (or marked unread) a conversation.
 pub fn dm_read_synced(model: &Model, p: &DmReadSyncedPayload, cx: &mut App) {
     if p.peer_uid > 0 {
+        if p.manual_unread {
+            crate::actions::dm::unclose_dm(model, p.peer_uid, cx);
+            if model.dm.list.read(cx).get(p.peer_uid).is_none() {
+                call(cx, api::dm::request_dm_conversations(), |r, _| {
+                    if let Err(e) = r {
+                        log::debug!("request_dm_conversations: {e}");
+                    }
+                });
+            }
+        }
         model.dm.list.update(cx, |l, cx| {
             l.apply_read_sync(p.peer_uid, p.up_to_id, p.manual_unread, p.unread_count, cx);
         });
