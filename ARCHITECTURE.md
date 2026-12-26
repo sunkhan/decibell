@@ -4,12 +4,14 @@ The system reference: what runs where, how the pieces talk, and what a client ha
 Decibell client. Written to be read by someone building a **new** client (e.g. a native GPUI one) as
 much as by someone changing the existing ones.
 
-> **Status: current as of 0.9.4 (2026-11-07).** Rewritten from the 2026-07 version, whose sections
-> on the retired Qt/QML client and the Tauri rebuild plan are gone (read them with
-> `git show 871a232:ARCHITECTURE.md`). Companions:
+> **Status: current as of 0.9.15 (2026-12-26).** Updated after the native GPUI client (`gpui-client/`)
+> merged to `main` and retired clients (`electron-client/`, `tauri-client/`, `qt-client/`, `src/client/`)
+> were removed on 2026-12-21. Companions:
+> - `README.md`: project overview, preview, build & verification quick-start.
 > - `docs/FEATURES.md`: every user-visible feature, where it lives, and its design record.
 > - `CLAUDE.md`: working rules and the owner's standing decisions.
-> - `electron-client/HANDOFF.md`: the shipping client's internals, gotchas and open items.
+> - `gpui-client/HANDOFF.md` & `gpui-client/PACKAGING.md`: the native GPUI client's internals, packaging, and release pipeline.
+> - `plugins/sdk/ABI.md`: sandboxed WebAssembly (`wasmi`) plugin ABI and capability model.
 > - `proto/messages.proto`: the wire contract; its comments are authoritative for field semantics.
 > - `docs/superpowers/specs/`: one design record per feature (index: `docs/README.md`).
 
@@ -27,26 +29,27 @@ much as by someone changing the existing ones.
                      TLS/TCP    │              │  TLS/TCP (heartbeats, memberships,
               (session token)   │              │  invites; shared community secret)
 ┌───────────────────────────┐   │   ┌──────────┴─────────────────┐
-│ Client (electron-client/) │───┘   │ Community (src/community/)  │  one process per hosted
-│ Electron + React renderer │──────▶│ C++20 · single io thread    │  community: channels,
-│ Rust napi-rs native       │ TLS   │ SQLite (WAL, FTS5)          │  messages, roles, voice
-│                           │ :8082 │ :8082 chat  :8085 HTTPS     │  relay, streams, search,
-│                           │◀─────▶│ :8083 voice UDP :8084 media │  attachments
+│ Client (gpui-client/)     │───┘   │ Community (src/community/)  │  one process per hosted
+│ Rust · GPUI + wgpu UI     │──────▶│ C++20 · single io thread    │  community: channels,
+│ Shared core (decibell-    │ TLS   │ SQLite (WAL, FTS5)          │  messages, roles, voice
+│ core) · wasmi plugins     │ :8082 │ :8082 chat  :8085 HTTPS     │  relay, streams, search,
+│                           │◀─────▶│ :8083 voice UDP :8084 media │  attachments, clips
 └──────────┬────────────────┘  UDP  └─────────────────────────────┘
-           │ UDP (sealed, STUN + hole punch) — DM calls only
+           │ UDP (sealed, STUN + hole punch) — DM calls & direct P2P file transfers
            ▼
         another client
 ```
 
 | Tier | Path | Build |
 |---|---|---|
-| Central server | `src/server/` | Production: root `CMakeLists.txt` target `decibell_server`, built on the owner's Hetzner box. Tests: `src/server/tests/` (own deps, bundled PostgreSQL 16). |
+| Central server | `src/server/` | Production: root `CMakeLists.txt` target `decibell_server`. Tests: `src/server/tests/` (own deps, bundled PostgreSQL 16, `load.py`). |
 | Community server | `src/community/` | Production: root `CMakeLists.txt` target `decibell_community` (pinned SQLite 3.53.4 via `cmake/DecibellSQLite.cmake`). Tests: `src/community/tests/`. |
-| Shared C++ | `src/common/` | `net_utils.hpp` (framing), `udp_packet.hpp` (UDP layouts), `ed25519_keys.hpp`. `src/common/proto/messages.pb.*` are stale; protoc regenerates them at build time. |
+| Shared C++ | `src/common/` | `net_utils.hpp` (framing), `udp_packet.hpp` (UDP layouts), `ed25519_keys.hpp`. |
 | Wire contract | `proto/messages.proto` | protoc (C++), prost via `crates/decibell-core/build.rs` (Rust). |
-| Client | `electron-client/` | Electron (castlabs fork, v33) + React 18 / zustand / Tailwind v4 renderer + a thin napi-rs native addon (`native/`) over the shared core. See §7. |
-| Shared native core | `crates/decibell-core/` | Rust lib (tokio, prost): connections, protocol state machines, media, E2EE, hotkeys, settings; built by path from each client (no root Cargo workspace). See §7.3. |
-| Retired | `src/client/` (Qt/QML), `tauri-client/`, `.github/workflows/release.yml`, `CMakeLists-{linux,windows}.txt` | Nothing builds against them. Don't build on them. |
+| Native desktop client | `gpui-client/` | Rust 2024 + GPUI (`wgpu`) workspace (31 crates) over `crates/decibell-core/`. See §7 and `gpui-client/PACKAGING.md`. |
+| Shared native core | `crates/decibell-core/` | Rust lib (tokio, prost, rustls, OpenMLS, cpal, Opus, FFmpeg 8): connections, protocol state machines, voice/video media, E2EE, P2P transfers, hotkeys, settings; built by path from each client (no root Cargo workspace). See §7.3. |
+| WASM plugins | `plugins/` | Language-neutral `decibell_v1` ABI inside `wasmi` (`gpui-client/crates/decibell-plugins`), Rust SDK (`plugins/sdk/rust/decibell-plugin-sdk`), and reference plugin (`plugins/dota2-tooltips`). |
+| Mobile clients (design) | `docs/superpowers/specs/2026-12-21-mobile-native-clients-design.md` | Planned SwiftUI (iOS) + Jetpack Compose (Android) over shared Rust core via UniFFI. |
 
 Deployment today: central runs on the owner's server; the owner hosts the only community server.
 Pre-1.0, so client and servers change together, but releases ship the client first and rebuild the
@@ -561,203 +564,50 @@ peer address is learned from the last authenticated datagram; peer PINGs are ref
 
 ## 7. The client
 
-The shipping client is `electron-client/`. Its internals, gotchas and open items are in
-`electron-client/HANDOFF.md`; this section is the overview plus what a different client would reuse.
+The shipping desktop client is the native Rust + GPUI client in `gpui-client/`, built directly over the
+UI-agnostic shared core `crates/decibell-core/`. Its internals, build notes, and packaging are in
+`gpui-client/HANDOFF.md` and `gpui-client/PACKAGING.md`.
 
 ### 7.1 Layers
 
 | Layer | Path | Owns |
 |---|---|---|
-| Renderer | `src/` (React 18, zustand, Tailwind v4) | All UI and view state; video encode (WebCodecs fallback) and **all video decode** (WebCodecs); ThumbHash + thumbnails for uploads; attachment encryption before upload; voice-view / stream UI; message list. Stores keyed by uid (`stores/usersStore.ts` is the only name source). |
-| Electron main | `electron/main/` | Window, deep links, auto-update, Sentry, the attachment protocol (`decibell-attachment://`, decrypting encrypted attachments) and a loopback media server for Range playback, downloads + pacing, link-preview unfurling, GIF search, clipboard, global-hotkey glue, idle, the E2EE local key from `safeStorage`, IPC routing to the addon. |
-| Native core + addon | `crates/decibell-core/` (Rust lib, tokio, prost) under `native/` (napi-rs 2: `init` / `shutdown`, the event sink, the `#[napi]` commands) | Every server connection (TLS, framing, pins, reconnect, resume), the protocol state machines, voice capture / processing / playback, UDP send / receive / relay protocol, native screen capture + hardware encode, stream-audio capture, STUN / punch / sealed transport, all E2EE (identities, envelopes, backup, MLS, channel keys), global hotkeys, system idle on Wayland, settings (`config.json`). |
+| Native UI & platform shell | `gpui-client/crates/` (31 modular crates: `decibell-app`, `decibell-shell`, `decibell-chat`, `decibell-voice`, `decibell-video`, `decibell-media`, `decibell-attachments`, `decibell-unfurl`, `decibell-highlight`, `decibell-tex`, `decibell-plugins`, `decibell-overlay`, `decibell-theme`, …) | Hardware-accelerated GPUI (`wgpu`) UI, 4 themes, KaTeX math & 27-grammar syntax highlighting, GPU video decode & presentation, native compositor game overlay (Windows & Wayland), `wasmi` plugin host, resumable HTTPS attachments & client-side attachment encryption, SSRF-guarded link unfurling, OS keychain integration, Ed25519-signed updater. |
+| State model & core bridge | `gpui-client/crates/decibell-model/` | UID-keyed application state, typed `EventSink` receiver, OS regional date/time/number formatting, action dispatch into `decibell_core::api`. |
+| Shared native core | `crates/decibell-core/` (Rust lib: `tokio`, `prost`, `rustls`, OpenMLS, `cpal`, Opus, FFmpeg 8) | Every server connection (TLS, framing, cert pins, reconnect, resume), protocol state machines, voice capture / DSP / spatial mixing / playback, UDP send / receive / relay protocol, native screen capture + multi-vendor hardware encode, stream-audio capture, instant-replay clipping, live annotations, STUN / hole punch / sealed P2P calls & file transfers, all E2EE (identities, envelopes, backup, MLS, channel keys), global hotkeys, Wayland idle, settings (`config.json`). |
 
 ### 7.2 Media pipelines in the client
 
-- **Voice** (`media/pipeline.rs`, own threads): cpal capture (device's native format) → resample to 48 kHz → AEC3 echo cancellation,
-  RNNoise noise suppression, AGC2 → voice gate (activity threshold or push-to-talk, `voice_gate.rs`) →
-  Opus → UDP. Receive: per-peer adaptive jitter buffer (`jitter.rs`, concealment only for real loss) →
-  Opus decode → per-peer gain → soft-clip mixer → cpal output paced by the device clock. "Default" devices
-  follow the OS default (`default_device_watch.rs`). No UDP receive thread polls a silent socket:
-  `decibell-voice-recv` sleeps in its read (one syscall per datagram, as prompt as the 1 ms read-timeout
-  loop it replaced; its stop shuts the read side down, or sends a sealed socket a loopback byte; Windows
-  waits in `WSAPoll` instead), `decibell-video-recv` in `udp_recv::wait` (`poll` / `WSAPoll` over the
-  socket and a loopback waker socket) until a datagram, a stop or its next timed job (the media PING,
-  NACK / keyframe maintenance while a frame is in flight). A talking peer costs no allocation per packet:
-  datagrams reach the audio thread as records in an SPSC byte ring, peers are held under the 32-byte id off
-  the wire, sealed audio is opened in place, and jitter buffers reuse their payload buffers.
-- **Screen capture + encode** (sender). Sources are listed by Electron's `desktopCapturer` (Chromium
-  ids `screen:N:0` / `window:HWND:0`, parsed natively by `source_id.rs`).
+- **Voice** (`crates/decibell-core/src/media/pipeline.rs`, own threads): `cpal` capture (48 kHz on Linux PipeWire/PulseAudio, native mix format on Windows) → system-wide AEC3 echo cancellation (PipeWire / WASAPI loopback reference) → noise suppression (Off, Standard RNNoise, or Enhanced DeepFilterNet3) → AGC2 → voice gate (speech-probability auto-sensitivity, manual threshold, or push-to-talk; `voice_gate.rs`) → 48 kHz Opus (no DTX) → UDP. **Music / Studio Mode** switches live to stereo 48 kHz Opus (complexity 10), bypassing speech DSP while keeping gain, safety limiting, and clipping detection. Receive: per-peer adaptive jitter buffer (`jitter.rs`, concealment only for real loss) → Opus decode → optional 2D binaural spatialization (`spatial.rs`: ITD/ILD + head-shadow filtering) → per-peer gain → soft-clip mixer → `cpal` output paced by the device clock. "Default" devices follow the OS default (`default_device_watch.rs`). No UDP receive thread polls a silent socket: `decibell-voice-recv` sleeps in its read (`WSAPoll` on Windows), `decibell-video-recv` waits in `poll` / `WSAPoll` with a loopback waker. A talking peer costs zero heap allocations per packet via SPSC byte rings and reused jitter buffers.
+- **Screen capture + encode** (sender, up to 4K @ 120 fps and Crisp 4:4:4 HEVC RExt):
   - **Encoder backends** (`media/encoder_backend.rs`, `encoder_probe.rs`; design
-    `2026-11-26-encoders-every-vendor-design.md`): NVENC (both OSes), VAAPI for AMD / Intel (Linux), AMF
-    and Quick Sync (Windows), then software SVT-AV1 (AV1 only; in a build whose FFmpeg has libsvtav1:
-    the GPUI client's, not the Electron addon's). Order: Linux NVENC → VAAPI on each AMD / Intel render
-    node (boot GPU first) → software; Windows NVENC / AMF (AMF first on an AMD primary) → Quick Sync →
-    software. The probe test-encodes three 640×360 frames through each backend as a stream would open
-    it, takes the first hardware backend that works per codec (software is listed only when no
-    hardware encoder works), and keeps the result for the process and in `encoder_probe.json`, keyed
-    by GPUs + driver builds; it runs when the client asks for the encoder list or at the first stream
-    start, never at startup. A stream start walks the same order for its codec: a backend that
-    fails to open, or fails before its first packet, hands over to the next, and `native_stream_failed`
-    is only for the last one; the cache is corrected either way. `DECIBELL_ENCODER=nvenc|amf|qsv|vaapi|
-    software` forces one backend. Caps and the start's result name the backend ("VAAPI (AMD)").
-    Only NVENC and software have run on real hardware: `crates/decibell-core/tools/verify-encoders.md`.
-  - **Windows** (native by default; `localStorage["decibell.win_native_encode"] = "0"` opts out): WGC
-    (Win11, borderless) or DXGI Desktop Duplication with GPU cursor compositing (Win10 monitors) →
-    D3D11 video processor (BGRA → NV12, sized from the input) → FFmpeg NVENC / AMF (the NV12 pool
-    texture as it is) or Quick Sync (the same texture mapped to a QSV frame, FFmpeg's `hwmap` route),
-    dynamically linked LGPL FFmpeg from vcpkg. Software: the video processor's NV12 picture is read
-    back through a ring of staging textures mapped with DO_NOT_WAIT (`nv12_readback.rs`) and encoded
-    by SVT-AV1. No CPU↔GPU sync in the capture loop on any path.
-  - **Linux** (native when a hardware encoder probes; `decibell.linux_native_encode = "0"` opts out):
-    xdg-desktop-portal ScreenCast + PipeWire SHM → static LGPL FFmpeg. NVENC takes BGRA and converts
-    on the GPU. VAAPI (`encoder_vaapi.rs`) uploads the BGRA frame to a surface and the driver's video
-    processor converts + scales to NV12 (`scale_vaapi`), or, without that filter or VPP support,
-    swscale converts and an NV12 frame is uploaded. Software converts with swscale (threaded, BT.709)
-    to I420.
-  - **Fallback, and always on macOS**: `getDisplayMedia` → `MediaStreamTrackProcessor` → WebCodecs
-    `VideoEncoder` (the castlabs Electron build adds H.264 / HEVC encoders) → chunks to native for
-    packetising.
-  - Codecs offered = encode caps (native probe or WebCodecs probe) ∩ local decode caps.
-- **Stream audio**: Linux PipeWire tap of the selected apps (never Decibell's own nodes); Windows one
-  WASAPI process-loopback client per allowed app, summed (`ProcessLoopbackMixer`); none on macOS. Sent as
-  STREAM_AUDIO on the voice socket.
-- **Watching**: native receive thread reassembles frames (FEC, NACK, keyframe requests) and decrypts
-  them, then hands whole encoded frames to the renderer, which decodes with WebCodecs `VideoDecoder` into
-  a canvas (self-preview too). The thread (`video_recv_host.rs`) runs only while the session watches a
-  stream or sends one (a streamer's watchers' keyframe requests arrive on it), and for the whole of a P2P
-  call (its PINGs keep the punched media path open); a voice session with neither has no such thread.
-- **Thumbnails**: native paths encode JPEGs on a worker (`thumb_encode.rs`); the WebCodecs path sends a
-  renderer-made JPEG (`send_stream_thumbnail`).
-- **Renderer-side audio**: the mic test outside a call and UI sounds (`src/utils/sounds.ts`) use Web
-  Audio; auto-away is a renderer timer over Electron `powerMonitor` (native `system_idle.rs` covers only
-  Wayland).
+    `2026-11-26-encoders-every-vendor-design.md`): NVENC (Linux & Windows), VA-API for AMD / Intel (Linux), AMF
+    and Quick Sync (Windows), then software SVT-AV1 (AV1 only, bundled via static LGPL FFmpeg on Linux and vcpkg on Windows). The probe test-encodes three 640×360 frames through each backend, caches per-GPU/driver results in `encoder_probe.json`, and falls through hardware backends in priority order before falling back to software. `DECIBELL_ENCODER=nvenc|amf|qsv|vaapi|software` forces a backend.
+  - **Windows**: WGC (Win11, borderless) or DXGI Desktop Duplication with GPU cursor compositing (Win10 monitors) → D3D11 video processor (BGRA → NV12 / 4:4:4) → FFmpeg NVENC / AMF / Quick Sync (`hwmap`), dynamically linked LGPL FFmpeg from vcpkg. Software path reads back via a DO_NOT_WAIT staging ring (`nv12_readback.rs`) into SVT-AV1.
+  - **Linux**: xdg-desktop-portal ScreenCast + PipeWire SHM → statically linked LGPL FFmpeg (NVENC or VA-API with `scale_vaapi` / `swscale`, or software SVT-AV1).
+- **Stream audio**: Linux PipeWire tap of selected apps (never Decibell's own nodes); Windows per-process WASAPI loopback mixer (`ProcessLoopbackMixer`). Sent as `STREAM_AUDIO` on the voice socket.
+- **Watching & GPU decode** (`gpui-client/crates/decibell-video/`): `decibell-video-recv` reassembles frames (XOR FEC, NACK, keyframe requests), decrypts in place using pooled `FrameBuf`s (zero per-frame steady-state allocation), and passes whole frames to the native decoder, which probes hardware backends in order: **Vulkan Video** (on GPUI's wgpu device) → **NVDEC** / **VA-API** on Linux, **D3D11VA** on Windows, then **dav1d / FFmpeg** in software, presenting directly into GPU textures.
+- **Clipping & live annotations**: zero-re-encode rolling replay buffers (`clip_dvr.hpp` on community servers + client-side instant replay and trimmer) mux multi-track MP4 clips; live stream annotations synchronize over the stream data path and record alongside clips.
+- **Interface sounds & mic test**: played natively through `decibell_core::api::audio` (`media/cue.rs`, `media/mic_test.rs`) targeting the configured voice output device.
 
-### 7.3 Reusing the native crate in another client
+### 7.3 Reusing the shared core across clients
 
-The native code is where the protocol knowledge lives: connections, every packet router, voice, UDP
-media, native capture / encode, and all E2EE. A native (e.g. GPUI) client reuses it rather than
-re-implementing it. Mapped 2026-11-07; the split's step 1 (design `2026-11-07-qt-native-client-design.md`
-§6) landed 2026-11-26 on the `gpui-client` branch, then step 2 (typed events) and step 3 (the command API
-and the runtime handle):
+All protocol, networking, media, and cryptographic state lives in `crates/decibell-core/` (lib `decibell_core`) with no UI dependency, enabling both the GPUI desktop client and planned native mobile clients (SwiftUI / Jetpack Compose via UniFFI):
 
-- **The core is a library.** `crates/decibell-core/` (lib `decibell_core`) holds `net/`, `media/`,
-  `e2ee/`, `hotkeys/`, `config.rs`, `presence.rs`, `system_idle.rs`, `state.rs`, `events.rs`, `api/` and
-  the prost `build.rs`, all `pub`. `electron-client/native/` is the thin napi crate (cdylib) depending on
-  it by path. No root Cargo workspace (design D3): the addon keeps its `Cargo.lock`, `target/`,
-  `.cargo/config.toml` (static FFmpeg's `PKG_CONFIG_PATH`) and `[profile]`s; core's own `Cargo.lock` and
-  `.cargo/config.toml` only serve `cargo test --lib` there. Features `stream-dump` and `local-central`
-  live in core; the addon forwards them, and turns on core's `napi` feature (below). zbus's runtime
-  (Linux D-Bus: the portals, screen lock) is a core feature too: `zbus-tokio` (default, the addon's)
-  or `zbus-async-io`, which a host whose own tree runs zbus on async-io takes instead (the GPUI client:
-  `default-features = false, features = ["zbus-async-io"]`; tokio-mode zbus panics on its threads).
-  Core's D-Bus call sites work in both (`src/zbus_runtime_tests.rs`).
-- **napi lives only in the addon** (`lib.rs`, `napi_sink.rs`, `commands/`) and, behind core's optional
-  `napi` feature, on `api`'s structs. A core build without the feature compiles no napi crate.
-- **Events go through one trait** (`decibell_core::events`). Every named event is a typed `CoreEvent`
-  (85 variants, one per name constant, each carrying its payload struct, `Serialize` in camelCase;
-  `events/core_event.rs` is the catalogue) built by the `emit_*` helpers (nothing emits an untyped event);
-  encoded frames go through `send_stream_frame` (whole frames, dropped here unless the key is in
-  `STREAM_FRAME_SINKS`, i.e. on screen) and thumbnails through `emit_stream_thumbnail_updated`. All of it
-  reaches the `EventSink` the host installs once (`install_sink(Arc<dyn EventSink>)`; until then every
-  emit is a no-op): `event(&self, CoreEvent)`, `stream_frame(&self, StreamFrame)`,
-  `stream_thumbnail(&self, StreamThumbnail)`, and a defaulted `stream_frame_sink_removed(&self, key)`
-  so a sink can drop per-key shedding state. The addon's `NapiSink` holds the three ThreadsafeFunctions
-  `init` receives, turns an event into its `(name, payload)` JSON with `CoreEvent::to_json()`, builds the
-  `{name, payload}` envelope, and owns the stream-frame queue (capped at 8, slots reserved before the
-  call because napi-rs 2 leaks a value on `QueueFull`, a discontinuity flag on the next frame after a
-  shed one); a native client matches on the variant. Input-level reporting state stays in core.
-  `tests/golden/events.json` pins every event's JSON byte for byte (`events::golden_tests`, which also
-  checks the renderer's listener list), and core tests read emits through a recording sink
-  (`events::testing`), so emits need no `cfg(not(test))` wrappers.
-- **Frame buffers** (`media/frame_pool.rs`, design §6 item 6): `StreamFrame.data` is a `FrameBuf` and
-  `StreamFrame.key` an `Arc<str>` shared by a stream's frames. `decibell-video-recv` reads each datagram in
-  place (`MediaSocket::recv_in_place`, `VideoFragment`), copies every fragment once into the frame's buffer,
-  opens a sealed frame there and calls the sink itself (`media/video_recv.rs`; no bridge hop). A host that
-  turns the process-wide pool on once (`frame_pool::enable(max_buffers, max_retained_bytes)`, before the
-  first voice session) gets pooled buffers, decrypted in place, that go back to the pool when dropped: a
-  watched stream allocates nothing per frame in steady state (asserted by a counting allocator in
-  `video_recv.rs`'s tests). The Electron addon never enables it: each frame is then a plain `Vec`, as
-  before, and `FrameBuf::into_vec` hands that allocation to V8 without a copy.
-- **TLS helpers** (`net/tls.rs`, TLS 1.3 and 1.2 on ring, the tree's only crypto provider: `tokio-rustls`
-  is built without its aws-lc-rs default): `create_pinned_connector(host, port)`
-  is the connections' verifier over the pins store (§2.4: TOFU or central's fingerprint, the accepted
-  certificate recorded in `cert_pins.json`; needs `state::set_boot`). `exact_connector(host, port,
-  fingerprint)` accepts only that sha256 and never reads or writes the store, so it works before or
-  without `set_boot`: a native client's attachment HTTPS (port 8085, TLS 1.2 only) pinned to the
-  `cert_fingerprint` central reports. Both fail a mismatch with the same `CERT_MISMATCH:<host>:<port>:<seen>`.
-- **Audio a client can ask for outside the voice flow** (`api::audio`, 2026-11-26; plain Rust, not exported
-  by the addon): interface sounds (`load_sound` / `play_sound` / `start_ring` / `stop_ring`: mixed into the
-  live voice output's callback, else on a short-lived stream that closes itself; `media/cue.rs`), the
-  microphone test outside voice (`start_mic_test` / `stop_mic_test`: the voice capture chain with no output
-  stream, a level callback; `media/mic_test.rs`), and `watch_devices(bool)`, which turns on the
-  `audio_devices_changed` event from the platform's notifications (`media/device_watch.rs`). Electron's
-  renderer does all three with Chromium.
-- **Commands are `decibell_core::api`** (step 3): 132 functions, one module per area with the addon's
-  names (auth 7, call 6, channels 15, community 23, devices 3, dm 5, e2ee 6, friends 3, hotkeys 6,
-  messaging 1, presence 5, servers 11, settings 4, stream_audio 2, streaming 18, voice 17), plus
-  `api::lifecycle::{init, shutdown}`. Each takes the addon's args struct and returns `Result<T,
-  CoreError>`; `CoreError` carries the old error text verbatim (the renderer shows / matches some) and an
-  `ErrorKind` (`NotConnected`, `NotSignedIn`, `Refused`, `InvalidArgument`, `Other`). The structs are
-  defined once, in core, with `#[cfg_attr(feature = "napi", napi_derive::napi(object))]`; napi-derive
-  writes their TypeScript into the CLI's type-def file while core compiles (core's `build.rs` reruns when
-  that file's path changes or it was wiped). Only the six structs with a JS `Buffer` stay in the addon,
-  which converts (core takes `AsRef<[u8]>` / `&[u8]`, gives `Vec<u8>`). The addon's `#[napi]` commands are
-  one-line wrappers keeping their doc comments (index.d.ts); napi resolves a struct's JS name only in the
-  crate defining it, so a wrapper naming a core struct whose JS name differs (`E2eeStatus` →
-  `E2EeStatus`) states `ts_return_type`. Most calls only queue a request and return; the answer is an
-  event. The `pub(crate)` functions in `api` are the routers' own call-outs (`connect_with_invite`,
-  `signed_out_elsewhere`, `sign_out_locally`, `apply_hidden`, `tell_communities_hidden`,
-  `rebind_voice_group`).
-- **Runtime** (`decibell_core::rt`): the crate never builds a tokio runtime; `api::lifecycle::init`
-  takes the host's `Handle` (the addon passes napi's). Every spawn goes through `rt::spawn` /
-  `rt::spawn_blocking`: the current runtime when called inside one (as a bare `tokio::spawn` did), else
-  the stored one. Every `pub async fn` in `api` runs its body through `rt::run` (inline inside a runtime,
-  else spawned on the stored one and awaited), so a client awaits it on any executor; the sync ones need
-  no runtime. State is one global `AppState` (`state.rs`, `OnceLock<Arc<tokio::Mutex<…>>>`) plus a few
-  globals (`WATCHED_STREAMS`, the voice gate, the hotkeys hub).
-- **Starting the core**: `api::lifecycle::init(InitOptions, Arc<dyn EventSink>, Handle)` once, first
-  (`InitOptions`: `user_data_dir`, `app_version`, `e2ee_local_key` (32 bytes, base64; from the OS
-  keychain), `local_key_protected`); the host sets up its own logger. `api::lifecycle::shutdown()` last.
-- **Dead code** (moved into the core as it was; delete when convenient): `capture_wlr_screencopy.rs`
-  (unreachable), the capture side's DMA-BUF plumbing (`capture::DmaBufFrame`, `CaptureOutput::
-  gpu_receiver`, `capture_pipewire.rs`'s `gpu_tx`: never sent to; `gpu_interop.rs` and the encoder's
-  DMA-BUF / CUDA / zero-copy VAAPI / D3D11 branches that read it were deleted 2026-11-26, which left
-  the crate's `khronos-egl`, `gl` and `libloading` dependencies unused: drop them with the next lock
-  change), `codec_selection.rs` (tests only),
-  `emit_stream_gpu_fallback`, `emit_caps_refreshed`, `watcher_event_tx` (no subscriber). Several file
-  headers still claim "FFmpeg removed entirely" (`lib.rs`, `media/mod.rs`, `video_pipeline.rs`) — false.
-
-What the Electron side does today that a native client must replace:
-
-| Responsibility | Today | Native-client note |
-|---|---|---|
-| Video **decode** + render (remote and self-preview) | Renderer, WebCodecs `VideoDecoder` (`StreamVideoPlayer.tsx`) | Needs a decoder: Media Foundation / D3D11VA on Windows (or FFmpeg hwaccel), rendering into a GPU texture. Native already hands over whole, decrypted, Annex B / OBU frames. |
-| Encode **fallback** + macOS encode | Renderer, WebCodecs `VideoEncoder` | Windows / Linux native paths already exist; macOS would need VideoToolbox. |
-| Capture source list | Electron `desktopCapturer` | Enumerate monitors / windows (DXGI outputs, `EnumWindows`) and produce the same ids. |
-| Attachment upload | Renderer (`uploadAttachment.ts`: init / PATCH / complete / thumbnails, pacing); native only returns `{host, port, jwt, maxBytes, certFingerprint}` (`get_attachment_target`) | HTTP client with the pinned cert (§4.2; `net::tls::exact_connector`). |
-| Attachment download, Range playback, save-as, Transfers | Electron main (`protocol.ts`, `mediaServer.ts`, `netFetch.ts`, `downloads.ts`, `downloadPacer.ts`) | Same HTTP client. |
-| Attachment encryption | Renderer encrypts (`features/chat/attachmentCrypto.ts`, WebCrypto); main decrypts (`electron/main/attachmentCrypto.ts`, `attachmentFetch.ts`) | Re-implement the 64 KiB AES-256-GCM chunk format byte-for-byte (or move it into native). |
-| Upload thumbnails + ThumbHash, image decode, EXIF orientation | Renderer (canvas, `thumbhash.ts`) | Image crate + a ThumbHash port. |
-| Link previews, GIF search | Electron main (`linkPreview.ts` + `publicNet.ts` SSRF guard, `gifs.ts`) | Port; keep the private-network guard. |
-| E2EE at-rest key | Electron main `safeStorage` (`e2eeLocalKey.ts`) | Windows DPAPI / Credential Manager, macOS Keychain, libsecret. |
-| Auto-away, lock / sleep | Renderer timer + `powerMonitor` | `GetLastInputInfo`, session-lock notifications. |
-| UI sounds, mic test outside a call | Web Audio | Play through the native audio stack. |
-| Notifications / attention | `flashFrame`, taskbar progress (`window.ts`) | `FlashWindowEx`, `ITaskbarList3`. |
-| Auto-update, crash reports | electron-updater, Sentry | Own updater; `sentry` crate. |
-| Settings | Mostly native `config.json`; ~18 `localStorage` keys (layout, codec-cap caches, native-encode opt-outs) | Move those into `config.json`. |
-| Global hotkeys | Native listeners; main forwards `--hotkey=` and does macOS `globalShortcut` | Bindings use DOM `KeyboardEvent.code` names (`hotkeys/keys.rs`). |
-| Message rendering | Renderer: markdown subset, code highlighting, KaTeX, twemoji | Whole UI layer. |
+- **Event delivery (`decibell_core::events`)**: Every state notification is a strongly-typed `CoreEvent` delivered to a single host-installed `Arc<dyn EventSink>` (`event`, `stream_frame`, `stream_thumbnail`, `stream_frame_sink_removed`).
+- **Zero-allocation frame pool (`media/frame_pool.rs`)**: Enabling `frame_pool::enable(...)` recycles decrypted `FrameBuf` allocations across watched streams so steady-state video receive allocates nothing per frame.
+- **TLS pinning (`net/tls.rs`)**: Uses `tokio-rustls` with `ring` (single crypto provider across the tree): `create_pinned_connector` verifies against `cert_pins.json`, while `exact_connector` pins off-band HTTPS attachment requests directly to the central-reported SHA-256 fingerprint.
+- **Command API & runtime (`decibell_core::api`, `decibell_core::rt`)**: Grouped async/sync command modules (`auth`, `call`, `channels`, `community`, `devices`, `dm`, `e2ee`, `friends`, `hotkeys`, `messaging`, `p2p_transfer`, `presence`, `servers`, `settings`, `stream_audio`, `streaming`, `voice`) execute against the host's Tokio `Handle` passed once to `api::lifecycle::init`. On Linux, D-Bus (`zbus`) selects `zbus-async-io` (used by `gpui-client`) or `zbus-tokio` via crate features.
 
 ## 8. Client-side-only features
 
 No server involvement, on purpose:
 
-- **Link previews**: unfurled in the Electron main process (OpenGraph / Twitter / `<title>` + oEmbed,
-  image dimension probe, private-network guard, caps, cache), behind the Privacy toggle. Invite links
-  resolve against our central and ignore the toggle.
-- **GIF search**: KLIPY (or GIPHY) from main with a key baked into release builds (`resources/gifs.json`);
-  a sent GIF is just its https URL. Tenor's API is gone (2026-06-30); never use it.
+- **Link previews**: unfurled locally by `decibell-unfurl` (OpenGraph / Twitter / `<title>` + oEmbed,
+  image dimension probe, private-network SSRF guard, caps, cache), behind the Privacy toggle. Invite links
+  resolve against central and ignore the toggle.
+- **GIF search**: KLIPY (or GIPHY) with an API key baked into release builds (`resources/gifs.json`);
+  a sent GIF is just its https URL.
 - **Optimistic bubbles**: faded until the `nonce` echo; a 30 s watchdog backs them up.
 - **Send pacing and slowmode mirroring**, so a person never hits the server's limits.
 - **Drafts, scroll positions, layout memory, theme**: local only. Nothing about searches is stored, and
@@ -772,20 +622,23 @@ proto/messages.proto            wire contract (C++ via protoc, Rust via prost)
 src/server/                     central (main.cpp, auth_manager.*, session_manager.hpp, pg_pool.hpp,
                                 abuse_limits.hpp, wire_limits.hpp) + tests/ (e2e, load.py)
 src/community/                  community (main.cpp, db.*, authz.hpp, attachment_http.*, search.*,
-                                central_sync.hpp, udp_path.hpp, rate_limit.hpp, connection_limits.hpp) + tests/
+                                central_sync.hpp, clip_dvr.hpp, udp_path.hpp, rate_limit.hpp,
+                                connection_limits.hpp) + tests/
 src/common/                     framing, UDP layouts, Ed25519 helpers
 cmake/DecibellSQLite.cmake      pinned SQLite amalgamation with FTS5 for the community build
-CMakeLists.txt                  production build of both servers
-electron-client/                the client (HANDOFF.md, PACKAGING.md)
-  src/                          renderer: features/, stores/, components/, layouts/, lib/, hooks/, utils/
-  electron/main, electron/preload
-  native/                       Rust napi addon: lib.rs (init / shutdown), napi_sink.rs, commands/
-crates/decibell-core/           shared native core: net/, media/, e2ee/, hotkeys/, api/, events.rs (EventSink),
-                                state.rs, config.rs, presence.rs, system_idle.rs; build.rs (prost)
-aur/                            decibell-bin PKGBUILD + .SRCINFO
-.github/workflows/              electron-release.yml (ev* tags), win-native-check.yml; release.yml is dead
+CMakeLists.txt                  production build of both C++20 servers
+crates/decibell-core/           shared native core: net/, media/, e2ee/, hotkeys/, p2p_transfer/,
+                                remote_input/, api/, events.rs (EventSink), state.rs, config.rs,
+                                presence.rs, system_idle.rs; build.rs (prost)
+gpui-client/                    native Rust + GPUI desktop client (31 crates, HANDOFF.md, PACKAGING.md)
+  crates/                       modular UI, video decode, attachments, tex, highlight, plugins, overlay, ...
+  packaging/                    Linux (AppImage, .deb, tarball) & Windows (NSIS) packagers + e2e checks
+  tools/                        GPUI patcher, static LGPL FFmpeg builder, vcpkg overlays, selftest runner
+plugins/                        WASM plugin ABI spec (sdk/ABI.md), Rust SDK, reference plugin (dota2-tooltips)
+tools/                          dev/ (local full-stack harness), perf/ (benchmarks), windows/ (setup-dev.ps1)
+aur/                            Arch Linux AUR recipes (decibell-native-bin, decibell-gpui)
+.github/workflows/              gpui-release.yml (native-v* tags), win-native-check.yml
 docs/FEATURES.md                feature catalogue
 docs/superpowers/specs|plans/   design records (index: docs/README.md)
 docs/reviews/                   reviews + the running feature log (2026-08-23-community-server-review.md)
-src/client/, tauri-client/      retired clients
 ```

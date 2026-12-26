@@ -64,12 +64,12 @@ generic lambda (`const auto&`) calling `row[i].as<T>()` needs the `template` key
 range-for loops instead. New community e2e checks go in `e2e.py`; per-session message rate
 limit is 10 burst / 3 per s, so seed bulk rows via `sql(...)`, not `CHANNEL_MSG`.
 
-**On Windows** (setup: `electron-client/HANDOFF.md` §6.1): the typecheck, `npx napi build` and
-`cargo test --lib` (both crates) run natively (and `cargo test` then covers the `cfg(windows)` code CI only
-compile-checks). The server harnesses are bash + g++ + Python + a bundled PostgreSQL: run them in WSL2
-or on the Linux box. Native code that is Linux-only (PipeWire, portal, X11, Wayland idle) can't be built
-there. **On Linux**, a change to `cfg(windows)` code is verified by the Windows Native Check workflow:
-push, wait for it to go green, then tag (HANDOFF §5.15).
+**On Windows** (setup: `tools/windows/setup-dev.ps1`): `cargo test --lib` (`crates/decibell-core`) and
+`cargo test --locked --workspace --lib --bins` (`gpui-client`) run natively (covering the `cfg(windows)` code
+that Linux CI only compile-checks). The server harnesses are bash + g++ + Python + a bundled PostgreSQL: run
+them in WSL2 or on a Linux host. Native code that is Linux-only (PipeWire, portal, X11, Wayland idle) can't
+be built on Windows. **On Linux**, a change to `cfg(windows)` code is verified by the Windows Native Check
+workflow (`.github/workflows/win-native-check.yml`): push, wait for it to go green, then tag.
 
 ## Workflow conventions
 
@@ -77,28 +77,14 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   commits). Use a branch for multi-commit refactors that would leave `main` half-migrated.
 - Each shipped feature/fix gets an entry in `docs/reviews/2026-08-23-community-server-review.md`
   (the running review + feature log). Design docs go in `docs/superpowers/specs/`.
-- Release: bump `electron-client/package.json` (the only version site), push, tag
-  `ev<VER>` → "Electron Release" workflow (~30–40 min, all platform assets). Then the AUR
-  bump: `aur/PKGBUILD` + `aur/.SRCINFO` (checksums are SKIP), verify with
-  `makepkg --printsrcinfo | diff .SRCINFO -`, push to `main`, then push the same two files
-  to `ssh://aur@aur.archlinux.org/decibell-bin.git` (`master`). Git identity is not set
-  globally — pass `-c user.name='sunkhan' -c user.email='gunhanserhat@gmail.com'`.
-  Release builds bake two secrets into `resources/`: `SENTRY_DSN` → `sentry.json` and
-  `GIF_API_KEY` (+ the `GIF_API_PROVIDER` variable, default `klipy`) → `gifs.json`. A dev
-  checkout uses a gitignored `resources/gifs.json` or the two env vars for GIF search (HANDOFF
-  §5.9a); crash reporting only runs in packaged builds.
-- **While both clients ship, a native-client release must never become the repository's "latest" release**
-  on GitHub. The Electron updater (electron-updater, `provider: github`, no pre-releases) asks
-  `github.com/sunkhan/decibell/releases/latest` for the latest tag and reads `latest*.yml` from that
-  release: a native release flagged latest breaks auto-update for every Electron install
-  ("Cannot find latest.yml in the latest release artifacts"). Create native releases with
-  `make_latest: false` (`gh release create --latest=false`), check `releases/latest` afterwards, and repair
-  by re-flagging the newest `ev*` release. The native updater finds its own releases by its own tags, never
-  `releases/latest`. How Electron users move to the native client at switch-over is an open owner decision
-  (`gpui-client/PACKAGING.md`).
-- Durable knowledge goes in the repo (gotchas in HANDOFF §5, owner decisions in this file), not only
-  in Claude's auto-memory: the owner works from more than one machine (Linux and Windows), and the
-  memory folder stays on the machine that wrote it.
+- Release: bump `gpui-client/VERSION` (the single version site), push, tag `native-v<VER>` →
+  "Native Client Release" workflow (`.github/workflows/gpui-release.yml`), which builds Linux
+  (tarball, AppImage, `.deb`) and Windows (NSIS) packages and updates the `native-beta` /
+  `native-latest` updater feeds (`gpui-client/PACKAGING.md`). Release builds bake `GIF_API_KEY`
+  (+ `GIF_API_PROVIDER`, default `klipy`) into `resources/gifs.json` when configured.
+- Durable knowledge goes in the repo (gotchas in `gpui-client/HANDOFF.md`, owner decisions in this file),
+  not only in agent auto-memory: the owner works from more than one machine (Linux and Windows), and a
+  local memory folder stays on the machine that wrote it.
 - Wire changes that add a **community→client** packet or field ship client-first safely
   (older clients ignore them); anything central must *populate* (e.g. the invite preview
   fields) waits for the Hetzner rebuild — the client degrades gracefully until then.
@@ -245,12 +231,6 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   badge, unread tile and, because read state syncs, on the account's other devices) until all three hold;
   then it is marked. Electron marks an open conversation read on every arrival whatever the focus or
   scroll position (`features/dm/DmChatPanel.tsx`) and isn't changed by this.
-- **Electron client: prefer Chromium APIs over native Rust** for renderer-side jobs (Web Audio,
-  `getDisplayMedia`, WebCodecs, `mediaDevices`, `<img>` / `<video>`) so the addon stays thin; keep native
-  what holds sockets, speaks the wire, hooks the voice capture loop (AEC / AGC / NS) or owns files. The
-  exception is measured need: hardware screen encode is native on Windows / Linux because WebCodecs
-  can't reach NVENC on Linux and caps at 30 fps in this Electron build on Windows. (A GPUI client has
-  no Chromium, so this doesn't carry over to it.)
 - Attachment images are not cached across restarts, and nothing about a search is stored (owner).
 - **Permissions v3** (`docs/superpowers/specs/2026-10-09-permissions-v3-design.md`): voice moves
   check only the mover (MOVE_MEMBERS in the target's channel + VIEW on the destination); a target
@@ -359,37 +339,16 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   account's other devices. Logging out tells central to forget the device. Installs from before devices are
   recorded at their next automatic sign-in for 30 days after migration 6; devices unused for 90 days are
   forgotten.
-- UI snaps to the Design System v1 tokens (`electron-client/src/styles/globals.css`):
-  no arbitrary px/shadows; radii via `rounded-*` so themes (e.g. console) can flatten them.
-  Buttons copy the settings idiom: `rounded-sm bg-accent px-4 py-2 text-[13px] font-semibold text-on-accent hover:bg-accent-hover`.
-  On/off switches are `components/Switch.tsx` — never hand-roll one (an absolutely positioned knob
-  without an inset lands wherever the button centres content, i.e. off the track).
-- Server nicknames render through `useDisplayName(serverId, uid, name)`; avatar colors hash the
-  uid (stable across renames), the avatar letter is the current name's.
-- The text channel header (`features/chat/ChannelHeader.tsx`: name, topic, members toggle, then the
-  search box at the right end, 244 px centred over the 260 px members column — owner's order and
-  placement) spans the chat **and** the right panel (members list / search results), which start under it, as in
-  Discord (owner, 2026-10-14). MainLayout stacks it above both; it stays 48 px (h-12).
-- Message list: `features/chat/RealMessageList.tsx` (real-DOM sliding window, both panels;
-  no virtualization — react-virtuoso is gone, don't bring it back). Invariants: measure with
-  `offsetTop`, never rects; the placement `useLayoutEffect` has no deps (runs every commit);
-  `overflow-anchor` stays auto — Chromium anchors prepends (a programmatic `scrollTop` write
-  cancels the wheel animation), the list's math is only the residual; trims cut by pixel
-  distance on the side opposite the growth; rows keyed by message identity, never index.
-  Design + postmortem: `docs/superpowers/specs/2026-08-25-real-dom-message-list-plan.md`.
-- zustand selectors must return stable refs (`?? []`/`.filter` inside a selector loops);
-  never combine two store hooks with `&&`.
-- **Link previews are unfurled by the client**, in the Electron main process
-  (`electron/main/linkPreview.ts`: OG/Twitter/`<title>` + oEmbed, image dimension probe,
-  private-network guard, caps, cache) — not by either server. No proto/server work, works
-  against every server version; the privacy trade is the Privacy-tab "Show link previews"
-  toggle. Invite cards resolve against *our* central and ignore that toggle. Remote images
-  are direct `<img src=https:>` (the CSP allows it); `http:` image refs are upgraded.
-- **GIF search is KLIPY** (GIPHY supported) via `electron/main/gifs.ts` + `resources/gifs.json`.
+- **Link previews are unfurled by the client** (`gpui-client/crates/decibell-unfurl/`:
+  OG/Twitter/`<title>` + oEmbed, image dimension probe, private-network SSRF guard, caps, cache) —
+  not by either server. No proto/server work, works against every server version; the privacy trade
+  is the Privacy-tab "Show link previews" toggle. Invite cards resolve against *our* central and
+  ignore that toggle.
+- **GIF search is KLIPY** (GIPHY supported) via `resources/gifs.json`.
   Google shut the Tenor API down on 2026-06-30 — never propose Tenor. Sending a GIF sends its
   https URL as the message text; the link preview renders it, and a message that is only a
-  media link hides its URL text (`loneLink`). Content filter defaults to `low`; the
-  Privacy-tab "Unfiltered GIF search" sends `off`.
+  media link hides its URL text. Content filter defaults to `low`; the Privacy-tab "Unfiltered GIF
+  search" sends `off`.
 - **Invite links are code-only**: `decibell://invite/<CODE>`; central resolves the code to
   host:port (+ name/description/picture for the card). Older `host:port/code` links still
   parse (`features/servers/inviteLink.ts` is the one grammar).
@@ -515,24 +474,21 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   (2026-10-14): keep the app's 800×600 minimum window, switch at 1024 px, per-icon labels (no rail
   that slides open). Build new settings windows on this frame, not on a copy of it.
 - **Attachments in encrypted channels are sealed client-side** (random key per file, 64 KiB
-  AES-256-GCM chunks, sealed thumbnails; `features/chat/attachmentCrypto.ts` encrypts,
-  `electron/main/attachmentCrypto.ts` + `attachmentFetch.ts` decrypt in the protocol / media
-  server / netFetch paths — the two modules must stay byte-for-byte in step). Real metadata +
-  key ride the message envelope (content tag 0x03, `EncryptedMessageBody`); the server keeps
-  stand-ins + `attachments.encrypted` and binds only uploads whose flag matches the channel.
-  The server still learns kind, ciphertext size and thumbnail sizes — accepted.
+  AES-256-GCM chunks, sealed thumbnails; handled in `gpui-client/crates/decibell-attachments/`).
+  Real metadata + key ride the message envelope (content tag 0x03, `EncryptedMessageBody`); the
+  server keeps stand-ins + `attachments.encrypted` and binds only uploads whose flag matches the
+  channel. The server still learns kind, ciphertext size and thumbnail sizes — accepted.
 
 ## Deeper docs
 
+- `README.md` — project overview, architecture diagram, build instructions, and verification bar.
 - `ARCHITECTURE.md` — the system reference: servers, tokens, the wire protocol per feature, encryption,
-  the UDP media plane, the client's layers, and (§7.3) reusing the native crate in another client.
+  the UDP media plane, the native client's layers, and (§7.3) reusing the shared core.
 - `docs/FEATURES.md` — every user-visible feature, its rules, where it lives, and what isn't built.
-- `electron-client/HANDOFF.md` — canonical Electron client hand-off: release history, gotchas (§5),
-  building on Linux and Windows (§6), open items and pending live tests (§7). Read when resuming client work.
-- `electron-client/PACKAGING.md` — packaging, CI, AUR.
 - `gpui-client/HANDOFF.md` — the native GPUI client's hand-off: build, architecture, gotchas, measurements,
-  what needs the owner; `gpui-client/PARITY.md` — its parity checklist; `gpui-client/docs/` — notes on
-  the pinned GPUI and the video path.
+  what needs the owner; `gpui-client/PARITY.md` — its parity checklist; `gpui-client/PACKAGING.md` —
+  packaging, CI, updater, AUR; `gpui-client/docs/` — notes on the pinned GPUI and the video path.
+- `plugins/sdk/ABI.md` — sandboxed `wasmi` plugin ABI (`decibell_v1`) and capability model.
 - `tools/dev/README.md` — the local test stack (central + communities + seeded test accounts);
   `tools/perf/README.md` — the measurement harness.
 - `docs/README.md` — index of the design records (`docs/superpowers/specs/`) and reviews.
