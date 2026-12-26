@@ -7,6 +7,7 @@
 //! Resource invariant: zero threads and zero timers exist while no takeover
 //! grant is active.
 
+pub mod gamepad_hid;
 #[cfg(target_os = "linux")]
 pub mod gamepad_linux;
 #[cfg(target_os = "windows")]
@@ -1795,6 +1796,36 @@ fn run_injector_thread(
     }
 }
 
+/// Compute the next outgoing gamepad frame and whether it represents a state
+/// change requiring an immediate flush. When a previously connected controller
+/// disappears (`polled == None` after `last == Some`), emits one neutral frame
+/// immediately and clears `last` so subsequent heartbeats do not replay stale
+/// buttons or axes.
+fn next_gamepad_frame(
+    has_gamepad: bool,
+    polled: Option<GamepadFrame>,
+    last: &mut Option<GamepadFrame>,
+) -> (Option<GamepadFrame>, bool) {
+    if !has_gamepad {
+        *last = None;
+        return (None, false);
+    }
+    match polled {
+        Some(frame) => {
+            let changed = *last != Some(frame);
+            *last = Some(frame);
+            (Some(frame), changed)
+        }
+        None => {
+            if last.take().is_some() {
+                (Some(GamepadFrame::default()), true)
+            } else {
+                (None, false)
+            }
+        }
+    }
+}
+
 fn run_viewer_sender_thread(
     transport: UdpInputTransport,
     state: Arc<Mutex<ViewerInputState>>,
@@ -1844,10 +1875,8 @@ fn run_viewer_sender_thread(
             } else {
                 None
             };
-            let pad_changed = polled_pad != last_pad && polled_pad.is_some();
-            if pad_changed {
-                last_pad = polled_pad;
-            }
+            let (gamepad_frame, pad_changed) =
+                next_gamepad_frame(has_gamepad, polled_pad, &mut last_pad);
             let due_heartbeat = now.duration_since(last_send) >= VIEWER_HEARTBEAT;
             if !st.dirty && !st.flush_now && !pad_changed && !due_heartbeat {
                 continue;
@@ -1895,7 +1924,7 @@ fn run_viewer_sender_thread(
                 client_ts_ms: epoch.elapsed().as_millis() as u32,
                 kb: ((st.caps & CAP_KB_MOUSE) != 0).then_some(kb),
                 mouse,
-                gamepad: if has_gamepad { polled_pad.or(last_pad) } else { None },
+                gamepad: gamepad_frame,
             };
             let host_uid = st.host_uid;
             st.dirty = false;
@@ -2082,5 +2111,36 @@ mod tests {
         assert_eq!(VIEWER_REL_DY.swap(0, Ordering::AcqRel), 5);
 
         set_viewer_rel_active(false, true);
+    }
+
+    #[test]
+    fn gamepad_disconnect_flushes_neutral_and_clears_stale_state() {
+        let mut last = None;
+
+        // No controller connected yet -> nothing to send.
+        assert_eq!(next_gamepad_frame(true, None, &mut last), (None, false));
+
+        // Controller connects with A pressed and stick tilted.
+        let held = GamepadFrame {
+            buttons: 0x1000,
+            lx: 30000,
+            ..Default::default()
+        };
+        assert_eq!(next_gamepad_frame(true, Some(held), &mut last), (Some(held), true));
+        // Steady state -> same frame for heartbeat, no immediate flush.
+        assert_eq!(next_gamepad_frame(true, Some(held), &mut last), (Some(held), false));
+
+        // Controller unplugged -> immediately emits neutral frame once.
+        assert_eq!(
+            next_gamepad_frame(true, None, &mut last),
+            (Some(GamepadFrame::default()), true)
+        );
+        // Subsequent polls while still unplugged -> no stale inputs replayed.
+        assert_eq!(next_gamepad_frame(true, None, &mut last), (None, false));
+
+        // Capability stripped clears cached state too.
+        let _ = next_gamepad_frame(true, Some(held), &mut last);
+        assert_eq!(next_gamepad_frame(false, Some(held), &mut last), (None, false));
+        assert_eq!(last, None);
     }
 }

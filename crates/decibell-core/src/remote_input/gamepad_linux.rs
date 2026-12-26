@@ -10,7 +10,14 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
 
+use super::gamepad_hid::{
+    classify_vid_pid, fill_triton_lizard_off_feature, parse_steam_triton_report,
+    HidControllerKind, TritonEvent, BIT_A, BIT_B, BIT_BACK, BIT_DPAD_DOWN, BIT_DPAD_LEFT,
+    BIT_DPAD_RIGHT, BIT_DPAD_UP, BIT_GUIDE, BIT_LB, BIT_LS, BIT_RB, BIT_RS, BIT_START, BIT_X,
+    BIT_Y, VID_NINTENDO, VID_SONY,
+};
 use super::protocol::GamepadFrame;
 use super::GamepadBackendStatus;
 
@@ -23,15 +30,21 @@ const SYN_REPORT: u16 = 0x00;
 
 const BTN_SOUTH: u16 = 0x130; // A
 const BTN_EAST: u16 = 0x131; // B
-const BTN_NORTH: u16 = 0x133; // Y
-const BTN_WEST: u16 = 0x134; // X
+const BTN_NORTH: u16 = 0x133; // Y (North) / xpad X
+const BTN_WEST: u16 = 0x134; // X (West) / xpad Y
 const BTN_TL: u16 = 0x136; // LB
 const BTN_TR: u16 = 0x137; // RB
+const BTN_TL2: u16 = 0x138; // Digital LT (e.g. Switch Pro ZL)
+const BTN_TR2: u16 = 0x139; // Digital RT (e.g. Switch Pro ZR)
 const BTN_SELECT: u16 = 0x13a; // Back
 const BTN_START: u16 = 0x13b; // Start
 const BTN_MODE: u16 = 0x13c; // Guide
 const BTN_THUMBL: u16 = 0x13d; // LS
 const BTN_THUMBR: u16 = 0x13e; // RS
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_DOWN: u16 = 0x221;
+const BTN_DPAD_LEFT: u16 = 0x222;
+const BTN_DPAD_RIGHT: u16 = 0x223;
 
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
@@ -95,23 +108,6 @@ struct InputEvent {
     code: u16,
     value: i32,
 }
-
-// XInput bitmask constants (shared wire format).
-const BIT_DPAD_UP: u16 = 0x0001;
-const BIT_DPAD_DOWN: u16 = 0x0002;
-const BIT_DPAD_LEFT: u16 = 0x0004;
-const BIT_DPAD_RIGHT: u16 = 0x0008;
-const BIT_START: u16 = 0x0010;
-const BIT_BACK: u16 = 0x0020;
-const BIT_LS: u16 = 0x0040;
-const BIT_RS: u16 = 0x0080;
-const BIT_LB: u16 = 0x0100;
-const BIT_RB: u16 = 0x0200;
-const BIT_GUIDE: u16 = 0x0400;
-const BIT_A: u16 = 0x1000;
-const BIT_B: u16 = 0x2000;
-const BIT_X: u16 = 0x4000;
-const BIT_Y: u16 = 0x8000;
 
 /// Probe whether this Linux session can create virtual `/dev/uinput` gamepads.
 pub fn probe_backend() -> GamepadBackendStatus {
@@ -400,10 +396,18 @@ impl VirtualGamepads {
     }
 }
 
-// ── Viewer-side `/dev/input/event*` gamepad reader (Wayland + X11) ──
+// ── Viewer-side `/dev/input/event*` + `/dev/hidraw*` gamepad reader (Wayland + X11) ──
 
 const fn ior(ty: u32, nr: u32, size: u32) -> libc::c_ulong {
     ((2u32 << 30) | (size << 16) | (ty << 8) | nr) as libc::c_ulong
+}
+
+const fn iowr(ty: u32, nr: u32, size: u32) -> libc::c_ulong {
+    ((3u32 << 30) | (size << 16) | (ty << 8) | nr) as libc::c_ulong
+}
+
+fn eviocgid() -> libc::c_ulong {
+    ior(b'E' as u32, 0x02, std::mem::size_of::<InputId>() as u32)
 }
 
 fn eviocgbit(ev: u32, len: u32) -> libc::c_ulong {
@@ -414,9 +418,59 @@ fn eviocgabs(abs: u32) -> libc::c_ulong {
     ior(b'E' as u32, 0x40 + abs, std::mem::size_of::<InputAbsInfo>() as u32)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidrawDevInfo {
+    bustype: u32,
+    vendor: i16,
+    product: i16,
+}
+
+const HIDIOCGRDESCSIZE: libc::c_ulong = ior(b'H' as u32, 0x01, std::mem::size_of::<libc::c_int>() as u32);
+const HIDIOCGRDESC: libc::c_ulong =
+    ior(b'H' as u32, 0x02, std::mem::size_of::<HidrawReportDescriptor>() as u32);
+const HIDIOCGRAWINFO: libc::c_ulong =
+    ior(b'H' as u32, 0x03, std::mem::size_of::<HidrawDevInfo>() as u32);
+const HIDIOCSFEATURE_64: libc::c_ulong = iowr(b'H' as u32, 0x06, 64);
+const TRITON_MAINTAIN_INTERVAL: Duration = Duration::from_secs(3);
+
+#[repr(C)]
+struct HidrawReportDescriptor {
+    size: u32,
+    value: [u8; 4096],
+}
+
+fn hidraw_usb_interface_number(hidraw_name: &str) -> Option<u8> {
+    let sys_path = format!("/sys/class/hidraw/{hidraw_name}/device/../bInterfaceNumber");
+    let raw = std::fs::read_to_string(sys_path).ok()?;
+    u8::from_str_radix(raw.trim(), 16).ok()
+}
+
+fn hidraw_is_kb_or_mouse(fd: libc::c_int) -> bool {
+    let mut rsize: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, HIDIOCGRDESCSIZE, &mut rsize as *mut libc::c_int) } < 0 || rsize < 4
+    {
+        return false;
+    }
+    let mut desc = HidrawReportDescriptor {
+        size: (rsize as u32).min(4096),
+        value: [0u8; 4096],
+    };
+    if unsafe { libc::ioctl(fd, HIDIOCGRDESC, &mut desc as *mut HidrawReportDescriptor) } < 0 {
+        return false;
+    }
+    // Generic Desktop (0x05, 0x01) + Mouse (0x09, 0x02) or Keyboard (0x09, 0x06)
+    desc.value[0] == 0x05 && desc.value[1] == 0x01 && matches!(desc.value[3], 0x02 | 0x06)
+}
+
 struct EvdevPad {
     file: File,
     abs: [InputAbsInfo; 64],
+    has_analog_triggers: bool,
+    /// Linux `xpad` maps `0x133` (`BTN_X`/`BTN_NORTH`) to X and `0x134`
+    /// (`BTN_Y`/`BTN_WEST`) to Y, whereas `hid-playstation` / `hid-nintendo`
+    /// use positional `BTN_NORTH` (Y) and `BTN_WEST` (X).
+    xpad_xy_order: bool,
     frame: GamepadFrame,
 }
 
@@ -428,7 +482,7 @@ impl EvdevPad {
             .open(path)
             .ok()?;
         let fd = file.as_raw_fd();
-        let mut key_bits = [0u8; 96]; // covers up to key 767 (BTN_SOUTH = 304)
+        let mut key_bits = [0u8; 96]; // covers up to key 767 (BTN_SOUTH = 304, BTN_DPAD_* = 544..547)
         let rc = unsafe { libc::ioctl(fd, eviocgbit(EV_KEY as u32, key_bits.len() as u32), key_bits.as_mut_ptr()) };
         if rc < 0 {
             return None;
@@ -440,13 +494,28 @@ impl EvdevPad {
         if !has_btn(BTN_SOUTH) {
             return None;
         }
+
+        let mut id = InputId {
+            bustype: 0,
+            vendor: 0,
+            product: 0,
+            version: 0,
+        };
+        let _ = unsafe { libc::ioctl(fd, eviocgid(), &mut id as *mut InputId) };
+        let xpad_xy_order = id.vendor != VID_SONY && id.vendor != VID_NINTENDO;
+
         let mut abs = [InputAbsInfo::default(); 64];
         for (i, info) in abs.iter_mut().enumerate() {
             let _ = unsafe { libc::ioctl(fd, eviocgabs(i as u32), info as *mut InputAbsInfo) };
         }
+        let has_analog_triggers =
+            abs[ABS_Z as usize].maximum > abs[ABS_Z as usize].minimum
+                || abs[ABS_RZ as usize].maximum > abs[ABS_RZ as usize].minimum;
         Some(Self {
             file,
             abs,
+            has_analog_triggers,
+            xpad_xy_order,
             frame: GamepadFrame::default(),
         })
     }
@@ -486,11 +555,33 @@ impl EvdevPad {
                             unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
                         match ev.r#type {
                             EV_KEY => {
+                                if !self.has_analog_triggers && ev.code == BTN_TL2 {
+                                    self.frame.left_trigger = if ev.value != 0 { 255 } else { 0 };
+                                    changed = true;
+                                    continue;
+                                }
+                                if !self.has_analog_triggers && ev.code == BTN_TR2 {
+                                    self.frame.right_trigger = if ev.value != 0 { 255 } else { 0 };
+                                    changed = true;
+                                    continue;
+                                }
                                 let bit = match ev.code {
                                     BTN_SOUTH => BIT_A,
                                     BTN_EAST => BIT_B,
-                                    BTN_WEST => BIT_X,
-                                    BTN_NORTH => BIT_Y,
+                                    BTN_NORTH => {
+                                        if self.xpad_xy_order {
+                                            BIT_X
+                                        } else {
+                                            BIT_Y
+                                        }
+                                    }
+                                    BTN_WEST => {
+                                        if self.xpad_xy_order {
+                                            BIT_Y
+                                        } else {
+                                            BIT_X
+                                        }
+                                    }
                                     BTN_TL => BIT_LB,
                                     BTN_TR => BIT_RB,
                                     BTN_SELECT => BIT_BACK,
@@ -498,6 +589,10 @@ impl EvdevPad {
                                     BTN_MODE => BIT_GUIDE,
                                     BTN_THUMBL => BIT_LS,
                                     BTN_THUMBR => BIT_RS,
+                                    BTN_DPAD_UP => BIT_DPAD_UP,
+                                    BTN_DPAD_DOWN => BIT_DPAD_DOWN,
+                                    BTN_DPAD_LEFT => BIT_DPAD_LEFT,
+                                    BTN_DPAD_RIGHT => BIT_DPAD_RIGHT,
                                     _ => 0,
                                 };
                                 if bit != 0 {
@@ -549,49 +644,218 @@ impl EvdevPad {
     }
 }
 
+/// Direct `/dev/hidraw*` reader for Valve Steam Controller (2026 Triton) when
+/// not already exposed as an `evdev` gamepad by the kernel.
+struct HidrawTritonPad {
+    name: String,
+    file: File,
+    connected: bool,
+    frame: GamepadFrame,
+    last_maintain: Option<Instant>,
+}
+
+impl HidrawTritonPad {
+    fn try_open(path: &std::path::Path, name: String) -> Option<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .or_else(|_| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)
+            })
+            .ok()?;
+        let mut info = HidrawDevInfo::default();
+        if unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info as *mut HidrawDevInfo) }
+            < 0
+        {
+            return None;
+        }
+        let Some(HidControllerKind::SteamTriton { is_dongle }) =
+            classify_vid_pid(info.vendor as u16, info.product as u16)
+        else {
+            return None;
+        };
+        if is_dongle {
+            let iface = hidraw_usb_interface_number(&name)?;
+            if !(2..=5).contains(&iface) {
+                return None;
+            }
+        } else if hidraw_is_kb_or_mouse(file.as_raw_fd()) {
+            return None;
+        }
+        let mut pad = Self {
+            name,
+            file,
+            connected: !is_dongle,
+            frame: GamepadFrame::default(),
+            last_maintain: None,
+        };
+        if !is_dongle {
+            pad.maintain();
+        }
+        Some(pad)
+    }
+
+    fn maintain(&mut self) {
+        let mut feat = [0u8; 64];
+        fill_triton_lizard_off_feature(&mut feat);
+        let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), HIDIOCSFEATURE_64, feat.as_mut_ptr()) };
+        self.last_maintain = Some(Instant::now());
+    }
+
+    fn drain(&mut self) -> Result<bool, ()> {
+        if self.connected {
+            let due = self
+                .last_maintain
+                .is_none_or(|t| t.elapsed() >= TRITON_MAINTAIN_INTERVAL);
+            if due {
+                self.maintain();
+            }
+        }
+        let mut changed = false;
+        let mut buf = [0u8; 64];
+        for _ in 0..16 {
+            match self.file.read(&mut buf) {
+                Ok(0) => return Err(()),
+                Ok(n) => match parse_steam_triton_report(&buf[..n]) {
+                    TritonEvent::State(f) => {
+                        if f != self.frame {
+                            self.frame = f;
+                            changed = true;
+                        }
+                        self.connected = true;
+                    }
+                    TritonEvent::Connected => {
+                        self.connected = true;
+                        self.last_maintain = None;
+                    }
+                    TritonEvent::Disconnected => {
+                        self.connected = false;
+                        self.frame = GamepadFrame::default();
+                        changed = true;
+                    }
+                    TritonEvent::Ignore => {}
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(changed)
+    }
+}
+
 pub struct ViewerGamepadReader {
-    pad: Option<EvdevPad>,
+    evdev_pad: Option<EvdevPad>,
+    hidraw_pads: Vec<HidrawTritonPad>,
+    active_hidraw: Option<usize>,
     rescan_ticks: u32,
 }
 
 impl ViewerGamepadReader {
     pub fn new() -> Self {
         Self {
-            pad: None,
+            evdev_pad: None,
+            hidraw_pads: Vec::new(),
+            active_hidraw: None,
             rescan_ticks: 0,
         }
     }
 
-    pub fn poll(&mut self) -> Option<GamepadFrame> {
-        if self.pad.is_none() {
-            if self.rescan_ticks == 0 {
-                self.rescan_ticks = 125; // rescan ~once/sec if no pad plugged in
-                if let Ok(entries) = std::fs::read_dir("/dev/input") {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("event"))
-                        {
-                            if let Some(pad) = EvdevPad::try_open(&path) {
-                                self.pad = Some(pad);
-                                break;
-                            }
+    fn scan(&mut self) {
+        if self.evdev_pad.is_none() {
+            if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("event"))
+                    {
+                        if let Some(pad) = EvdevPad::try_open(&path) {
+                            self.evdev_pad = Some(pad);
+                            break;
                         }
                     }
                 }
-            } else {
-                self.rescan_ticks -= 1;
             }
         }
-        if let Some(pad) = &mut self.pad {
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("hidraw")
+                        && !self.hidraw_pads.iter().any(|p| p.name == name)
+                    {
+                        if let Some(pad) = HidrawTritonPad::try_open(&path, name.to_string()) {
+                            self.hidraw_pads.push(pad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<GamepadFrame> {
+        if self.rescan_ticks == 0 {
+            self.rescan_ticks = 125; // rescan ~once/sec for hot-plugged controllers
+            self.scan();
+        } else {
+            self.rescan_ticks -= 1;
+        }
+
+        let mut evdev_changed = false;
+        if let Some(pad) = &mut self.evdev_pad {
             match pad.drain() {
-                Ok(_) => return Some(pad.frame),
+                Ok(changed) => evdev_changed = changed,
                 Err(()) => {
-                    self.pad = None;
+                    self.evdev_pad = None;
                     self.rescan_ticks = 0;
                 }
+            }
+        }
+
+        let mut idx = 0usize;
+        while idx < self.hidraw_pads.len() {
+            match self.hidraw_pads[idx].drain() {
+                Ok(changed) => {
+                    if changed && self.hidraw_pads[idx].connected {
+                        self.active_hidraw = Some(idx);
+                    } else if !self.hidraw_pads[idx].connected && self.active_hidraw == Some(idx) {
+                        self.active_hidraw = None;
+                    }
+                    idx += 1;
+                }
+                Err(()) => {
+                    self.hidraw_pads.remove(idx);
+                    self.rescan_ticks = 0;
+                    match self.active_hidraw {
+                        Some(a) if a == idx => self.active_hidraw = None,
+                        Some(a) if a > idx => self.active_hidraw = Some(a - 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if evdev_changed {
+            self.active_hidraw = None;
+        }
+        if let Some(i) = self.active_hidraw {
+            if let Some(pad) = self.hidraw_pads.get(i).filter(|p| p.connected) {
+                return Some(pad.frame);
+            }
+        }
+        if let Some(pad) = &self.evdev_pad {
+            return Some(pad.frame);
+        }
+        for (i, pad) in self.hidraw_pads.iter().enumerate() {
+            if pad.connected {
+                self.active_hidraw = Some(i);
+                return Some(pad.frame);
             }
         }
         None
