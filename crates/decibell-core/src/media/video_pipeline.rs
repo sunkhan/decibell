@@ -64,6 +64,10 @@ pub struct VideoSender {
     window_sent_packets: AtomicU64,
     window_nack_packets: AtomicU64,
     window_plis: AtomicU32,
+    /// Last time a new watcher joined this stream (`STREAM_WATCHER_NOTIFY`
+    /// JOINED); PLIs arriving within `WATCHER_JOIN_PLI_GRACE` are normal join
+    /// keyframe requests rather than congestion signals.
+    last_watcher_join: Mutex<Option<Instant>>,
     /// What each frame is sealed into in an encrypted channel, kept from one
     /// frame to the next (it grows to the stream's largest frame, a
     /// keyframe): sealing allocates nothing in a steady stream (D-9).
@@ -109,6 +113,9 @@ const RESEND_PACE_GAP: Duration = Duration::from_micros(500);
 /// instead of a 1-second 125 KB burst).
 const RESEND_BUCKET_BURST_MS: u128 = 250;
 const RESEND_BUCKET_MIN_BURST_BYTES: u128 = 8 * VIDEO_DATAGRAM_MAX as u128;
+/// Grace window after a watcher joins during which incoming PLIs are treated as
+/// expected join keyframe requests instead of congestion signals.
+const WATCHER_JOIN_PLI_GRACE: Duration = Duration::from_millis(2_500);
 
 fn history_capacity(total_kbps: u32) -> usize {
     if total_kbps == 0 {
@@ -135,6 +142,10 @@ struct SlotMeta {
     /// Wire length of the stored datagram; 0 = empty / cleared.
     len: u16,
     resends: u8,
+    /// True once this packet has been counted in `window_nack_packets` so
+    /// retries, multi-viewer NACKs, and bucket refusals never double-count the
+    /// same lost packet.
+    nacked: bool,
     last_resend: Option<Instant>,
 }
 
@@ -144,6 +155,7 @@ impl SlotMeta {
         packet_index: 0,
         len: 0,
         resends: 0,
+        nacked: false,
         last_resend: None,
     };
 }
@@ -547,6 +559,7 @@ impl VideoSender {
             window_sent_packets: AtomicU64::new(0),
             window_nack_packets: AtomicU64::new(0),
             window_plis: AtomicU32::new(0),
+            last_watcher_join: Mutex::new(None),
             seal_buf: Mutex::new(Vec::new()),
             history: Mutex::new(SendHistory::new()),
         }
@@ -575,9 +588,25 @@ impl VideoSender {
         self.congested.store(congested, Ordering::Relaxed);
     }
 
-    /// Record an incoming viewer PLI (keyframe request) for congestion control.
+    /// Note that a new watcher just subscribed to this stream so expected join
+    /// PLIs arriving within `WATCHER_JOIN_PLI_GRACE` aren't misclassified as
+    /// congestion.
+    pub fn note_watcher_joined(&self) {
+        *self.last_watcher_join.lock().unwrap_or_else(|e| e.into_inner()) = Some(pace_clock::now());
+    }
+
+    /// Record an incoming viewer PLI (keyframe request) for congestion control,
+    /// ignoring expected join PLIs right after a new watcher subscribes.
     pub fn note_pli(&self) {
-        self.window_plis.fetch_add(1, Ordering::Relaxed);
+        let now = pace_clock::now();
+        let in_join_grace = self
+            .last_watcher_join
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| now.saturating_duration_since(t) < WATCHER_JOIN_PLI_GRACE);
+        if !in_join_grace {
+            self.window_plis.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Atomically drain the loss/PLI counters accumulated since the last
@@ -640,10 +669,14 @@ impl VideoSender {
                     refused += 1;
                     continue;
                 }
-                // Count unique (non-deduped) lost packets before the resend
-                // token bucket so congestion control still sees true loss even
-                // when the resend cap throttles retransmissions.
-                unique_nacks += 1;
+                // Count each lost packet at most once in `window_nack_packets`
+                // before the resend token bucket so retries, multi-viewer NACKs
+                // separated by >RESEND_DEDUPE, and bucket refusals never
+                // double-count the same packet.
+                if !h.meta[slot_idx].nacked {
+                    h.meta[slot_idx].nacked = true;
+                    unique_nacks += 1;
+                }
                 let len = meta.len as usize;
                 if !h.bucket.take(len, rate_bps, now) {
                     h.meta[slot_idx].last_resend = Some(now);
@@ -861,6 +894,7 @@ impl VideoSender {
                         packet_index: i as u16,
                         len: n as u16,
                         resends: 0,
+                        nacked: false,
                         last_resend: None,
                     };
                 }
@@ -922,39 +956,67 @@ pub struct LossWindow {
 
 /// AIMD congestion controller for outgoing screen-share picture bitrate.
 ///
-/// Reacts quickly to sustained NACK loss or repeated PLI keyframe storms
+/// Reacts quickly to sustained NACK loss or corroborated PLI keyframe storms
 /// (multiplicative decrease) so a constrained uplink drains its router queue
-/// instead of suffering permanent bufferbloat, and probes back toward the
-/// user's configured bitrate slowly once the link stays clean.
+/// instead of suffering permanent bufferbloat, ignores single-blip noise and
+/// join PLIs on healthy connections, and uses two-phase fast recovery to return
+/// promptly to the last known-good bitrate once the link clears.
 #[derive(Debug, Clone)]
 pub struct BitrateController {
     configured_kbps: u32,
     min_kbps: u32,
     current_kbps: u32,
+    /// Highest bitrate that recently ran cleanly for `STABLE_TICKS_TO_LOCK`
+    /// consecutive ticks (0 until established). Drives two-phase fast return.
+    last_stable_kbps: u32,
+    /// True once the stream has experienced multiple cuts without reaching a
+    /// stable ceiling, signalling a genuinely constrained link that should
+    /// probe cautiously above `last_stable_kbps`.
+    link_capped: bool,
+    cuts_in_episode: u32,
     clean_ticks: u32,
+    moderate_streak: u32,
     prev_plis: u32,
     backoff_hold: u32,
+    /// Remaining ticks to tighten the sender's NACK resend budget (5 % vs 10 %).
+    /// Only set on severe or deep congestion so mild dips don't starve NACK
+    /// recovery into a PLI spiral.
+    severe_congested_ticks: u32,
 }
 
 impl BitrateController {
-    /// Floor picture bitrate (kbps) when backing off under severe congestion.
-    const FLOOR_KBPS: u32 = 400;
+    /// Minimum and maximum bounds for the proportional backoff floor
+    /// (`configured_kbps / 8`, clamped to `500..=1_500`, never above configured).
+    const MIN_FLOOR_KBPS: u32 = 500;
+    const MAX_FLOOR_KBPS: u32 = 1_500;
     /// Minimum packets in a 1 s window before adjusting on NACK ratio alone
-    /// (prevents idle/static screens from falsely changing bitrate).
-    const MIN_SENT_PACKETS: u64 = 10;
+    /// (prevents calm/static screens with 1-chunk frames from falsely cutting).
+    const MIN_SENT_PACKETS: u64 = 30;
+    /// Absolute lost-packet floors so 1–3 lost packets on a low-packet-rate
+    /// window never trigger a congestion cut.
+    const MIN_MODERATE_NACKS: u64 = 4;
+    const MIN_SEVERE_NACKS: u64 = 8;
     /// Clean 1 s windows required before probing upward.
-    const PROBE_DELAY_TICKS: u32 = 3;
+    const PROBE_DELAY_TICKS: u32 = 2;
+    /// Clean 1 s windows required to treat `current_kbps` as a known-good rate.
+    const STABLE_TICKS_TO_LOCK: u32 = 4;
 
     pub fn new(configured_picture_kbps: u32) -> Self {
         let configured_kbps = configured_picture_kbps.max(1);
-        let min_kbps = configured_kbps.min(Self::FLOOR_KBPS).max(200).min(configured_kbps);
+        let proportional_floor = (configured_kbps / 8).clamp(Self::MIN_FLOOR_KBPS, Self::MAX_FLOOR_KBPS);
+        let min_kbps = configured_kbps.min(proportional_floor).max(200).min(configured_kbps);
         Self {
             configured_kbps,
             min_kbps,
             current_kbps: configured_kbps,
+            last_stable_kbps: 0,
+            link_capped: false,
+            cuts_in_episode: 0,
             clean_ticks: 0,
+            moderate_streak: 0,
             prev_plis: 0,
             backoff_hold: 0,
+            severe_congested_ticks: 0,
         }
     }
 
@@ -966,10 +1028,31 @@ impl BitrateController {
         self.configured_kbps
     }
 
-    /// True while backed off and not yet stably clean (used to tighten the
-    /// sender's NACK resend budget from 10 % to 5 %).
+    pub fn min_kbps(&self) -> u32 {
+        self.min_kbps
+    }
+
+    /// True while under active severe or deep congestion (used to tighten the
+    /// sender's NACK resend budget from 10 % to 5 % and surface congestion state
+    /// in the stream stats overlay).
     pub fn is_congested(&self) -> bool {
-        self.current_kbps < self.configured_kbps && self.clean_ticks < 2
+        self.current_kbps < self.configured_kbps && self.severe_congested_ticks > 0
+    }
+
+    /// Whether a non-NVENC encoder (AMF, Quick Sync, VAAPI, SVT-AV1) that
+    /// requires a full reopen to change bitrate should reopen from
+    /// `encoder_open_kbps` to `target_kbps`.
+    ///
+    /// Reopens when the target diverges by >=25 % OR when the controller has
+    /// recovered all the way back to `configured_kbps` (so the encoder never
+    /// gets permanently stuck 15–24 % below the ceiling).
+    pub fn should_reopen_encoder(target_kbps: u32, encoder_open_kbps: u32, configured_kbps: u32) -> bool {
+        if target_kbps == encoder_open_kbps {
+            return false;
+        }
+        let diverged = target_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
+        let back_to_ceiling = target_kbps == configured_kbps && encoder_open_kbps < configured_kbps;
+        diverged || back_to_ceiling
     }
 
     /// Feed one 1-second `LossWindow`. Returns `Some(new_picture_kbps)` when
@@ -978,49 +1061,88 @@ impl BitrateController {
         let pli_2s = self.prev_plis.saturating_add(w.plis);
         self.prev_plis = w.plis;
 
-        if w.sent_packets < Self::MIN_SENT_PACKETS && pli_2s < 2 {
-            return None;
-        }
-
         let loss_ratio = if w.sent_packets > 0 {
             (w.nack_packets as f32) / (w.sent_packets as f32)
         } else {
             0.0
         };
 
-        let next = if loss_ratio >= 0.10 || pli_2s >= 3 {
-            // Severe congestion / keyframe storm: cut 30% immediately every tick,
+        let enough_packets = w.sent_packets >= Self::MIN_SENT_PACKETS;
+        let severe_nack = enough_packets && w.nack_packets >= Self::MIN_SEVERE_NACKS && loss_ratio >= 0.12;
+        let severe_pli = pli_2s >= 4 || (pli_2s >= 3 && w.nack_packets >= 2);
+        let moderate_nack = enough_packets && w.nack_packets >= Self::MIN_MODERATE_NACKS && loss_ratio >= 0.04;
+        let moderate_pli = pli_2s >= 2 && w.nack_packets >= 2;
+
+        if !enough_packets && !severe_pli && !moderate_pli {
+            // Too few packets to judge NACK ratio on an idle/static screen.
+            // Still allow clean ticks to progress recovery if there was zero loss/PLI.
+            if w.nack_packets == 0 && w.plis == 0 && self.current_kbps < self.configured_kbps {
+                return self.on_clean_tick();
+            }
+            return None;
+        }
+
+        let next = if severe_nack || severe_pli {
+            // Severe congestion / corroborated keyframe storm: cut 25% immediately,
             // consuming the PLI burst so a clean follow-up tick isn't double-penalized.
+            let was_climbing = self.current_kbps < self.configured_kbps && self.clean_ticks > 0;
             self.clean_ticks = 0;
+            self.moderate_streak = 0;
             self.backoff_hold = 0;
             self.prev_plis = 0;
-            ((self.current_kbps as f32) * 0.70).round() as u32
-        } else if loss_ratio >= 0.03 || pli_2s >= 2 {
-            // Moderate congestion: cut 18%, then allow 1 tick for in-flight
-            // packets from the old bitrate to clear before cutting again.
-            self.clean_ticks = 0;
-            self.prev_plis = 0;
+            self.severe_congested_ticks = 2;
+            self.cuts_in_episode = self.cuts_in_episode.saturating_add(1);
+            if self.cuts_in_episode >= 2 && self.last_stable_kbps == 0 {
+                self.link_capped = true;
+            }
+            let cut = ((self.current_kbps as f32) * 0.75).round() as u32;
+            if was_climbing {
+                // Bumped into the link ceiling while probing up: mark capped and
+                // keep `last_stable_kbps` at or below the new safe rate.
+                self.link_capped = true;
+                self.last_stable_kbps = self.last_stable_kbps.min(cut);
+            }
+            cut
+        } else if moderate_nack || moderate_pli {
+            // Moderate congestion: require 2 consecutive moderate windows before
+            // cutting 15%, then hold 1 tick for in-flight packets to drain.
             if self.backoff_hold > 0 {
                 self.backoff_hold -= 1;
+                self.moderate_streak = 0;
                 return None;
             }
-            self.backoff_hold = 1;
-            ((self.current_kbps as f32) * 0.82).round() as u32
-        } else if loss_ratio < 0.01 && w.plis == 0 {
-            self.backoff_hold = 0;
-            self.clean_ticks = self.clean_ticks.saturating_add(1);
-            if self.current_kbps >= self.configured_kbps
-                || self.clean_ticks < Self::PROBE_DELAY_TICKS
-                || (self.clean_ticks - Self::PROBE_DELAY_TICKS) % 2 != 0
-            {
+            self.moderate_streak = self.moderate_streak.saturating_add(1);
+            if self.moderate_streak < 2 {
+                self.clean_ticks = self.clean_ticks.saturating_sub(1);
                 return None;
             }
-            let grown = ((self.current_kbps as f32) * 1.08).round() as u32;
-            grown.max(self.current_kbps.saturating_add(150))
-        } else {
-            // Hold zone (1–3 % loss or a single join-PLI): hold steady.
+            let was_climbing = self.current_kbps < self.configured_kbps && self.clean_ticks > 0;
+            self.moderate_streak = 0;
             self.clean_ticks = 0;
+            self.prev_plis = 0;
+            self.backoff_hold = 1;
+            self.cuts_in_episode = self.cuts_in_episode.saturating_add(1);
+            if self.cuts_in_episode >= 2 && self.last_stable_kbps == 0 {
+                self.link_capped = true;
+            }
+            let cut = ((self.current_kbps as f32) * 0.85).round() as u32;
+            if cut * 10 < self.configured_kbps * 7 {
+                // Deep backoff (<70% of ceiling): briefly tighten resend budget.
+                self.severe_congested_ticks = self.severe_congested_ticks.max(1);
+            }
+            if was_climbing {
+                self.link_capped = true;
+                self.last_stable_kbps = self.last_stable_kbps.min(cut);
+            }
+            cut
+        } else if loss_ratio < 0.015 && w.plis == 0 {
+            return self.on_clean_tick();
+        } else {
+            // Mild hold zone (1.5–4% loss, <4 NACKs, or isolated PLIs without loss):
+            // pause recovery gently instead of wiping `clean_ticks` to zero.
+            self.moderate_streak = 0;
             self.backoff_hold = 0;
+            self.clean_ticks = self.clean_ticks.saturating_sub(1);
             return None;
         };
 
@@ -1029,6 +1151,51 @@ impl BitrateController {
             return None;
         }
         self.current_kbps = clamped;
+        Some(clamped)
+    }
+
+    fn on_clean_tick(&mut self) -> Option<u32> {
+        self.backoff_hold = 0;
+        self.moderate_streak = 0;
+        self.severe_congested_ticks = self.severe_congested_ticks.saturating_sub(1);
+        self.clean_ticks = self.clean_ticks.saturating_add(1);
+
+        if self.clean_ticks >= Self::STABLE_TICKS_TO_LOCK {
+            self.last_stable_kbps = self.last_stable_kbps.max(self.current_kbps);
+            self.cuts_in_episode = 0;
+        }
+
+        if self.current_kbps >= self.configured_kbps || self.clean_ticks < Self::PROBE_DELAY_TICKS {
+            return None;
+        }
+
+        let fast_return_target = (self.last_stable_kbps as u64 * 85 / 100) as u32;
+        let next = if self.current_kbps < fast_return_target {
+            // Phase 1 (fast return): well below a bitrate we recently ran cleanly.
+            let grown = ((self.current_kbps as f32) * 1.15).round() as u32;
+            grown.max(self.current_kbps.saturating_add(400))
+        } else if self.current_kbps < self.last_stable_kbps || !self.link_capped {
+            // Phase 2 (approaching known-good rate, or recovering from a lone early blip).
+            let grown = ((self.current_kbps as f32) * 1.10).round() as u32;
+            grown.max(self.current_kbps.saturating_add(300))
+        } else {
+            // Cautious probing above a previously observed congestion wall: every 2 s.
+            if (self.clean_ticks - Self::PROBE_DELAY_TICKS) % 2 != 0 {
+                return None;
+            }
+            let grown = ((self.current_kbps as f32) * 1.08).round() as u32;
+            grown.max(self.current_kbps.saturating_add(250))
+        };
+
+        let clamped = next.clamp(self.min_kbps, self.configured_kbps);
+        if clamped == self.current_kbps {
+            return None;
+        }
+        self.current_kbps = clamped;
+        if clamped == self.configured_kbps {
+            self.link_capped = false;
+            self.cuts_in_episode = 0;
+        }
         Some(clamped)
     }
 }
@@ -1058,13 +1225,13 @@ pub(crate) mod before_history {
 /// Perceptual sweet-spot total stream bitrate ceiling (kbps, including FEC)
 /// for Auto bitrate mode.
 ///
-/// Sized for crisp screen sharing without wasting uplink bandwidth just
-/// because spare capacity exists: accounts for pixel count, frame rate,
-/// codec compression efficiency (HEVC −25 %, AV1 −35 % vs H.264), and Data
-/// saver mode (−35 %). `0×0` ("Source" before capture reports its size) is
-/// estimated as 1440p; native starts refine it once capture dimensions are
-/// known. AIMD congestion control operates underneath this ceiling and never
-/// probes above it.
+/// Sized for crisp low-latency (0 B-frame, no lookahead) screen sharing and
+/// high-motion games without wasting uplink bandwidth: accounts for pixel
+/// count, frame rate, realistic low-latency hardware codec efficiency
+/// (HEVC −12 %, AV1 −20 % vs H.264), and Data saver mode (−35 %). `0×0`
+/// ("Source" before capture reports its size) is estimated as 1440p; native
+/// starts refine it once capture dimensions are known. AIMD congestion control
+/// operates underneath this ceiling and never probes above it.
 pub fn optimal_stream_bitrate_kbps(
     width: u32,
     height: u32,
@@ -1093,45 +1260,49 @@ pub fn optimal_stream_bitrate_kbps_with_chroma(
     };
     let pixels = w.saturating_mul(h);
 
-    // Base H.264 sweet-spot total bitrate (kbps) by pixel tier and frame rate.
+    // Base H.264 sweet-spot total bitrate (kbps, including 1/6 XOR FEC) by
+    // pixel tier and frame rate for ultra-low-latency (0 B-frame) encoding.
     let base_h264: u64 = if pixels <= 1280 * 720 {
         match fps {
-            0..=5 => 1_500,
-            6..=15 => 2_200,
-            16..=30 => 3_000,
-            31..=60 => 4_500,
-            _ => 6_500,
+            0..=5 => 2_000,
+            6..=15 => 3_000,
+            16..=30 => 4_500,
+            31..=60 => 6_500,
+            _ => 9_000,
         }
     } else if pixels <= 1920 * 1080 {
         match fps {
-            0..=5 => 2_500,
-            6..=15 => 3_500,
-            16..=30 => 5_000,
-            31..=60 => 8_000,
-            _ => 11_000,
+            0..=5 => 3_000,
+            6..=15 => 5_000,
+            16..=30 => 7_500,
+            31..=60 => 11_000,
+            _ => 15_000,
         }
     } else if pixels <= 2560 * 1440 {
         match fps {
-            0..=5 => 3_500,
-            6..=15 => 5_500,
-            16..=30 => 8_000,
-            31..=60 => 12_000,
-            _ => 16_000,
+            0..=5 => 4_500,
+            6..=15 => 7_500,
+            16..=30 => 11_000,
+            31..=60 => 16_000,
+            _ => 22_000,
         }
     } else {
         match fps {
-            0..=5 => 4_500,
-            6..=15 => 8_000,
-            16..=30 => 12_000,
-            31..=60 => 16_000,
-            _ => 20_000,
+            0..=5 => 6_000,
+            6..=15 => 10_500,
+            16..=30 => 16_000,
+            31..=60 => 22_000,
+            _ => 28_000,
         }
     };
 
-    // Codec efficiency factor (wire bytes: 3 = H.265/HEVC, 4 = AV1, others = H.264).
+    // Low-latency hardware codec efficiency factor (wire bytes: 3 = H.265/HEVC,
+    // 4 = AV1, others = H.264). Zero-B-frame / no-lookahead hardware encoders
+    // achieve ~12 % savings for HEVC and ~20 % for AV1 rather than offline
+    // multi-pass 25–35 % numbers.
     let codec_num: u64 = match codec_wire {
-        4 => 65,
-        3 => 75,
+        4 => 80,
+        3 => 88,
         _ => 100,
     };
     let mut kbps = (base_h264 * codec_num + 50) / 100;
@@ -1398,6 +1569,14 @@ pub(crate) fn serve_nack(frame_id: u32, indices: &[u16]) {
 pub(crate) fn note_pli_received() {
     if let Some(sender) = active_sender() {
         sender.note_pli();
+    }
+}
+
+/// Suppress congestion PLI accounting briefly when a new watcher subscribes to
+/// our active stream (`STREAM_WATCHER_NOTIFY` JOINED).
+pub(crate) fn note_watcher_joined() {
+    if let Some(sender) = active_sender() {
+        sender.note_watcher_joined();
     }
 }
 
@@ -1846,51 +2025,119 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_controller_backs_off_on_loss_and_recovers_cleanly() {
-        let mut ctrl = BitrateController::new(8_333);
-        assert_eq!(ctrl.current_kbps(), 8_333);
+    fn bitrate_controller_backs_off_on_sustained_loss_and_recovers_fast() {
+        let mut ctrl = BitrateController::new(9_166);
+        assert_eq!(ctrl.current_kbps(), 9_166);
+        assert_eq!(ctrl.min_kbps(), 1_145);
         assert!(!ctrl.is_congested());
 
-        // Single join-PLI with 0 loss must NOT cut bitrate.
+        // Establish 4 clean seconds so `last_stable_kbps` locks at 9_166.
+        for _ in 0..4 {
+            assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        }
+
+        // Viewer joins / isolated PLIs with 0 loss must NOT cut bitrate (even 3 in 2 s).
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 2 }), None);
         assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 1 }), None);
-        assert_eq!(ctrl.current_kbps(), 8_333);
+        assert_eq!(ctrl.current_kbps(), 9_166);
 
-        // Idle screen (too few packets) must NOT cut bitrate on a lone NACK.
-        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 4, nack_packets: 1, plis: 0 }), None);
+        // Calm/static screen with tiny absolute loss (2 lost packets out of 40 = 5%) must NOT cut.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 40, nack_packets: 2, plis: 0 }), None);
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 20, nack_packets: 3, plis: 0 }), None);
+        assert_eq!(ctrl.current_kbps(), 9_166);
 
-        // Moderate loss (5%) cuts 18% immediately, then holds 1 tick to let in-flight clear.
-        let cut1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }).unwrap();
-        assert_eq!(cut1, 6_833);
-        assert!(ctrl.is_congested());
+        // Single transient 1 s moderate-loss blip (5% with 10 NACKs) holds instead of cutting.
         assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }), None);
-        let cut2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }).unwrap();
-        assert!(cut2 < cut1);
-
-        // Severe loss (15%) or PLI storm (>=3 in 2s) cuts 30% every tick without hold.
-        let cut3 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }).unwrap();
-        assert!(cut3 < cut2);
-        let cut4 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 3 }).unwrap();
-        assert!(cut4 < cut3);
-
-        // Clean ticks: waits 3 clean seconds before probing back up, then probes every 2 s.
+        assert_eq!(ctrl.current_kbps(), 9_166);
+        // Clean next tick resets moderate streak.
         assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+
+        // Sustained moderate loss (2 consecutive ticks of 5%): cuts 15%, then holds 1 tick.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }), None);
+        let cut1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }).unwrap();
+        assert_eq!(cut1, 7_791);
+        // Mild dip above 70% of ceiling does NOT halve the NACK resend budget.
+        assert!(!ctrl.is_congested());
+        // Hold tick drains in-flight packets.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }), None);
+
+        // Severe loss (15%, >=8 NACKs) or corroborated PLI storm cuts 25% immediately and flags congestion.
+        let cut2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }).unwrap();
+        assert_eq!(cut2, 5_843);
+        assert!(ctrl.is_congested());
+        let cut3 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 2, plis: 3 }).unwrap();
+        assert!(cut3 < cut2);
+
+        // Fast two-phase recovery back to known-good 9_166 kbps: waits 2 clean ticks,
+        // then grows every 1 s (+15% below 85% of last_stable, +10% above) — full recovery <= 8 s.
         assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
         let probe1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
-        assert!(probe1 > cut4 && probe1 <= 8_333);
+        assert!(probe1 > cut3);
         assert!(!ctrl.is_congested());
-        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
-        let probe2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
-        assert!(probe2 > probe1);
+        let mut ticks = 2;
+        while ctrl.current_kbps() < 9_166 && ticks < 10 {
+            ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 });
+            ticks += 1;
+        }
+        assert_eq!(ctrl.current_kbps(), 9_166, "must recover back to ceiling quickly (took {ticks}s)");
+        assert!(ticks <= 8, "fast recovery should finish within 8 s, took {ticks}s");
 
-        // Repeated severe loss clamps at the floor (400 kbps), never zero.
+        // Repeated severe loss clamps at the proportional floor (1_145 kbps), never zero.
         for _ in 0..20 {
             ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 50, plis: 0 });
         }
-        assert_eq!(ctrl.current_kbps(), 400);
+        assert_eq!(ctrl.current_kbps(), 1_145);
     }
 
     #[test]
-    fn sender_loss_window_tracks_packets_unique_nacks_and_plis() {
+    fn bitrate_controller_hold_zone_does_not_wipe_recovery_progress() {
+        let mut ctrl = BitrateController::new(8_000);
+        // Severe cut down to 6_000.
+        assert_eq!(
+            ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }),
+            Some(6_000)
+        );
+        // 2 clean ticks -> starts climbing.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        let p1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(p1 > 6_000);
+        // One stray PLI (e.g. viewer re-sync) pauses 1 tick without wiping all progress.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 1 }), None);
+        // Very next clean tick resumes climbing immediately!
+        let p2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(p2 > p1);
+    }
+
+    #[test]
+    fn bitrate_controller_probes_cautiously_on_genuinely_constrained_link() {
+        let mut ctrl = BitrateController::new(10_000);
+        // Immediate repeated severe loss (link never stabilized at 10 Mbps): marks link_capped.
+        let c1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }).unwrap();
+        let c2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }).unwrap();
+        assert!(c2 < c1);
+        // Clean ticks: waits 2 ticks then probes cautiously every 2 s (not every 1 s).
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        let p1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(p1 > c2);
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        let p2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(p2 > p1);
+    }
+
+    #[test]
+    fn non_nvenc_reopen_always_returns_to_full_ceiling() {
+        // Small mid-range drift (<25%) does not churn the encoder.
+        assert!(!BitrateController::should_reopen_encoder(7_500, 6_800, 9_000));
+        // >=25% divergence reopens.
+        assert!(BitrateController::should_reopen_encoder(6_000, 8_000, 9_000));
+        assert!(BitrateController::should_reopen_encoder(8_500, 6_800, 9_000));
+        // Returning to configured ceiling ALWAYS reopens even when <25% above open rate.
+        assert!(BitrateController::should_reopen_encoder(8_333, 6_800, 8_333));
+        assert!(!BitrateController::should_reopen_encoder(8_333, 8_333, 8_333));
+    }
+
+    #[test]
+    fn sender_loss_window_counts_each_lost_packet_once_and_respects_join_grace() {
         let s = sender();
         s.set_total_bitrate(10_000);
         let clock = pace_clock::Virtual::start();
@@ -1901,6 +2148,18 @@ mod tests {
         assert_eq!(s.resend(0, [1u16, 2].into_iter()), (2, 0));
         clock.set(t0 + Duration::from_millis(10));
         assert_eq!(s.resend(0, [1u16, 2].into_iter()), (0, 2));
+        // Retry #2 after RESEND_DEDUPE (50 ms later) resends the packets, but must NOT double-count
+        // them into `window_nack_packets`!
+        clock.set(t0 + Duration::from_millis(60));
+        assert_eq!(s.resend(0, [1u16, 2].into_iter()), (2, 0));
+
+        // Watcher join suppresses join PLIs during WATCHER_JOIN_PLI_GRACE.
+        s.note_watcher_joined();
+        s.note_pli();
+        clock.set(t0 + Duration::from_millis(500));
+        s.note_pli();
+        // Once grace expires, a real PLI is counted.
+        clock.set(t0 + Duration::from_millis(60) + WATCHER_JOIN_PLI_GRACE + Duration::from_millis(10));
         s.note_pli();
 
         let w = s.take_loss_window();
@@ -1915,29 +2174,29 @@ mod tests {
 
     #[test]
     fn optimal_stream_bitrate_scales_with_resolution_fps_codec_and_saver() {
-        // 1080p60: H.264 = 8.0 Mbps, H.265 = 6.0 Mbps, AV1 = 5.2 Mbps.
-        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 1, false), 8_000);
-        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 3, false), 6_000);
-        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 4, false), 5_200);
+        // 1080p60: H.264 = 11.0 Mbps, H.265 = 9.7 Mbps (-12%), AV1 = 8.8 Mbps (-20%).
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 1, false), 11_000);
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 3, false), 9_700);
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 4, false), 8_800);
 
-        // Source (0x0) estimates at 1440p: 30 fps H.264 = 8.0 Mbps, 5 fps Slides = 3.5 Mbps.
-        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 30, 1, false), 8_000);
-        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 5, 1, false), 3_500);
+        // Source (0x0) estimates at 1440p: 30 fps H.264 = 11.0 Mbps, 5 fps Slides = 4.5 Mbps.
+        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 30, 1, false), 11_000);
+        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 5, 1, false), 4_500);
 
-        // 4K 60 fps caps at a clean ceiling (16 Mbps H.264, 10.4 Mbps AV1).
-        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 1, false), 16_000);
-        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 4, false), 10_400);
+        // 4K 60 fps: 22.0 Mbps H.264, 17.6 Mbps AV1.
+        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 1, false), 22_000);
+        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 4, false), 17_600);
 
-        // Data saver trims 720p30 down to 2.0 Mbps (H.264) / 1.3 Mbps (AV1).
-        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 1, true), 2_000);
-        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 4, true), 1_300);
+        // Data saver trims 720p30 down to 2.9 Mbps (H.264) / 2.3 Mbps (AV1).
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 1, true), 2_900);
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 4, true), 2_300);
 
         // Floor prevents degenerate tiny targets (e.g. 720p5 AV1 saver).
-        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 5, 4, true), 800);
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 5, 4, true), 1_000);
 
-        // 4:4:4 HEVC gets +35% headroom (e.g. 1440p30 HEVC 6.0 Mbps -> 8.1 Mbps; 4K30 9.0 -> 12.2 Mbps).
-        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(2560, 1440, 30, 3, false, true), 8_100);
-        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 30, 3, false, true), 12_200);
+        // 4:4:4 HEVC gets +35% headroom (1440p30 HEVC 9.7 -> 13.1 Mbps; 4K30 14.1 -> 19.0 Mbps).
+        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(2560, 1440, 30, 3, false, true), 13_100);
+        assert_eq!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 30, 3, false, true), 19_000);
         // Never exceeds the 30 Mbps cap.
         assert!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 120, 3, false, true) <= 30_000);
     }

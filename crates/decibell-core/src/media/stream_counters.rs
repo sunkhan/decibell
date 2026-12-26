@@ -26,6 +26,65 @@ static KEYFRAME_REQUESTS_SENT: AtomicU64 = AtomicU64::new(0);
 static NACKS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static RESENT: AtomicU64 = AtomicU64::new(0);
 static RESEND_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Packed `(effective_picture_kbps << 32) | configured_picture_kbps` for the
+/// active outgoing stream (0 when no outgoing stream is active).
+static OUTGOING_BITRATE_KBPS: AtomicU64 = AtomicU64::new(0);
+/// Bit 0 = `auto_bitrate`, bit 1 = `congested`.
+static OUTGOING_BITRATE_FLAGS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the active outgoing stream's encoder bitrate controller state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutgoingBitrateState {
+    /// Current picture bitrate target applied to the encoder (kbps; 0 if inactive).
+    pub effective_picture_kbps: u32,
+    /// Configured ceiling picture bitrate (kbps; 0 if inactive).
+    pub configured_picture_kbps: u32,
+    /// True when Auto bitrate (AIMD) is enabled; false for Manual mode.
+    pub auto_bitrate: bool,
+    /// True while the congestion controller is actively backing off under congestion.
+    pub congested: bool,
+}
+
+impl OutgoingBitrateState {
+    /// True when Auto bitrate is currently below its configured ceiling.
+    pub fn is_backed_off(self) -> bool {
+        self.auto_bitrate
+            && self.configured_picture_kbps > 0
+            && self.effective_picture_kbps > 0
+            && self.effective_picture_kbps < self.configured_picture_kbps
+    }
+}
+
+/// Read the active outgoing stream's encoder bitrate state (lock-free).
+pub fn outgoing_bitrate() -> OutgoingBitrateState {
+    let packed = OUTGOING_BITRATE_KBPS.load(Ordering::Relaxed);
+    let flags = OUTGOING_BITRATE_FLAGS.load(Ordering::Relaxed);
+    OutgoingBitrateState {
+        effective_picture_kbps: (packed >> 32) as u32,
+        configured_picture_kbps: packed as u32,
+        auto_bitrate: (flags & 1) != 0,
+        congested: (flags & 2) != 0,
+    }
+}
+
+#[inline]
+pub(crate) fn set_outgoing_bitrate(
+    effective_picture_kbps: u32,
+    configured_picture_kbps: u32,
+    auto_bitrate: bool,
+    congested: bool,
+) {
+    let packed = ((effective_picture_kbps as u64) << 32) | (configured_picture_kbps as u64);
+    let flags = (auto_bitrate as u64) | ((congested as u64) << 1);
+    OUTGOING_BITRATE_FLAGS.store(flags, Ordering::Relaxed);
+    OUTGOING_BITRATE_KBPS.store(packed, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn clear_outgoing_bitrate() {
+    OUTGOING_BITRATE_KBPS.store(0, Ordering::Relaxed);
+    OUTGOING_BITRATE_FLAGS.store(0, Ordering::Relaxed);
+}
 
 /// A snapshot of the counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

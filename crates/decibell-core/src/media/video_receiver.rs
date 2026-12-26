@@ -83,10 +83,14 @@ const NACK_HOLD_MARGIN: Duration = Duration::from_millis(40);
 const MIN_RTT_SAMPLE: Duration = Duration::from_millis(10);
 const MAX_RTT_SAMPLE: Duration = Duration::from_millis(500);
 const MAX_NACK_PROBES: usize = 64;
-/// Short reorder grace before NACKing a hole behind `highest_index` or a
-/// later frame: keeps 1–5 ms UDP packet/FEC reordering from firing spurious
-/// NACKs on clean or FEC-repaired links.
-const REORDER_GRACE: Duration = Duration::from_millis(6);
+/// Short reorder grace before NACKing a hole once a later frame proves the
+/// frame was sent (8 ms: stays inside one 120 fps frame interval so 120 fps
+/// tail repair still fires on the first maintenance pass).
+const REORDER_GRACE: Duration = Duration::from_millis(8);
+/// Slightly wider reorder grace for intra-frame holes while no later frame has
+/// arrived yet: prevents 6–12 ms Wi-Fi/broadband jitter from firing spurious
+/// NACKs and gives delayed FEC parity packets room to repair the hole first.
+const INTRA_FRAME_REORDER_GRACE: Duration = Duration::from_millis(12);
 /// Maximum missing indices requested for one frame in a single maintenance
 /// pass: matched to `VideoSender`'s per-NACK resend cap so the sender never
 /// silently drops requested indices whose retry counters were already spent.
@@ -508,13 +512,18 @@ fn is_hole_nackable(
     if assembly.highest_index <= group_end {
         return false;
     }
-    // Past this group's end: wait `reorder_grace` after the frame's last
+    let intra_grace = if reorder_grace.is_zero() {
+        Duration::ZERO
+    } else {
+        reorder_grace.max(INTRA_FRAME_REORDER_GRACE)
+    };
+    // Past this group's end: wait `intra_grace` after the frame's last
     // packet, or (for large paced frames still actively arriving) once at
     // least one full FEC group has landed past `group_end` and the frame is
-    // older than `reorder_grace`.
-    quiet_for >= reorder_grace
+    // older than `intra_grace`.
+    quiet_for >= intra_grace
         || (assembly.highest_index > group_end.saturating_add(FEC_GROUP_SIZE)
-            && now.saturating_duration_since(assembly.created_at) >= reorder_grace)
+            && now.saturating_duration_since(assembly.created_at) >= intra_grace)
 }
 
 /// Whether `assembly` currently has at least one missing fragment eligible
@@ -1819,14 +1828,14 @@ mod tests {
         }
         let (nacks, _) = receiver.check_missing();
         assert!(nacks.is_empty(), "group 0 parity may still arrive right after index 4");
-        // Fragment 5 (start of group 1) arrives: inside REORDER_GRACE, nothing
-        // is NACKed yet (avoids spurious NACKs on 1–5 ms UDP reordering); once
-        // REORDER_GRACE elapses, index 2 is NACKed without waiting for
+        // Fragment 5 (start of group 1) arrives: inside INTRA_FRAME_REORDER_GRACE, nothing
+        // is NACKed yet (avoids spurious NACKs on 6–12 ms UDP reordering); once
+        // INTRA_FRAME_REORDER_GRACE elapses, index 2 is NACKed without waiting for
         // nack_timeout, while the tail (6..10) is not NACKed.
         receiver.process_packet(&make_packet(1, 5, 10, false, b"x"));
         let (nacks, _) = receiver.check_missing();
         assert!(nacks.is_empty(), "inside reorder grace: no premature NACK");
-        std::thread::sleep(REORDER_GRACE + Duration::from_millis(2));
+        std::thread::sleep(INTRA_FRAME_REORDER_GRACE + Duration::from_millis(2));
         let (nacks, _) = receiver.check_missing();
         assert_eq!(nacks.len(), 1);
         assert_eq!(nacks[0].missing, vec![2]);
@@ -2515,12 +2524,12 @@ mod tests {
         // Still inside group 0: nothing NACKed yet.
         let (nacks, plis) = receiver.check_missing();
         assert!(nacks.is_empty() && plis.is_empty());
-        // Packet 5 lands (past group 0's end 4): after REORDER_GRACE (6 ms),
+        // Packet 5 lands (past group 0's end 4): after INTRA_FRAME_REORDER_GRACE (12 ms),
         // [1, 2] are NACKed without waiting for TAIL_QUIET (65 ms).
         assert!(receiver.process_packet(&make_packet(1, 5, 10, false, b"xxxx")).is_empty());
         let (nacks, plis) = receiver.check_missing();
         assert!(nacks.is_empty() && plis.is_empty(), "inside reorder grace");
-        std::thread::sleep(REORDER_GRACE + Duration::from_millis(2));
+        std::thread::sleep(INTRA_FRAME_REORDER_GRACE + Duration::from_millis(2));
         let (nacks, plis) = receiver.check_missing();
         assert!(plis.is_empty());
         assert_eq!(nacks.len(), 1);

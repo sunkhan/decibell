@@ -806,7 +806,7 @@ fn run_video_recv_thread(
     let mut impair = impair::Impairment::from_env();
     let mut last_maintenance = Instant::now();
     // 10 ms cadence: a hole parity can't fill is NACKed on the first pass
-    // after `REORDER_GRACE` (6 ms), so within 6–16 ms, and `DELIVERY_HOLD`
+    // after `REORDER_GRACE` (8 ms tail / 12 ms intra-frame), and `DELIVERY_HOLD`
     // / `NACK_HOLD` expire promptly. Only runs while the receiver has
     // something to act on (`VideoReceiver::has_pending`): zero wakeups on a
     // clean stream.

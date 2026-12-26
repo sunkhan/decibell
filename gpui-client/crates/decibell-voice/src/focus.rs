@@ -585,9 +585,49 @@ fn format_encode_path(stats: &StreamStats, own_encoder: Option<&str>, current_co
     "—".into()
 }
 
+/// Format live measured stream bitrate (`StreamRates::kbit_per_s`) for the
+/// stream stats overlay.
+fn format_live_bitrate(kbit_per_s: f64) -> String {
+    if !kbit_per_s.is_finite() || kbit_per_s <= 0.5 {
+        return "—".into();
+    }
+    if kbit_per_s < 1000.0 {
+        format!("{} kbps", kbit_per_s.round() as u32)
+    } else {
+        format!("{:.1} Mbps", kbit_per_s / 1000.0)
+    }
+}
+
+/// Format our own outgoing stream's encoder picture bitrate target vs ceiling
+/// and AIMD congestion state. Returns `(label, warn)` when an outgoing native
+/// stream is active.
+fn format_bitrate_target(state: decibell_core::media::stream_counters::OutgoingBitrateState) -> Option<(String, bool)> {
+    use decibell_model::live::voice::go_live::format_bitrate;
+    if state.configured_picture_kbps == 0 || state.effective_picture_kbps == 0 {
+        return None;
+    }
+    if !state.auto_bitrate {
+        return Some((format!("{} (Manual)", format_bitrate(state.effective_picture_kbps)), false));
+    }
+    if state.is_backed_off() {
+        let tag = if state.congested { "Congested" } else { "Recovering" };
+        return Some((
+            format!(
+                "{} / {} ({})",
+                format_bitrate(state.effective_picture_kbps),
+                format_bitrate(state.configured_picture_kbps),
+                tag,
+            ),
+            true,
+        ));
+    }
+    Some((format!("{} (Auto)", format_bitrate(state.configured_picture_kbps)), false))
+}
+
 /// `StreamStatsOverlay`: diagnostic stats card over video in the shared obsidian HUD surface.
-/// Shows codec, chroma subsampling (4:4:4 vs 4:2:0), resolution, frame rates, queue/drops,
-/// and both the streamer's encode path/API and our local decode path/API.
+/// Shows codec, chroma subsampling (4:4:4 vs 4:2:0), resolution, live bitrate (plus encoder
+/// target/congestion state for our own stream), frame rates, queue/drops, and both the
+/// streamer's encode path/API and our local decode path/API.
 pub fn stats_overlay(info: &StreamInfo, stats: &decibell_video::StreamStats, rates: Option<StreamRates>, encoder: Option<SharedString>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let codec = stats
@@ -598,19 +638,30 @@ pub fn stats_overlay(info: &StreamInfo, stats: &decibell_video::StreamStats, rat
     let chroma = format_chroma(&stats).to_string();
     let resolution = if stats.width > 0 { format!("{}×{}", stats.width, stats.height) } else { "—".into() };
     let rates = rates.unwrap_or_default();
+    let bitrate = format_live_bitrate(rates.kbit_per_s);
+    let own_target = encoder
+        .is_some()
+        .then(decibell_core::media::stream_counters::outgoing_bitrate)
+        .and_then(format_bitrate_target);
     let encode_path = format_encode_path(&stats, encoder.as_deref(), info.current_codec);
     let decode_path = format_decode_path(&stats);
-    let rows: Vec<(&str, String, bool)> = vec![
+    let mut rows: Vec<(&str, String, bool)> = vec![
         ("Codec", codec, false),
         ("Chroma", chroma, false),
         ("Resolution", resolution, false),
+        ("Bitrate", bitrate, false),
+    ];
+    if let Some((target, warn)) = own_target {
+        rows.push(("Target", target, warn));
+    }
+    rows.extend([
         ("Input", format!("{} fps", rates.input_fps.round()), false),
         ("Decode", format!("{} fps", rates.decoded_fps.round()), false),
         ("Queue", stats.queue.to_string(), stats.queue > 3),
         ("Dropped", decibell_model::regional::Regional::get().group(stats.dropped), stats.dropped > 0),
         ("Encode path", encode_path, false),
         ("Decode path", decode_path, false),
-    ];
+    ]);
     div()
         .min_w(px(210.))
         .rounded(px(7.))
@@ -1468,7 +1519,7 @@ mod tests {
 
     #[test]
     fn stats_overlay_formats_chroma_and_encode_decode_paths() {
-        use super::{format_chroma, format_decode_path, format_encode_path};
+        use super::{format_bitrate_target, format_chroma, format_decode_path, format_encode_path, format_live_bitrate};
         use decibell_model::live::voice::codecs::VideoCodec;
         use decibell_video::{Codec, DecodeBackend, DecodePath, EncodeBackend, StreamStats};
 
@@ -1516,5 +1567,48 @@ mod tests {
             ..hw_av1
         };
         assert_eq!(format_decode_path(&sw_av1), "Software (dav1d)");
+
+        assert_eq!(format_live_bitrate(0.0), "—");
+        assert_eq!(format_live_bitrate(650.4), "650 kbps");
+        assert_eq!(format_live_bitrate(8_420.0), "8.4 Mbps");
+
+        use decibell_core::media::stream_counters::OutgoingBitrateState;
+        assert_eq!(format_bitrate_target(OutgoingBitrateState::default()), None);
+        assert_eq!(
+            format_bitrate_target(OutgoingBitrateState {
+                effective_picture_kbps: 9_200,
+                configured_picture_kbps: 9_200,
+                auto_bitrate: true,
+                congested: false,
+            }),
+            Some(("9.2 Mbps (Auto)".into(), false))
+        );
+        assert_eq!(
+            format_bitrate_target(OutgoingBitrateState {
+                effective_picture_kbps: 5_800,
+                configured_picture_kbps: 9_200,
+                auto_bitrate: true,
+                congested: true,
+            }),
+            Some(("5.8 Mbps / 9.2 Mbps (Congested)".into(), true))
+        );
+        assert_eq!(
+            format_bitrate_target(OutgoingBitrateState {
+                effective_picture_kbps: 7_400,
+                configured_picture_kbps: 9_200,
+                auto_bitrate: true,
+                congested: false,
+            }),
+            Some(("7.4 Mbps / 9.2 Mbps (Recovering)".into(), true))
+        );
+        assert_eq!(
+            format_bitrate_target(OutgoingBitrateState {
+                effective_picture_kbps: 10_000,
+                configured_picture_kbps: 10_000,
+                auto_bitrate: false,
+                congested: false,
+            }),
+            Some(("10 Mbps (Manual)".into(), false))
+        );
     }
 }

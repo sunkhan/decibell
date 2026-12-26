@@ -564,6 +564,19 @@ fn run_encode_loop<E: FrameEncoder>(
     let mut bitrate_ctrl = BitrateController::new(cfg.bitrate_kbps.get());
     let mut encoder_open_kbps = cfg.bitrate_kbps.get();
     let mut last_bitrate_reopen: Option<Instant> = None;
+    struct OutgoingBitrateGuard;
+    impl Drop for OutgoingBitrateGuard {
+        fn drop(&mut self) {
+            super::stream_counters::clear_outgoing_bitrate();
+        }
+    }
+    let _bitrate_guard = OutgoingBitrateGuard;
+    super::stream_counters::set_outgoing_bitrate(
+        encoder_open_kbps,
+        bitrate_ctrl.configured_kbps(),
+        cfg.adaptive_bitrate,
+        false,
+    );
     let mut thumb_schedule = ThumbnailSchedule::new();
     let thumb_worker = ThumbnailWorker::spawn(cfg.thumbnail_tx.clone());
     let mut frames_sent = 0u32;
@@ -699,32 +712,40 @@ fn run_encode_loop<E: FrameEncoder>(
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             let loss = cfg.video_sender.take_loss_window();
             if cfg.adaptive_bitrate {
-                if let Some(new_kbps) = bitrate_ctrl.on_window(loss) {
-                    cfg.video_sender
-                        .set_effective_picture_bitrate(new_kbps, bitrate_ctrl.is_congested());
-                    if encoder.set_bitrate_kbps(new_kbps) {
-                        encoder_open_kbps = new_kbps;
+                let _ = bitrate_ctrl.on_window(loss);
+                let target_kbps = bitrate_ctrl.current_kbps();
+                let congested = bitrate_ctrl.is_congested();
+                cfg.video_sender
+                    .set_effective_picture_bitrate(target_kbps, congested);
+                if target_kbps != encoder_open_kbps {
+                    if encoder.set_bitrate_kbps(target_kbps) {
+                        encoder_open_kbps = target_kbps;
                         log::info!(
                             "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
                             current.label,
-                            new_kbps,
+                            target_kbps,
                             bitrate_ctrl.configured_kbps(),
                             loss.sent_packets,
                             loss.nack_packets,
                             loss.plis,
                         );
                     } else {
-                        let diverged = new_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
                         let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-                        if diverged && cooled {
-                            match encoder.reopen_at_bitrate(current, new_kbps) {
+                        if cooled
+                            && BitrateController::should_reopen_encoder(
+                                target_kbps,
+                                encoder_open_kbps,
+                                bitrate_ctrl.configured_kbps(),
+                            )
+                        {
+                            match encoder.reopen_at_bitrate(current, target_kbps) {
                                 Ok(()) => {
-                                    encoder_open_kbps = new_kbps;
+                                    encoder_open_kbps = target_kbps;
                                     last_bitrate_reopen = Some(Instant::now());
                                     log::info!(
                                         "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
                                         current.label,
-                                        new_kbps,
+                                        target_kbps,
                                         bitrate_ctrl.configured_kbps(),
                                         loss.sent_packets,
                                         loss.nack_packets,
@@ -735,16 +756,19 @@ fn run_encode_loop<E: FrameEncoder>(
                                     log::warn!(
                                         "[encoder-linux/{}] adaptive reopen at {} kbps failed: {e}",
                                         current.label,
-                                        new_kbps,
+                                        target_kbps,
                                     );
                                 }
                             }
                         }
                     }
-                } else {
-                    cfg.video_sender
-                        .set_effective_picture_bitrate(bitrate_ctrl.current_kbps(), bitrate_ctrl.is_congested());
                 }
+                super::stream_counters::set_outgoing_bitrate(
+                    encoder_open_kbps,
+                    bitrate_ctrl.configured_kbps(),
+                    true,
+                    congested,
+                );
             }
             log::debug!(
                 "[encoder-linux] {} codec_byte={} {}x{}@{} picture {} kbps (configured {}, mode={}) frames_sent={} thumbs_sent={}",

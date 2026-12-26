@@ -2052,6 +2052,7 @@ impl CommunityClient {
                 Some(packet::Payload::StreamWatcherNotify(notify)) => {
                     if notify.action == 1 {
                         crate::plugin_sideband::on_watcher_joined();
+                        crate::media::video_pipeline::note_watcher_joined();
                     }
                     let evt = crate::state::WatcherEvent {
                         channel_id: notify.channel_id,

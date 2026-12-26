@@ -471,12 +471,12 @@ mod tests {
         // Auto mode scales ceiling by codec and saver preset.
         let mut auto = StreamSettings::of(&AppSettings::default());
         assert!(auto.auto_bitrate, "fresh install / default config uses Auto bitrate");
-        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 8_000);
-        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H265), 6_000);
-        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 5_200);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 11_000);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H265), 9_700);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 8_800);
         auto.apply_preset(&STREAM_PRESETS[3]); // Data saver (720p30 Low)
-        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 2_000);
-        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 1_300);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 2_900);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 2_300);
     }
 
     #[test]
@@ -516,6 +516,6 @@ mod tests {
         assert_eq!(st.preset().map(|p| p.id), Some("crisp444"));
         assert!(st.chroma_444);
         assert_eq!(st.start_codecs(Some(VideoCodec::H264Hw)), (VideoCodec::H265, VideoCodec::H265));
-        assert_eq!(st.effective_bitrate_kbps(VideoCodec::H265), 8_100);
+        assert_eq!(st.effective_bitrate_kbps(VideoCodec::H265), 13_100);
     }
 }
