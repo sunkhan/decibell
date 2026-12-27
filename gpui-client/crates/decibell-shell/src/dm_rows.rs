@@ -668,17 +668,50 @@ impl Render for DmRows {
     }
 }
 
+/// Unread DM tile animations in the top server bar.
+const UNREAD_TILE_GAP: f32 = 8.;
+const UNREAD_TILE_SLOT_W: f32 = TILE_HEIGHT + UNREAD_TILE_GAP;
+const UNREAD_DIVIDER_W: f32 = 9.; // mx_1 (4 + 4) + 1 px rule
+const UNREAD_ENTER_DURATION: Duration = Duration::from_millis(280);
+const UNREAD_EXIT_DURATION: Duration = Duration::from_millis(230);
+const UNREAD_SLOT_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+const UNREAD_POP_EASE: motion::CubicBezier = motion::CubicBezier::new(0.34, 1.28, 0.64, 1.0);
+const UNREAD_DIVIDER_TRANSITION: motion::Transition = motion::Transition::new(230, motion::TAILWIND);
+
+struct UnreadSnapshot {
+    peer: Uid,
+    name: SharedString,
+    count: i64,
+}
+
+struct LeavingUnreadTile {
+    peer: Uid,
+    name: SharedString,
+    count: i64,
+    /// Peers visually to the right of this tile when it left, keeping exact order on rapid clears.
+    after_peers: Vec<Uid>,
+    started: Instant,
+}
+
 /// The server bar's unread-DM tiles: one avatar tile per conversation with unread messages, most
 /// recent first, then a divider; nothing while everything is read. A click opens the
-/// conversation (which marks it read, and the tile goes).
+/// conversation (which marks it read, and the tile animates smoothly away).
 pub struct UnreadDmTiles {
     /// Each tile's focus handle (Enter / Space open the conversation).
     focus: HashMap<Uid, FocusHandle>,
     /// In the server bar: its list of these handles in drawn order (its arrow keys), and its strip
     /// (a conversation that becomes unread is brought into view).
     bar: Option<(FocusList, StripHandle)>,
-    /// The conversations drawn at the last render.
-    shown: Vec<Uid>,
+    /// Live unread snapshots as drawn on the last render (for detecting appearances & exits).
+    prev_tiles: Vec<UnreadSnapshot>,
+    /// Combined visual order (live + leaving tiles) as last drawn, for anchoring rapid exits.
+    visual_order: Vec<Uid>,
+    /// Tiles currently animating in (`peer -> started`).
+    entering: HashMap<Uid, Instant>,
+    /// Tiles currently animating out after being read, muted, or closed.
+    leaving: Vec<LeavingUnreadTile>,
+    /// Whether the first render has seeded `prev_tiles`.
+    mounted: bool,
     _watch: Watch,
 }
 
@@ -692,7 +725,16 @@ impl UnreadDmTiles {
                 matches!(ev, NotificationSettingsEvent::Loaded | NotificationSettingsEvent::Changed(NotificationKey::Dm(_)))
             })
             .people(cx, |_, _| true);
-        Self { focus: HashMap::new(), bar: None, shown: Vec::new(), _watch: watch }
+        Self {
+            focus: HashMap::new(),
+            bar: None,
+            prev_tiles: Vec::new(),
+            visual_order: Vec::new(),
+            entering: HashMap::new(),
+            leaving: Vec::new(),
+            mounted: false,
+            _watch: watch,
+        }
     }
 
     /// The tiles in the server bar's strip.
@@ -702,10 +744,12 @@ impl UnreadDmTiles {
 }
 
 impl Render for UnreadDmTiles {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
         let ink = crate::ink::base(cx);
         let now = unix_now_secs();
+        let now_instant = motion::now(cx);
+        let reduce_motion = cx.reduce_motion();
         let notif = model.notifications.read(cx);
         let list = model.dm.list.read(cx);
         let unread: Vec<(Uid, SharedString, i64)> = list
@@ -715,6 +759,7 @@ impl Render for UnreadDmTiles {
             .filter(|c| c.unread > 0 && !notif.is_dm_muted(c.peer, now))
             .map(|c| (c.peer, name_of(c, cx), c.unread))
             .collect();
+
         self.focus.retain(|p, _| unread.iter().any(|(u, ..)| u == p));
         for (peer, ..) in &unread {
             if !self.focus.contains_key(peer) {
@@ -723,38 +768,204 @@ impl Render for UnreadDmTiles {
         }
         if let Some((focus, strip)) = &self.bar {
             *focus.borrow_mut() = unread.iter().map(|(peer, ..)| self.focus[peer].clone()).collect();
-            if unread.iter().any(|(peer, ..)| !self.shown.contains(peer)) {
+            if unread.iter().any(|(peer, ..)| !self.prev_tiles.iter().any(|p| p.peer == *peer)) {
                 strip.reveal(0);
             }
         }
-        self.shown = unread.iter().map(|(peer, ..)| *peer).collect();
-        if unread.is_empty() {
+
+        if reduce_motion {
+            self.entering.clear();
+            self.leaving.clear();
+        } else if self.mounted {
+            for (peer, ..) in &unread {
+                if !self.prev_tiles.iter().any(|p| p.peer == *peer) {
+                    self.leaving.retain(|l| l.peer != *peer);
+                    self.entering.insert(*peer, now_instant);
+                }
+            }
+            for prev in &self.prev_tiles {
+                if !unread.iter().any(|(u, ..)| *u == prev.peer) {
+                    self.entering.remove(&prev.peer);
+                    let after_peers = self
+                        .visual_order
+                        .iter()
+                        .position(|&p| p == prev.peer)
+                        .map(|idx| self.visual_order[idx + 1..].to_vec())
+                        .unwrap_or_default();
+                    self.leaving.retain(|l| l.peer != prev.peer);
+                    self.leaving.push(LeavingUnreadTile {
+                        peer: prev.peer,
+                        name: prev.name.clone(),
+                        count: prev.count,
+                        after_peers,
+                        started: now_instant,
+                    });
+                }
+            }
+        }
+        self.mounted = true;
+
+        self.entering.retain(|p, started| {
+            unread.iter().any(|(u, ..)| u == p)
+                && now_instant.saturating_duration_since(*started) < UNREAD_ENTER_DURATION
+        });
+        self.leaving.retain(|l| {
+            !unread.iter().any(|(u, ..)| *u == l.peer)
+                && now_instant.saturating_duration_since(l.started) < UNREAD_EXIT_DURATION
+        });
+        if !self.entering.is_empty() || !self.leaving.is_empty() {
+            window.request_animation_frame();
+        }
+
+        self.prev_tiles = unread
+            .iter()
+            .map(|(peer, name, count)| UnreadSnapshot {
+                peer: *peer,
+                name: name.clone(),
+                count: *count,
+            })
+            .collect();
+
+        let divider_t = motion::transition_flag(
+            window,
+            cx,
+            "unread-dm-divider",
+            !unread.is_empty(),
+            UNREAD_DIVIDER_TRANSITION,
+        );
+
+        if unread.is_empty() && self.leaving.is_empty() && divider_t <= 0.001 {
+            self.visual_order.clear();
             return div().into_any_element();
         }
+
         let ring = ring(cx);
+        let mut combined: Vec<(Uid, AnyElement)> = Vec::with_capacity(unread.len() + self.leaving.len());
+        for (peer, name, count) in unread {
+            let title: SharedString = format!("{name} — {} unread", unread_label(count)).into();
+            let open_name = name.clone();
+            let ring = ring.clone();
+            let enter_raw = self.entering.get(&peer).map(|started| {
+                (now_instant.saturating_duration_since(*started).as_secs_f32()
+                    / UNREAD_ENTER_DURATION.as_secs_f32())
+                .clamp(0., 1.)
+            });
+            let (slot_w, avatar_sz, offset_y, opacity, badge_opacity, settled) = match enter_raw {
+                Some(raw) => {
+                    let width_e = UNREAD_SLOT_EASE.y(raw as f64) as f32;
+                    let pop_e = UNREAD_POP_EASE.y(raw as f64) as f32;
+                    let fade_e = motion::EASE_OUT.y(((raw / 0.55).clamp(0., 1.)) as f64) as f32;
+                    let badge_e = motion::EASE_OUT.y((((raw - 0.14) / 0.5).clamp(0., 1.)) as f64) as f32;
+                    (
+                        (UNREAD_TILE_SLOT_W * width_e).max(0.),
+                        (TILE_HEIGHT * (0.66 + 0.34 * pop_e)).max(1.),
+                        5. * (1. - fade_e),
+                        fade_e,
+                        badge_e,
+                        false,
+                    )
+                }
+                None => (UNREAD_TILE_SLOT_W, TILE_HEIGHT, 0., 1., 1., true),
+            };
+            let tile = div()
+                .id(("unread-dm", peer as u64))
+                .track_focus(&self.focus[&peer])
+                .focus_visible(move |s| s.shadow(ring))
+                .rounded_full()
+                .relative()
+                .top(px(offset_y))
+                .size(px(TILE_HEIGHT))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .children(crate::probes::probe(format!("unread-dm:{peer}")))
+                .cursor_pointer()
+                .tooltip(title_tooltip(title))
+                .when(!settled, |this| this.opacity(opacity))
+                .on_click(move |_: &ClickEvent, _, cx| actions::dm::open_dm(peer, open_name.clone(), cx))
+                .child(UserAvatar::new(peer, name, avatar_sz))
+                .child(
+                    unread_badge(count, ink.color_bg_darkest, &ink, true)
+                        .when(!settled, |this| this.opacity(badge_opacity)),
+                );
+            let slot = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(TILE_HEIGHT + 16.))
+                .w(px(slot_w))
+                .when(!settled, |this| this.overflow_hidden())
+                .child(div().flex_none().pr(px(UNREAD_TILE_GAP)).child(tile))
+                .into_any_element();
+            combined.push((peer, slot));
+        }
+
+        for leaving in &self.leaving {
+            let raw = (now_instant.saturating_duration_since(leaving.started).as_secs_f32()
+                / UNREAD_EXIT_DURATION.as_secs_f32())
+            .clamp(0., 1.);
+            let fade_e = motion::EASE_OUT.y(((raw / 0.55).clamp(0., 1.)) as f64) as f32;
+            let width_e = motion::TAILWIND.y(raw as f64) as f32;
+            let slot_w = (UNREAD_TILE_SLOT_W * (1. - width_e)).max(0.);
+            let avatar_sz = (TILE_HEIGHT * (1. - 0.28 * fade_e)).max(1.);
+            let offset_y = -4. * fade_e;
+            let opacity = 1. - fade_e;
+            let ghost = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(TILE_HEIGHT + 16.))
+                .w(px(slot_w))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .pr(px(UNREAD_TILE_GAP))
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(offset_y))
+                                .size(px(TILE_HEIGHT))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .opacity(opacity)
+                                .child(UserAvatar::new(leaving.peer, leaving.name.clone(), avatar_sz))
+                                .child(unread_badge(leaving.count, ink.color_bg_darkest, &ink, true)),
+                        ),
+                )
+                .into_any_element();
+            let insert_at = leaving
+                .after_peers
+                .iter()
+                .find_map(|after| combined.iter().position(|(u, _)| u == after))
+                .unwrap_or(combined.len());
+            combined.insert(insert_at, (leaving.peer, ghost));
+        }
+
+        self.visual_order = combined.iter().map(|(peer, _)| *peer).collect();
+        let divider = (divider_t > 0.001).then(|| {
+            let settled = divider_t >= 0.999;
+            let w = if settled { UNREAD_DIVIDER_W } else { UNREAD_DIVIDER_W * divider_t };
+            let h = if settled { 24. } else { (24. * divider_t).max(0.) };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(24.))
+                .w(px(w))
+                .when(!settled, |this| this.overflow_hidden().opacity(divider_t))
+                .child(div().flex_none().h(px(h)).w(px(1.)).bg(ink.color_border_divider))
+        });
+
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .children(unread.into_iter().map(|(peer, name, count)| {
-                let title: SharedString = format!("{name} — {} unread", unread_label(count)).into();
-                let open_name = name.clone();
-                let ring = ring.clone();
-                div()
-                    .id(("unread-dm", peer as u64))
-                    .track_focus(&self.focus[&peer])
-                    .focus_visible(move |s| s.shadow(ring))
-                    .rounded_full()
-                    .relative()
-                    .children(crate::probes::probe(format!("unread-dm:{peer}")))
-                    .flex_none()
-                    .cursor_pointer()
-                    .tooltip(title_tooltip(title))
-                    .on_click(move |_: &ClickEvent, _, cx| actions::dm::open_dm(peer, open_name.clone(), cx))
-                    .child(UserAvatar::new(peer, name, TILE_HEIGHT))
-                    .child(unread_badge(count, ink.color_bg_darkest, &ink, true))
-            }))
-            .child(div().mx_1().flex_none().h_6().w(px(1.)).bg(ink.color_border_divider))
+            .children(combined.into_iter().map(|(_, el)| el))
+            .children(divider)
             .into_any_element()
     }
 }
