@@ -38,12 +38,12 @@ pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const LIVE_SNAP_MS: u64 = 750;
 /// Periodic `/dvr/meta` refresh cadence while actively rewound.
 const META_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-/// Prefetch this many segments ahead of the current playhead segment (~4 s).
-const PREFETCH_AHEAD: usize = 2;
+/// Prefetch this many segments ahead of the current playhead / target segment (~4 s).
+const PREFETCH_AHEAD: u64 = 2;
 /// Max concurrent segment HTTP downloads (matches server per-user cap).
 const MAX_CONCURRENT_FETCHES: usize = 2;
 /// Drop video frames that fall further behind the media clock than this.
-const LATE_DROP_US: i64 = 120_000;
+const LATE_DROP_US: i64 = 150_000;
 /// Minimum seconds of decryptable history before the scrubber bar appears.
 pub const MIN_REWIND_SECS: f32 = 2.0;
 
@@ -264,7 +264,7 @@ struct ClockState {
     drag_preview: bool,
     seek_target_us: Option<i64>,
     first_picture_shown: bool,
-    /// Wall-clock anchor when audio clock is unavailable or paused/seeking.
+    /// Wall-clock anchor used whenever audio is absent, silent, or not yet running.
     wall_anchor: Option<(i64, Instant)>,
     audio_shared: Option<Arc<AudioShared>>,
     keyframe_needed: bool,
@@ -335,6 +335,11 @@ impl RewindTiming {
         self.cv.notify_all();
     }
 
+    fn is_fast_forwarding(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.first_picture_shown && st.seek_target_us.is_some()
+    }
+
     fn set_paused(&self, paused: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.paused == paused {
@@ -342,8 +347,7 @@ impl RewindTiming {
         }
         let now = Instant::now();
         if paused {
-            if let Some((pts, at)) = st.wall_anchor {
-                let cur = pts + now.saturating_duration_since(at).as_micros() as i64;
+            if let Some(cur) = Self::clock_pts_locked(&mut st, now) {
                 st.wall_anchor = Some((cur, now));
             }
         } else if let Some((pts, _)) = st.wall_anchor {
@@ -362,14 +366,20 @@ impl RewindTiming {
     }
 
     fn current_media_pts(&self) -> Option<i64> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::clock_pts_locked(&st, Instant::now())
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::clock_pts_locked(&mut st, Instant::now())
     }
 
-    fn clock_pts_locked(st: &ClockState, now: Instant) -> Option<i64> {
+    /// Reads the active media clock. Only trusts the audio clock when it is actively
+    /// `running` on the current `epoch` — when the stream has no audio or hits a silent
+    /// gap (`running == false`), falls back seamlessly to the monotonic `wall_anchor`
+    /// clock so video never freezes.
+    fn clock_pts_locked(st: &mut ClockState, now: Instant) -> Option<i64> {
         if let Some(ref audio) = st.audio_shared {
-            if let Some((pts, _running, ep)) = audio.now(now) {
-                if ep == st.epoch {
+            if let Some((pts, running, ep)) = audio.now(now) {
+                if ep == st.epoch && running {
+                    // Keep wall_anchor tracking audio so a silent audio gap continues smoothly.
+                    st.wall_anchor = Some((pts, now));
                     return Some(pts);
                 }
             }
@@ -386,7 +396,7 @@ impl RewindTiming {
 
 impl Timing for RewindTiming {
     fn admit(&self, epoch: u32, pts: i64) -> Admit {
-        // Wake the control thread so it can refill the 3-frame timed queue.
+        // Wake the control thread so it can refill the 3-frame timed queue immediately.
         self.wake_control();
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -446,7 +456,7 @@ impl Timing for RewindTiming {
             }
 
             let now = Instant::now();
-            let clock_pts = Self::clock_pts_locked(&st, now).unwrap_or(pts);
+            let clock_pts = Self::clock_pts_locked(&mut st, now).unwrap_or(pts);
             let wait_us = pts - clock_pts;
             if wait_us <= 2_000 {
                 let late = -wait_us > LATE_DROP_US;
@@ -678,7 +688,7 @@ impl AudioPipeline {
         })
     }
 
-    fn reset_for_seek(&mut self, epoch: u32, start_pts_us: i64, playing: bool) {
+    fn reset_for_seek(&mut self, playing: bool) {
         self.backlog.clear();
         self.backlog_pos = 0;
         self.resampler.reset();
@@ -687,8 +697,14 @@ impl AudioPipeline {
         }
         self.shared.set_gate(false);
         self.shared.set_playing(playing);
-        self.feed.begin(epoch, start_pts_us);
-        self.began_epoch = epoch;
+        self.began_epoch = 0;
+    }
+
+    fn ensure_began(&mut self, epoch: u32, first_pts_us: i64) {
+        if self.began_epoch != epoch {
+            self.feed.begin(epoch, first_pts_us);
+            self.began_epoch = epoch;
+        }
     }
 
     fn set_volume(&self, volume: f32, muted: bool) {
@@ -713,10 +729,11 @@ impl AudioPipeline {
         }
     }
 
-    fn push_opus(&mut self, opus_bytes: &[u8]) -> bool {
+    fn push_opus(&mut self, epoch: u32, pts_us: i64, opus_bytes: &[u8]) -> bool {
         if !self.flush_backlog() {
             return false;
         }
+        self.ensure_began(epoch, pts_us);
         match self.opus.decode(opus_bytes, &mut self.pcm_scratch) {
             Ok(frames) if frames > 0 => {
                 let samples = (frames * 2).min(STEREO_FRAME_SAMPLES);
@@ -763,6 +780,9 @@ struct RewindRunner {
     known_max_epoch: u32,
     decoder: DvrStreamDecoder,
     last_decoded_seq: Option<u64>,
+    /// Raw segments that finished downloading ahead of their predecessor; drained strictly
+    /// in sequential `seq` order so frames straddling a 2 s boundary reassemble cleanly.
+    raw_pending: BTreeMap<u64, DvrSegmentPayload>,
 
     cache: SegmentCache,
     inflight_segs: HashSet<u64>,
@@ -775,10 +795,22 @@ struct RewindRunner {
     audio: Option<AudioPipeline>,
 
     pending_seek: Option<PendingSeek>,
-    /// Active playback cursor (segment seq + frame/audio indices).
-    cur_seq: u64,
+    /// Independent video & audio segment cursors so a full audio ring never stalls video.
+    video_seq: u64,
     video_idx: usize,
+    audio_seq: u64,
     audio_idx: usize,
+    /// Segment containing `target_pts_us` (guides prefetch during multi-segment GOP seeks).
+    target_seq: u64,
+    /// True once the first IDR keyframe of the current `epoch` has been queued.
+    epoch_sent_keyframe: bool,
+    /// Last `frame_id` queued to the video decoder in this epoch (detects true UDP loss gaps).
+    last_pushed_frame_id: Option<u32>,
+    /// Set true when a true streamer→server frame loss gap is detected; skips broken deltas
+    /// until the next IDR keyframe so H.264 never decodes missing-reference frames.
+    awaiting_recovery_keyframe: bool,
+    /// Single video frame waiting for room in `decibell-video`'s 3-deep timed queue.
+    /// `video_idx` is ALREADY incremented past this frame so it is never pushed twice.
     queued_frame: Option<TimedFrame>,
     /// Target timestamp for the active seek/playback cursor.
     target_pts_us: i64,
@@ -828,6 +860,7 @@ impl RewindRunner {
             known_max_epoch,
             decoder: DvrStreamDecoder::new(),
             last_decoded_seq: None,
+            raw_pending: BTreeMap::new(),
             cache: SegmentCache::new(MAX_CACHE_BYTES),
             inflight_segs: HashSet::new(),
             epoch: 0,
@@ -841,9 +874,14 @@ impl RewindRunner {
                 drag_preview: false,
                 resume: !open.start_paused,
             }),
-            cur_seq: 0,
+            video_seq: 0,
             video_idx: 0,
+            audio_seq: 0,
             audio_idx: 0,
+            target_seq: 0,
+            epoch_sent_keyframe: false,
+            last_pushed_frame_id: None,
+            awaiting_recovery_keyframe: false,
             queued_frame: None,
             target_pts_us: 0,
             seek_applied: false,
@@ -896,18 +934,21 @@ impl RewindRunner {
                 if !self.seek_applied {
                     self.apply_pending_seek();
                 }
+                self.drain_raw_pending();
                 self.schedule_prefetches();
                 self.pump_media();
             }
 
-            // Compute next wake timeout (no busy-spinning).
+            // Compute next wake timeout (fast wakeup while fast-forwarding a GOP; sleepy when paused).
             let meta_due = META_REFRESH_INTERVAL.saturating_sub(self.last_meta_req.elapsed());
-            let sleep = if self.queued_frame.is_some() || !self.inflight_segs.is_empty() || self.meta_inflight {
-                Duration::from_millis(20).min(meta_due)
+            let sleep = if self.timing.is_fast_forwarding() {
+                Duration::from_millis(4).min(meta_due)
+            } else if self.queued_frame.is_some() || !self.inflight_segs.is_empty() || self.meta_inflight {
+                Duration::from_millis(16).min(meta_due)
             } else if self.paused {
                 meta_due.min(Duration::from_millis(250))
             } else {
-                Duration::from_millis(30).min(meta_due)
+                Duration::from_millis(25).min(meta_due)
             };
             thread::park_timeout(sleep);
         }
@@ -1001,7 +1042,8 @@ impl RewindRunner {
                                 if playhead < earliest + 1_000_000 {
                                     let nudge_target = earliest + 2_000_000;
                                     if let Some(seq) = self.find_keyframe_seq_near(nudge_target, true) {
-                                        self.start_playback_at(seq, nudge_target, true, false);
+                                        let target_seq = self.find_seq_containing(nudge_target).unwrap_or(seq);
+                                        self.start_playback_at(seq, target_seq, nudge_target, true, false);
                                         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                                         s.edge_nudged = true;
                                     }
@@ -1021,41 +1063,17 @@ impl RewindRunner {
                     self.inflight_segs.remove(&seq);
                     match result {
                         Ok(payload) => {
-                            // Refresh epochs if segment could belong to a newer MLS epoch.
-                            let seg_max_ep = self
-                                .meta
-                                .as_ref()
-                                .and_then(|m| m.segments.iter().find(|s| s.seq == seq))
-                                .map_or(0, |s| s.max_epoch);
-                            if seg_max_ep > self.known_max_epoch {
-                                self.refresh_epochs();
-                            }
-                            if self.last_decoded_seq.map_or(true, |prev| seq != prev + 1) {
-                                self.decoder.reset();
-                            }
-                            match self.decoder.decode_segment(seq, payload.sealed, &payload.bytes, &self.epochs) {
-                                Ok(decoded) => {
-                                    self.last_decoded_seq = Some(seq);
-                                    let anchor = self.cur_seq.max(seq);
-                                    self.cache.insert(Arc::new(decoded), anchor);
-                                    let ranges = self.cache.cached_ranges_us();
-                                    {
-                                        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                                        s.cached_ranges_us = ranges;
-                                    }
-                                    (self.on_change)();
-                                }
-                                Err(e) => {
-                                    log::warn!("[rewind] decode segment {seq} failed: {e}");
-                                }
-                            }
+                            self.raw_pending.insert(seq, payload);
                         }
                         Err(DvrFetchError::Gone) => {
-                            // Segment aged out before download completed: refresh meta and advance cursor.
                             self.request_meta();
-                            if seq == self.cur_seq {
-                                self.cur_seq = self.cur_seq.saturating_add(1);
+                            if seq == self.video_seq {
+                                self.video_seq = self.video_seq.saturating_add(1);
                                 self.video_idx = 0;
+                                self.awaiting_recovery_keyframe = true;
+                            }
+                            if seq == self.audio_seq {
+                                self.audio_seq = self.audio_seq.saturating_add(1);
                                 self.audio_idx = 0;
                             }
                         }
@@ -1065,6 +1083,71 @@ impl RewindRunner {
                         Err(DvrFetchError::RateLimited) | Err(DvrFetchError::Network(_)) => {}
                     }
                 }
+            }
+        }
+    }
+
+    /// Decode pending raw segments strictly in sequential `seq` order so video frames
+    /// whose UDP fragments straddle a 2 s segment boundary reassemble cleanly without
+    /// ever dropping reference frames.
+    fn drain_raw_pending(&mut self) {
+        if self.raw_pending.is_empty() {
+            return;
+        }
+        loop {
+            let next_seq = if self.video_seq > 0 && self.raw_pending.contains_key(&self.video_seq) {
+                Some(self.video_seq)
+            } else if let Some(prev) = self.last_decoded_seq {
+                if self.raw_pending.contains_key(&(prev + 1)) {
+                    Some(prev + 1)
+                } else {
+                    None
+                }
+            } else {
+                // No predecessor yet: wait until `video_seq` arrives unless it's not inflight.
+                let min_k = *self.raw_pending.keys().next().unwrap();
+                if self.video_seq == 0 || !self.inflight_segs.contains(&self.video_seq) {
+                    Some(min_k)
+                } else {
+                    None
+                }
+            };
+            let Some(seq) = next_seq else {
+                break;
+            };
+            let Some(payload) = self.raw_pending.remove(&seq) else {
+                break;
+            };
+            self.decode_one_segment(seq, payload);
+        }
+    }
+
+    fn decode_one_segment(&mut self, seq: u64, payload: DvrSegmentPayload) {
+        let seg_max_ep = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.segments.iter().find(|s| s.seq == seq))
+            .map_or(0, |s| s.max_epoch);
+        if seg_max_ep > self.known_max_epoch {
+            self.refresh_epochs();
+        }
+        if self.last_decoded_seq.map_or(true, |prev| seq != prev + 1) {
+            self.decoder.reset();
+        }
+        match self.decoder.decode_segment(seq, payload.sealed, &payload.bytes, &self.epochs) {
+            Ok(decoded) => {
+                self.last_decoded_seq = Some(seq);
+                let anchor = self.video_seq.max(seq);
+                self.cache.insert(Arc::new(decoded), anchor);
+                let ranges = self.cache.cached_ranges_us();
+                {
+                    let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    s.cached_ranges_us = ranges;
+                }
+                (self.on_change)();
+            }
+            Err(e) => {
+                log::warn!("[rewind] decode segment {seq} failed: {e}");
             }
         }
     }
@@ -1106,6 +1189,7 @@ impl RewindRunner {
     fn request_segment(&mut self, seq: u64) {
         if seq == 0
             || self.inflight_segs.contains(&seq)
+            || self.raw_pending.contains_key(&seq)
             || self.inflight_segs.len() >= MAX_CONCURRENT_FETCHES
         {
             return;
@@ -1130,6 +1214,16 @@ impl RewindRunner {
         m.server_now_us + self.meta_fetched_at.elapsed().as_micros() as i64
     }
 
+    fn find_seq_containing(&self, target_us: i64) -> Option<u64> {
+        let meta = self.meta.as_ref()?;
+        for seg in &meta.segments {
+            if target_us >= seg.start_us && target_us <= seg.end_us {
+                return Some(seg.seq);
+            }
+        }
+        meta.segments.last().map(|s| s.seq)
+    }
+
     /// Pick the segment containing the best IDR keyframe for `target_us`.
     /// When `forward_fallback` is true, prefers the earliest IDR `>= target_us` if none precedes it.
     fn find_keyframe_seq_near(&self, target_us: i64, forward_fallback: bool) -> Option<u64> {
@@ -1137,7 +1231,6 @@ impl RewindRunner {
         if meta.segments.is_empty() {
             return None;
         }
-        // Prefer latest segment with a keyframe at or before target_us.
         let mut best_before: Option<&DvrSegmentMeta> = None;
         for seg in &meta.segments {
             if seg.has_keyframe && seg.first_keyframe_us <= target_us {
@@ -1176,14 +1269,27 @@ impl RewindRunner {
         let Some(start_seq) = self.find_keyframe_seq_near(desired_us, true) else {
             return;
         };
-        self.start_playback_at(start_seq, desired_us, !seek.resume, seek.drag_preview);
+        let target_seq = self.find_seq_containing(desired_us).unwrap_or(start_seq).max(start_seq);
+        self.start_playback_at(start_seq, target_seq, desired_us, !seek.resume, seek.drag_preview);
     }
 
-    fn start_playback_at(&mut self, start_seq: u64, target_pts_us: i64, paused: bool, drag_preview: bool) {
+    fn start_playback_at(
+        &mut self,
+        start_seq: u64,
+        target_seq: u64,
+        target_pts_us: i64,
+        paused: bool,
+        drag_preview: bool,
+    ) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
-        self.cur_seq = start_seq;
+        self.video_seq = start_seq;
         self.video_idx = 0;
+        self.audio_seq = target_seq;
         self.audio_idx = 0;
+        self.target_seq = target_seq;
+        self.epoch_sent_keyframe = false;
+        self.last_pushed_frame_id = None;
+        self.awaiting_recovery_keyframe = false;
         self.queued_frame = None;
         self.target_pts_us = target_pts_us;
         self.paused = paused;
@@ -1193,7 +1299,7 @@ impl RewindRunner {
 
         self.stream.reset_timed();
         if let Some(ref mut audio) = self.audio {
-            audio.reset_for_seek(self.epoch, target_pts_us, !paused && !drag_preview);
+            audio.reset_for_seek(!paused && !drag_preview);
         }
         self.timing.begin_epoch(
             self.epoch,
@@ -1218,14 +1324,14 @@ impl RewindRunner {
 
     fn schedule_prefetches(&mut self) {
         let Some(ref meta) = self.meta else { return };
-        if self.cur_seq == 0 {
+        if self.video_seq == 0 {
             return;
         }
         let max_seq = meta.segments.last().map_or(0, |s| s.seq);
         let active_seq = meta.active_seq;
 
-        // Priority 1: current playback segment.
-        let need_cur = match self.cache.get(self.cur_seq) {
+        // Priority 1: current video segment (and refresh active unsealed tail every 400 ms).
+        let need_cur = match self.cache.get(self.video_seq) {
             None => true,
             Some(seg) if !seg.sealed && self.last_active_refresh.elapsed() >= Duration::from_millis(400) => {
                 self.last_active_refresh = Instant::now();
@@ -1233,31 +1339,37 @@ impl RewindRunner {
             }
             _ => false,
         };
-        if need_cur && self.cur_seq <= max_seq {
-            self.request_segment(self.cur_seq);
+        if need_cur && self.video_seq <= max_seq {
+            self.request_segment(self.video_seq);
         }
 
         if self.drag_preview {
             return; // Only fetch the single preview segment while dragging!
         }
 
-        // Priority 2: prefetch next PREFETCH_AHEAD sealed segments for seamless continuous tailing.
-        for offset in 1..=(PREFETCH_AHEAD as u64) {
-            let seq = self.cur_seq + offset;
-            if seq > max_seq {
+        // Priority 2: pipeline every segment from `video_seq` through `max(video_seq, target_seq) + PREFETCH_AHEAD`
+        // so long GOP seeks (e.g. 10 s GOP from older streamer clients) finish rapidly without stalling.
+        let horizon = self.video_seq.max(self.target_seq).saturating_add(PREFETCH_AHEAD).min(max_seq);
+        for seq in (self.video_seq + 1)..=horizon {
+            if self.inflight_segs.len() >= MAX_CONCURRENT_FETCHES {
                 break;
             }
             if seq == active_seq && self.cache.contains(seq) {
                 continue;
             }
-            if !self.cache.contains(seq) {
+            if !self.cache.contains(seq) && !self.raw_pending.contains_key(&seq) {
                 self.request_segment(seq);
             }
         }
     }
 
     fn pump_media(&mut self) {
-        // Retry any previously full-queued video frame first.
+        // 1. Pump audio independently from `audio_seq` (never blocks video).
+        if !self.drag_preview {
+            self.pump_audio();
+        }
+
+        // 2. Retry any previously full-queued video frame first (`video_idx` is ALREADY past it).
         if let Some(frame) = self.queued_frame.take() {
             match self.stream.push_timed(frame) {
                 TimedPush::Queued => {}
@@ -1265,16 +1377,14 @@ impl RewindRunner {
                     self.queued_frame = Some(f);
                     return;
                 }
-                TimedPush::NeedKeyframe | TimedPush::Closed => return,
+                TimedPush::NeedKeyframe => {
+                    self.awaiting_recovery_keyframe = true;
+                }
+                TimedPush::Closed => return,
             }
         }
 
-        // Flush audio backlog if any.
-        if let Some(ref mut audio) = self.audio {
-            audio.flush_backlog();
-        }
-
-        let Some(seg) = self.cache.get(self.cur_seq).cloned() else {
+        let Some(seg) = self.cache.get(self.video_seq).cloned() else {
             return;
         };
 
@@ -1303,41 +1413,34 @@ impl RewindRunner {
             return;
         }
 
-        // Feed audio packets from `target_pts_us` onward (skipping pre-target audio on seek).
-        if let Some(ref mut audio) = self.audio {
-            while self.audio_idx < seg.audio.len() {
-                let pkt = &seg.audio[self.audio_idx];
-                if pkt.pts_us + 20_000 < self.target_pts_us {
-                    self.audio_idx += 1;
-                    continue;
-                }
-                if audio.feed.room() < 1024 {
-                    audio.feed.want_room();
-                    break;
-                }
-                if !audio.push_opus(&pkt.opus) {
-                    break;
-                }
-                self.audio_idx += 1;
-            }
-        } else {
-            self.audio_idx = seg.audio.len();
-        }
-
         // Feed video frames into the 3-deep timed queue.
         while self.video_idx < seg.video.len() {
             let vf = &seg.video[self.video_idx];
-            // On the very first frame of an epoch, skip leading non-keyframes.
-            if self.video_idx == 0 && !vf.is_keyframe && self.stream.queued() == 0 {
-                if let Some(kf_pos) = seg.video.iter().position(|f| f.is_keyframe) {
-                    self.video_idx = kf_pos;
+
+            // Before the very first frame of an epoch, advance to the first keyframe.
+            if !self.epoch_sent_keyframe && !vf.is_keyframe {
+                self.video_idx += 1;
+                continue;
+            }
+
+            // Guard against true packet-loss gaps on the streamer→server UDP leg:
+            // never feed broken delta frames whose reference frame was lost to H.264/HEVC.
+            if self.epoch_sent_keyframe && !vf.is_keyframe {
+                let gap = self
+                    .last_pushed_frame_id
+                    .is_some_and(|prev| vf.frame_id != prev.wrapping_add(1));
+                if self.awaiting_recovery_keyframe || gap {
+                    self.awaiting_recovery_keyframe = true;
+                    self.video_idx += 1;
                     continue;
                 }
             }
+
             let Some(codec) = Codec::from_wire(vf.codec) else {
                 self.video_idx += 1;
                 continue;
             };
+
             let tf = TimedFrame {
                 codec,
                 keyframe: vf.is_keyframe,
@@ -1346,36 +1449,86 @@ impl RewindRunner {
                 description: vf.description.clone(),
                 epoch: self.epoch,
             };
+            let is_kf = vf.is_keyframe;
+            let fid = vf.frame_id;
+            // Advance `video_idx` BEFORE `push_timed` so `TimedPush::Full` never re-pushes
+            // this frame on the next tick (fixing duplicate H.264 frame_num corruption).
+            self.video_idx += 1;
+
             match self.stream.push_timed(tf) {
                 TimedPush::Queued => {
-                    self.video_idx += 1;
+                    if is_kf {
+                        self.epoch_sent_keyframe = true;
+                        self.awaiting_recovery_keyframe = false;
+                    }
+                    self.last_pushed_frame_id = Some(fid);
                 }
                 TimedPush::Full(f) => {
+                    if is_kf {
+                        self.epoch_sent_keyframe = true;
+                        self.awaiting_recovery_keyframe = false;
+                    }
+                    self.last_pushed_frame_id = Some(fid);
                     self.queued_frame = Some(f);
                     return;
                 }
                 TimedPush::NeedKeyframe => {
-                    // Advance to next keyframe in this segment if present.
-                    self.video_idx += 1;
+                    self.awaiting_recovery_keyframe = true;
                 }
                 TimedPush::Closed => return,
             }
         }
 
-        // Advance to next sealed segment when both video and audio of `cur_seq` are consumed.
-        if self.video_idx >= seg.video.len() && self.audio_idx >= seg.audio.len() {
+        // Advance video cursor to next sealed segment independently of audio.
+        if self.video_idx >= seg.video.len() {
             let max_seq = self
                 .meta
                 .as_ref()
                 .and_then(|m| m.segments.last())
                 .map_or(0, |s| s.seq);
-            if seg.sealed && self.cur_seq < max_seq {
-                self.cur_seq += 1;
+            if seg.sealed && self.video_seq < max_seq {
+                self.video_seq += 1;
                 self.video_idx = 0;
-                self.audio_idx = 0;
             } else if !self.meta_inflight && self.last_meta_req.elapsed() >= Duration::from_millis(500) {
-                // Caught up near live tail: poll meta for newly sealed segment.
                 self.request_meta();
+            }
+        }
+    }
+
+    fn pump_audio(&mut self) {
+        let Some(ref mut audio) = self.audio else {
+            return;
+        };
+        if !audio.flush_backlog() {
+            return;
+        }
+        let Some(seg) = self.cache.get(self.audio_seq).cloned() else {
+            return;
+        };
+        while self.audio_idx < seg.audio.len() {
+            let pkt = &seg.audio[self.audio_idx];
+            if pkt.pts_us + 20_000 < self.target_pts_us {
+                self.audio_idx += 1;
+                continue;
+            }
+            if audio.feed.room() < 1024 {
+                audio.feed.want_room();
+                return;
+            }
+            if !audio.push_opus(self.epoch, pkt.pts_us, &pkt.opus) {
+                return;
+            }
+            self.audio_idx += 1;
+        }
+        if self.audio_idx >= seg.audio.len() {
+            let max_seq = self
+                .meta
+                .as_ref()
+                .and_then(|m| m.segments.last())
+                .map_or(0, |s| s.seq);
+            if seg.sealed && self.audio_seq < max_seq {
+                self.audio_seq += 1;
+                self.audio_idx = 0;
             }
         }
     }
@@ -1405,7 +1558,6 @@ mod tests {
         cache.insert(fake_seg(5, 500, 600, 100), 5);
         assert_eq!(cache.total_bytes(), 300);
 
-        // Inserting seq 6 with anchor 5 must evict seq 1 (distance 4), keeping 4, 5, 6.
         cache.insert(fake_seg(6, 600, 700, 100), 5);
         assert!(!cache.contains(1));
         assert!(cache.contains(4));
@@ -1429,10 +1581,34 @@ mod tests {
     #[test]
     fn stereo_resampler_preserves_length_ratio() {
         let mut r = StereoResampler::new(48_000, 44_100);
-        let input = vec![1000i16; 960 * 2]; // 20 ms @ 48 kHz
+        let input = vec![1000i16; 960 * 2];
         let mut out = Vec::new();
         r.push_i16_stereo(&input, &mut out);
         let frames = out.len() / 2;
         assert!((880..=884).contains(&frames), "expected ~882 frames, got {frames}");
+    }
+
+    #[test]
+    fn clock_falls_back_to_wall_anchor_when_audio_ring_is_not_running() {
+        let audio = AudioShared::new(48_000, Box::new(|| {}));
+        // Audio clock has epoch 1 begun, but zero samples written -> running == false.
+        let mut feed = Feed::new(audio.clone());
+        feed.begin(1, 1_000_000);
+
+        let t0 = Instant::now();
+        let mut st = ClockState {
+            epoch: 1,
+            paused: false,
+            drag_preview: false,
+            seek_target_us: None,
+            first_picture_shown: true,
+            wall_anchor: Some((1_000_000, t0)),
+            audio_shared: Some(audio),
+            keyframe_needed: false,
+            shutdown: false,
+        };
+        let t1 = t0 + Duration::from_millis(50);
+        let pts = RewindTiming::clock_pts_locked(&mut st, t1).expect("clock pts");
+        assert!(pts >= 1_049_000, "clock must advance via wall_anchor when audio is silent, got {pts}");
     }
 }

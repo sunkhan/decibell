@@ -25,6 +25,7 @@ use super::video_receiver::VideoReceiver;
 /// Decrypted encoded video frame from a DVR segment (ready for `decibell-video` `TimedFrame`).
 #[derive(Clone)]
 pub struct DecodedDvrVideoFrame {
+    pub frame_id: u32,
     pub pts_us: i64,
     pub is_keyframe: bool,
     pub codec: u8,
@@ -172,6 +173,7 @@ impl DvrStreamDecoder {
                             + data.len()
                             + description.as_ref().map_or(0, |d| d.len());
                         video.push(DecodedDvrVideoFrame {
+                            frame_id: frame.frame_id,
                             pts_us: ts_us,
                             is_keyframe: frame.is_keyframe,
                             codec: frame.codec,
