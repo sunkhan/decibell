@@ -408,7 +408,7 @@ impl Render for ClipsTab {
                             )
                             .child(
                                 Label::new(
-                                    "Where rolling encrypted replay buffers live while streams are active. The server never holds decryption keys.",
+                                    "Where rolling encrypted replay buffers live while streams are active. The server never holds decryption keys. Enabling server clipping also automatically enables Live Rewind on clippable streams up to the max clip length below.",
                                 )
                                 .size(12.)
                                 .color(theme.color_text_muted),

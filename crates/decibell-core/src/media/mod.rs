@@ -35,6 +35,7 @@ pub mod capture_audio_wasapi;
 pub mod caps;
 pub mod clip;
 pub mod clip_annotations;
+pub mod dvr_decode;
 pub mod codec;
 pub mod cue;
 pub mod codec_selection;
@@ -331,6 +332,7 @@ pub fn watch_stream_remove(username: &str) {
 
 /// Drop all watches (voice session ended / switched channels).
 pub fn watched_streams_clear() {
+    set_stream_audio_suppressed(None);
     update_watched(|set| {
         let had = !set.is_empty();
         set.clear();
@@ -340,6 +342,28 @@ pub fn watched_streams_clear() {
 
 pub(crate) fn is_watched(username: &str) -> bool {
     watched_streams().load().contains(username)
+}
+
+/// Optional streamer UID whose live `STREAM_AUDIO` is smoothly silenced while
+/// the viewer is actively rewound on that stream (0 = none). Live voice chat
+/// (`AUDIO_SEALED`) and all other streams continue uninterrupted.
+static SUPPRESSED_STREAM_AUDIO_UID: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+pub fn set_stream_audio_suppressed(streamer_uid: Option<i64>) {
+    SUPPRESSED_STREAM_AUDIO_UID.store(
+        streamer_uid.unwrap_or(0).max(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+pub(crate) fn is_stream_audio_suppressed(sender_key: &str) -> bool {
+    let uid = SUPPRESSED_STREAM_AUDIO_UID.load(std::sync::atomic::Ordering::Relaxed);
+    if uid <= 0 {
+        return false;
+    }
+    sender_key.parse::<i64>().ok() == Some(uid)
 }
 
 /// VoiceEngine — owns both the voice UDP socket (server_port + 1) and
@@ -1276,6 +1300,7 @@ impl VideoEngine {
         auto_bitrate: bool,
         detail: bool,
         chroma_444: bool,
+        clippable_gop: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
         self.sender.set_frame_rate(fps);
@@ -1303,6 +1328,7 @@ impl VideoEngine {
                 auto_bitrate,
                 detail,
                 chroma_444,
+                clippable_gop,
                 include_cursor,
             ) {
                 Ok((w, h, eff_total_kbps)) => {
@@ -1354,6 +1380,7 @@ impl VideoEngine {
         auto_bitrate: bool,
         detail: bool,
         chroma_444: bool,
+        clippable_gop: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, u32), WinStartError> {
         let encoder_name = choice.encoder_name.as_str();
@@ -1466,6 +1493,7 @@ impl VideoEngine {
                 adaptive_bitrate: auto_bitrate,
                 detail,
                 chroma_444,
+                clippable_gop,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
                 thumbnail_tx: thumb_tx,
@@ -1554,6 +1582,7 @@ impl VideoEngine {
         auto_bitrate: bool,
         detail: bool,
         chroma_444: bool,
+        clippable_gop: bool,
         include_cursor: bool,
         couple_remote_desktop: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
@@ -1627,6 +1656,7 @@ impl VideoEngine {
                 adaptive_bitrate: auto_bitrate,
                 detail,
                 chroma_444,
+                clippable_gop,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
                 thumbnail_tx: thumb_tx,

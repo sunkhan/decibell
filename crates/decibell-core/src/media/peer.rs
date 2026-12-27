@@ -120,6 +120,10 @@ pub struct PeerAudio {
     /// crossfade into the next played one; valid while `stream_cut_held`.
     pub stream_cut: [i16; STEREO_FRAME_SAMPLES],
     pub stream_cut_held: bool,
+    /// Per-stream smooth suppression gain (1.0 = audible, 0.0 = muted while
+    /// actively rewound on this stream). Ramps linearly across one 20 ms frame
+    /// so entering/exiting Live Rewind produces zero audio clicks.
+    pub stream_suppress_gain: f32,
 
     /// Producer into this peer's f32 voice ring. Consumed by output callback.
     prod: HeapProd<f32>,
@@ -204,6 +208,7 @@ impl PeerAudio {
             stream_onset_pending: true,
             stream_cut: [0; STEREO_FRAME_SAMPLES],
             stream_cut_held: false,
+            stream_suppress_gain: 1.0,
             prod,
             cons,
             limiter: PeakLimiter::new(SAMPLE_RATE),

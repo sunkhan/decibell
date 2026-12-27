@@ -333,7 +333,7 @@ fn test_encode(
     // Reuse one (GpuDevice, probe_texture) per vendor across all codec probes
     // so cold probing doesn't spin up 4 separate D3D11 devices.
     let (gpu, texture) = cache.get_or_create(vendor_id)?;
-    let mut encoder = StreamEncoder::open(gpu, name, PROBE_W, PROBE_H, PROBE_FPS, PROBE_KBPS, false, chroma_444)?;
+    let mut encoder = StreamEncoder::open(gpu, name, PROBE_W, PROBE_H, PROBE_FPS, PROBE_KBPS, false, chroma_444, false)?;
     let mut packets = 0usize;
     let mut first_is_key = None;
     let mut on_packet = |_data: &[u8], key: bool, _pts: i64| {

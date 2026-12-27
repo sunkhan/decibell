@@ -3281,6 +3281,26 @@ pub(crate) fn drain_streams(peers: &mut HashMap<PeerKey, PeerAudio>, cx: &mut St
             if !pull_stream_frame(peer, &mut slot, cx.prod, &mut pcm) {
                 continue;
             }
+            // Click-free suppression while viewer is rewound on this streamer:
+            // drains the jitter buffer normally (zero backlog on return to Live)
+            // and ramps gain linearly across one 20 ms frame (960 stereo frames).
+            let target_gain = if super::is_stream_audio_suppressed(&peer.name) { 0.0f32 } else { 1.0f32 };
+            let start_gain = peer.stream_suppress_gain;
+            if start_gain == 0.0 && target_gain == 0.0 {
+                continue;
+            }
+            if start_gain != target_gain {
+                let frames = pcm.len() / 2;
+                let inv = if frames > 0 { 1.0 / frames as f32 } else { 1.0 };
+                let delta = target_gain - start_gain;
+                for f in 0..frames {
+                    let g = start_gain + delta * (f as f32 * inv);
+                    let idx = f * 2;
+                    pcm[idx] = (pcm[idx] as f32 * g).round() as i16;
+                    pcm[idx + 1] = (pcm[idx + 1] as f32 * g).round() as i16;
+                }
+                peer.stream_suppress_gain = target_gain;
+            }
             if contributors == 0 {
                 for (m, &s) in mix.iter_mut().zip(pcm.iter()) {
                     *m = s as i32;

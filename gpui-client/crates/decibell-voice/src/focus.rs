@@ -14,22 +14,28 @@
 //! when the pointer next moves, which is also what brings the overlays back.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use decibell_common::{NicknameWatch, Watch, display_name, user_name};
+use decibell_model::chat::composer::CoreAttachmentService;
 use decibell_model::live::voice::codecs::VideoCodec;
+use decibell_model::live::voice::gain::percent_to_gain;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use decibell_video::{Codec, DecodeBackend, DecodePath, Fit, StatsSampler, StreamRates, StreamStats, VideoHub, VideoView, Viewer};
+use futures::StreamExt as _;
 use gpui::{
-    App, ClickEvent, Context, IntoElement, MouseButton, MouseDownEvent, Render, SharedString, Subscription, Task,
-    Window, canvas, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, IntoElement, MouseButton, MouseDownEvent, Render, SharedString,
+    Subscription, Task, Window, canvas, div, prelude::*, px,
 };
 
+use crate::rewind::{LIVE_SNAP_MS, MIN_REWIND_SECS, RewindOpen, RewindPhase, RewindSession};
+use crate::rewind_bar::{RewindAction, RewindBar, RewindBarState, state_from_status};
 use crate::scrim::{self, black, white};
 use crate::state::VoiceUi;
 use crate::video_events::{StreamStateChanged, StreamStates};
@@ -40,9 +46,40 @@ pub const OVERLAY_HIDE: Duration = Duration::from_millis(2500);
 /// The stats overlay's refresh while it is open (the renderer published stats every 500 ms).
 pub const STATS_REFRESH: Duration = Duration::from_millis(500);
 
+struct ActiveRewind {
+    uid: Uid,
+    session: RewindSession,
+    viewer: Viewer,
+    /// True once the first rewound picture appeared and the live decoder was paused.
+    live_paused: bool,
+    /// True while re-acquiring the live keyframe for a zero-flash return to Live.
+    returning_to_live: bool,
+    returning_live_frames_before: u64,
+    returning_deadline: Option<Instant>,
+    _wake_task: Task<()>,
+    _return_task: Option<Task<()>>,
+}
+
+#[derive(Clone)]
+struct RewindContext {
+    server_id: String,
+    channel_id: String,
+    streamer_uid: Uid,
+    has_audio: bool,
+    dvr_max_secs: u32,
+    available_ms: u64,
+}
+
 pub struct FocusView {
-    /// The stream on stage, and the viewer this view holds of it.
-    shown: Option<(Uid, Viewer)>,
+    /// The stream on stage, and its live viewer (`None` while live decode is paused during rewind).
+    shown: Option<(Uid, Option<Viewer>)>,
+    /// Ephemeral Live Stream Rewind session (allocated ONLY while rewound; `None` at Live).
+    rewind: Option<ActiveRewind>,
+    /// Isolated scrubber bar entity (0 timers while Live & hidden).
+    rewind_bar: Entity<RewindBar>,
+    /// Earliest time each currently live watched stream was observed in this session
+    /// (paired with `frame_crypto::earliest_clip_epoch` to bound late-joiner rewind depth).
+    stream_seen_since: HashMap<Uid, Instant>,
     /// `watching.fullscreen` at the last look (entering it arms the overlays' timer).
     fullscreen: bool,
     overlay: bool,
@@ -101,6 +138,7 @@ impl FocusView {
         let voice = model.live.voice.clone();
         let states = StreamStates::global(cx);
         let model_for_plugins_obs = model.clone();
+        let voice_ui = VoiceUi::global(cx);
         let subs = vec![
             cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
@@ -116,6 +154,13 @@ impl FocusView {
                 cx.notify();
             }),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
+            cx.observe(&voice_ui, |this, ui, cx| {
+                if let Some(ref rw) = this.rewind {
+                    let vol_pct = ui.read(cx).stream_gain.volume;
+                    let gain = (percent_to_gain(vol_pct as f64) as f32).clamp(0.0, 1.0);
+                    rw.session.set_volume(gain, vol_pct == 0);
+                }
+            }),
             cx.observe(&model.settings, |this, s, cx| {
                 let want = s.read(cx).get().show_stream_stats;
                 this.set_stats(want, cx);
@@ -125,8 +170,27 @@ impl FocusView {
         watch
             .event(&states, cx, |this: &mut Self, e: &StreamStateChanged| this.focused() == Some(e.0))
             .people(cx, |this: &Self, uid| this.focused() == Some(uid));
+        let rewind_bar = cx.new(|_| RewindBar::new());
+        let focus_weak_act = cx.entity().downgrade();
+        let focus_weak_poll = cx.entity().downgrade();
+        rewind_bar.update(cx, |bar, _| {
+            bar.bind(
+                Rc::new(move |action, cx| {
+                    let _ = focus_weak_act.update(cx, |this, cx| this.handle_rewind_action(action, cx));
+                }),
+                Rc::new(move |cx| {
+                    focus_weak_poll
+                        .read_with(cx, |this, cx| this.current_rewind_bar_state(cx))
+                        .ok()
+                        .flatten()
+                }),
+            );
+        });
         let mut this = Self {
             shown: None,
+            rewind: None,
+            rewind_bar,
+            stream_seen_since: HashMap::new(),
             fullscreen: false,
             overlay: false,
             window_hovered: false,
@@ -154,7 +218,11 @@ impl FocusView {
         // Dropped while our own preview has the gain at 0 (the watch list emptied: Stop watching,
         // Stop sharing, leaving): put the slider's value back, as the renderer's unmount cleanup
         // does, or every stream watched later is silent while its slider shows 100 %.
-        cx.on_release(|_, cx| {
+        cx.on_release(|this, cx| {
+            this.rewind = None;
+            this.rewind_bar.update(cx, |b, _| b.stop_timer());
+            crate::players::Players::set_rewind_suspended(None, cx);
+            decibell_core::api::voice::set_stream_audio_suppressed(None);
             if let Some(ui) = VoiceUi::try_global(cx) {
                 ui.update(cx, |u, cx| u.release_preview_mute(cx));
             }
@@ -199,6 +267,11 @@ impl FocusView {
         };
         let live: HashSet<Uid> =
             voice.streams.read(cx).session(connected.as_ref(), in_call).iter().map(|s| s.owner_uid).collect();
+        let now_seen = Instant::now();
+        self.stream_seen_since.retain(|u, _| live.contains(u));
+        for &u in &live {
+            self.stream_seen_since.entry(u).or_insert(now_seen);
+        }
         let focused = voice.watching.read(cx).focused.filter(|u| live.contains(u));
         self.nickname.follow(connected.as_ref().map(|k| k.0), focused.unwrap_or(0), cx);
         // Entering fullscreen: the overlays show for their 2.5 s and then go with the cursor,
@@ -208,6 +281,7 @@ impl FocusView {
             self.poke(cx);
         }
         if focused != self.focused() {
+            self.exit_rewind_immediate(cx);
             let prev = self.focused();
             let prev_live = prev.is_some_and(|u| live.contains(&u));
             if prev_live && crate::annotations::can_annotate_focused(prev, cx) {
@@ -215,7 +289,7 @@ impl FocusView {
             } else {
                 self.annotations.discard_active(prev, cx);
             }
-            self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
+            self.shown = focused.map(|uid| (uid, Some(crate::players::viewer(uid, cx))));
             self.sampler = StatsSampler::new();
             self.rates = None;
             self.zoom.reset_immediate();
@@ -261,11 +335,326 @@ impl FocusView {
     }
 
     fn hide(&mut self, cx: &mut Context<Self>) {
+        if self.rewind_bar.read(cx).is_hovered()
+            || self
+                .rewind
+                .as_ref()
+                .is_some_and(|rw| rw.session.status().phase == RewindPhase::Paused)
+        {
+            self.hide_timer = None;
+            return;
+        }
         self.hide_timer = None;
         if self.overlay {
             self.overlay = false;
             cx.notify();
         }
+    }
+
+    fn rewind_context(&self, cx: &App) -> Option<RewindContext> {
+        let uid = self.focused()?;
+        let model = Model::global(cx);
+        let me = model.auth.read(cx).uid;
+        if uid == me {
+            return None;
+        }
+        let session = model.live.voice.session.read(cx);
+        if session.call_peer.is_some() {
+            return None;
+        }
+        let key = session.connected()?;
+        let info = model
+            .live
+            .voice
+            .streams
+            .read(cx)
+            .session(Some(&key), false)
+            .into_iter()
+            .find(|s| s.owner_uid == uid)?;
+        if !info.clippable {
+            return None;
+        }
+        let clip_cfg = model.community(key.0, cx)?.clips.read(cx).config.clone();
+        if clip_cfg.dvr_mode == 0 {
+            return None;
+        }
+        let dvr_max_secs = clip_cfg.max_duration_secs.clamp(15, 60) as u32;
+        let max_ms = (dvr_max_secs as u64) * 1000;
+        let epoch_since = decibell_core::media::frame_crypto::earliest_clip_epoch().map(|(_, ts)| ts);
+        let seen_since = self.stream_seen_since.get(&uid).copied();
+        let start = match (epoch_since, seen_since) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let available_ms = (start.elapsed().as_millis() as u64).min(max_ms);
+        Some(RewindContext {
+            server_id: key.0.wire(),
+            channel_id: key.1.to_string(),
+            streamer_uid: uid,
+            has_audio: info.has_audio,
+            dvr_max_secs,
+            available_ms,
+        })
+    }
+
+    fn current_rewind_bar_state(&self, cx: &App) -> Option<RewindBarState> {
+        if let Some(ref rw) = self.rewind {
+            let st = rw.session.status();
+            return Some(state_from_status(&st, rw.returning_to_live));
+        }
+        let ctx = self.rewind_context(cx)?;
+        Some(RewindBarState {
+            window_ms: ctx.available_ms,
+            max_ms: (ctx.dvr_max_secs as u64) * 1000,
+            behind_live_ms: 0,
+            rewound: false,
+            paused: false,
+            returning_to_live: false,
+            loading: false,
+            edge_nudged: false,
+            cached_fracs: Vec::new(),
+        })
+    }
+
+    fn start_rewind(&mut self, initial_offset_ms: u64, start_paused: bool, cx: &mut Context<Self>) {
+        let Some(ctx) = self.rewind_context(cx) else {
+            return;
+        };
+        let Some(attachments) = CoreAttachmentService::attachments() else {
+            return;
+        };
+        let dev_name = {
+            let s = Model::global(cx).settings.read(cx).get();
+            if s.separate_stream_output {
+                s.stream_output_device.clone()
+            } else {
+                s.output_device.clone()
+            }
+        };
+        let vol_pct = VoiceUi::global(cx).read(cx).stream_gain.volume;
+        let volume = (percent_to_gain(vol_pct as f64) as f32).clamp(0.0, 1.0);
+        let muted = vol_pct == 0;
+
+        decibell_core::api::voice::set_stream_audio_suppressed(Some(ctx.streamer_uid));
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.unbounded_send(());
+        });
+        let session = RewindSession::open(RewindOpen {
+            server_id: ctx.server_id,
+            channel_id: ctx.channel_id,
+            streamer_uid: ctx.streamer_uid,
+            has_audio: ctx.has_audio,
+            dvr_max_secs: ctx.dvr_max_secs,
+            initial_offset_ms,
+            start_paused,
+            volume,
+            muted,
+            video_hub: VideoHub::global(cx),
+            attachments,
+            output: decibell_media::device_output(dev_name),
+            on_change,
+        });
+        let viewer = session.viewer();
+        let wake_task = cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                if this.update(cx, |this, cx| this.on_rewind_changed(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let st = session.status();
+        self.rewind = Some(ActiveRewind {
+            uid: ctx.streamer_uid,
+            session,
+            viewer,
+            live_paused: false,
+            returning_to_live: false,
+            returning_live_frames_before: 0,
+            returning_deadline: None,
+            _wake_task: wake_task,
+            _return_task: None,
+        });
+        self.rewind_bar
+            .update(cx, |bar, cx| bar.set_state(state_from_status(&st, false), true, cx));
+        self.poke(cx);
+        cx.notify();
+    }
+
+    fn on_rewind_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut rw) = self.rewind else {
+            return;
+        };
+        let status = rw.session.status();
+        if matches!(status.phase, RewindPhase::Ended(_)) {
+            self.return_to_live(cx);
+            return;
+        }
+        // Single-decoder handoff: once the rewind decoder paints its first picture,
+        // pause the live decoder until the viewer returns to Live.
+        let uid = rw.uid;
+        let should_pause_live = !rw.live_paused && !rw.returning_to_live && status.has_picture;
+        if should_pause_live {
+            rw.live_paused = true;
+            if let Some((shown_uid, ref mut live_v)) = self.shown {
+                if shown_uid == uid {
+                    *live_v = None;
+                }
+            }
+            crate::players::Players::set_rewind_suspended(Some(uid), cx);
+        }
+        let returning = rw.returning_to_live;
+        self.rewind_bar
+            .update(cx, |bar, cx| bar.set_state(state_from_status(&status, returning), true, cx));
+        cx.notify();
+    }
+
+    fn return_to_live(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut rw) = self.rewind else {
+            return;
+        };
+        if rw.returning_to_live {
+            return;
+        }
+        let uid = rw.uid;
+        rw.returning_to_live = true;
+        // Re-acquire live viewer (triggers immediate unthrottled KEYFRAME_REQUEST) while
+        // keeping the last rewound picture visible for a zero-black-flash handoff.
+        let live_viewer = if let Some((shown_uid, ref mut slot)) = self.shown {
+            if shown_uid == uid {
+                let v = slot.get_or_insert_with(|| crate::players::viewer(uid, cx)).clone();
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        crate::players::Players::set_rewind_suspended(None, cx);
+
+        let Some(live_v) = live_viewer else {
+            self.exit_rewind_immediate(cx);
+            return;
+        };
+        let before = live_v.stream().stats().decoded;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        rw.returning_live_frames_before = before;
+        rw.returning_deadline = Some(deadline);
+        let status = rw.session.status();
+        self.rewind_bar
+            .update(cx, |bar, cx| bar.set_state(state_from_status(&status, true), true, cx));
+
+        let live_check = live_v.clone();
+        rw._return_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+                let done = live_check.stream().stats().decoded > before || Instant::now() >= deadline;
+                if done {
+                    let _ = this.update(cx, |this, cx| this.finish_return_to_live(cx));
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn finish_return_to_live(&mut self, cx: &mut Context<Self>) {
+        if self.rewind.take().is_some() {
+            decibell_core::api::voice::set_stream_audio_suppressed(None);
+            crate::players::Players::set_rewind_suspended(None, cx);
+            if let Some(st) = self.current_rewind_bar_state(cx) {
+                let want_timer = self.overlay && st.window_ms < st.max_ms;
+                self.rewind_bar.update(cx, |bar, cx| bar.set_state(st, want_timer, cx));
+            } else {
+                self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+            }
+            cx.notify();
+        }
+    }
+
+    fn exit_rewind_immediate(&mut self, cx: &mut Context<Self>) {
+        if self.rewind.take().is_some() {
+            decibell_core::api::voice::set_stream_audio_suppressed(None);
+            crate::players::Players::set_rewind_suspended(None, cx);
+            self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+            if let Some((uid, ref mut slot)) = self.shown {
+                if slot.is_none() {
+                    *slot = Some(crate::players::viewer(uid, cx));
+                }
+            }
+        }
+    }
+
+    fn handle_rewind_action(&mut self, action: RewindAction, cx: &mut Context<Self>) {
+        match action {
+            RewindAction::ReturnToLive => {
+                self.return_to_live(cx);
+            }
+            RewindAction::TogglePause => {
+                if let Some(ref rw) = self.rewind {
+                    if rw.returning_to_live {
+                        return;
+                    }
+                    let paused = rw.session.status().phase == RewindPhase::Paused;
+                    rw.session.set_paused(!paused);
+                    self.poke(cx);
+                } else {
+                    self.start_rewind(0, true, cx);
+                }
+            }
+            RewindAction::ScrubPreview { offset_from_live_ms } => {
+                if let Some(ref rw) = self.rewind {
+                    if !rw.returning_to_live {
+                        rw.session.seek_preview(offset_from_live_ms);
+                    }
+                } else {
+                    self.start_rewind(offset_from_live_ms, false, cx);
+                    if let Some(ref rw) = self.rewind {
+                        rw.session.seek_preview(offset_from_live_ms);
+                    }
+                }
+            }
+            RewindAction::ScrubCommit { offset_from_live_ms } => {
+                if offset_from_live_ms <= LIVE_SNAP_MS {
+                    self.return_to_live(cx);
+                } else if let Some(ref rw) = self.rewind {
+                    if rw.returning_to_live {
+                        self.exit_rewind_immediate(cx);
+                        self.start_rewind(offset_from_live_ms, false, cx);
+                    } else {
+                        rw.session.seek_exact(offset_from_live_ms, true);
+                    }
+                } else {
+                    self.start_rewind(offset_from_live_ms, false, cx);
+                }
+            }
+        }
+    }
+
+    fn seek_relative_ms(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
+        let Some(ctx) = self.rewind_context(cx) else {
+            return;
+        };
+        let cur_behind = self
+            .rewind
+            .as_ref()
+            .filter(|rw| !rw.returning_to_live)
+            .map(|rw| rw.session.status().behind_live_ms())
+            .unwrap_or(0);
+        // delta_ms < 0 means jump further into the past (increase behind_live_ms).
+        let next_behind = (cur_behind as i64 - delta_ms).clamp(0, ctx.available_ms as i64) as u64;
+        if next_behind <= LIVE_SNAP_MS {
+            if self.rewind.is_some() {
+                self.return_to_live(cx);
+            }
+        } else {
+            self.handle_rewind_action(RewindAction::ScrubCommit { offset_from_live_ms: next_behind }, cx);
+        }
+        self.poke(cx);
     }
 
     fn start_stats_timer(&mut self, cx: &mut Context<Self>) {
@@ -293,7 +682,13 @@ impl FocusView {
     }
 
     fn sample(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, viewer)) = &self.shown {
+        let active_viewer = self
+            .rewind
+            .as_ref()
+            .filter(|rw| rw.live_paused || rw.session.status().has_picture)
+            .map(|rw| rw.viewer.clone())
+            .or_else(|| self.shown.as_ref().and_then(|(_, v)| v.clone()));
+        if let Some(viewer) = active_viewer {
             let stats = viewer.stream().stats();
             self.rates = Some(self.sampler.sample(&stats));
             cx.notify();
@@ -698,12 +1093,21 @@ impl Render for FocusView {
             let s = model.live.voice.session.read(cx);
             (s.connected(), s.call_peer.is_some())
         };
-        let Some((uid, viewer)) = self.shown.clone() else {
+        let Some((uid, live_viewer_opt)) = self.shown.clone() else {
             crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
             self.zoom.reset_immediate();
             self.plugin_hover.clear();
+            return div().size_full().into_any_element();
+        };
+        let rewind_display = self
+            .rewind
+            .as_ref()
+            .filter(|rw| rw.uid == uid && (rw.live_paused || rw.session.status().has_picture))
+            .map(|rw| rw.viewer.clone());
+        let rewound_now = self.rewind.as_ref().is_some_and(|rw| rw.uid == uid && !rw.returning_to_live);
+        let Some(viewer) = rewind_display.or(live_viewer_opt) else {
             return div().size_full().into_any_element();
         };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
@@ -724,7 +1128,22 @@ impl Render for FocusView {
         decibell_shell::probes::text("focus-label", &label);
         let state = StreamStates::global(cx).read(cx).get(uid);
         let preview_paused = own && (state.paused || !decibell_harness::focus::window_focused(window, cx));
-        let (has_picture, stalled) = (state.picture.is_some(), state.stalled && viewer.stream().is_stalled());
+        let rewind_has_pic = self
+            .rewind
+            .as_ref()
+            .is_some_and(|rw| rw.uid == uid && rw.session.status().has_picture);
+        let (has_picture, stalled) = if self.rewind.as_ref().is_some_and(|rw| rw.uid == uid) {
+            (rewind_has_pic || state.picture.is_some(), false)
+        } else {
+            (state.picture.is_some(), state.stalled && viewer.stream().is_stalled())
+        };
+        let rewind_ctx = self.rewind_context(cx);
+        if self.rewind.is_some() && rewind_ctx.is_none() {
+            let ent = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = ent.update(cx, |this, cx| this.return_to_live(cx));
+            });
+        }
         let stats = viewer.stream().stats();
         let picture_size = stream_dimensions(state.picture, (stats.width, stats.height), &info);
         let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
@@ -883,6 +1302,12 @@ impl Render for FocusView {
         }
         let can_annotate = crate::annotations::can_annotate_focused(Some(uid), cx);
         let annotate_active = can_annotate && !kbm_engaged_now && model.live.voice.annotations.read(cx).active;
+        if (kbm_engaged_now || annotate_active) && rewound_now {
+            let ent = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = ent.update(cx, |this, cx| this.return_to_live(cx));
+            });
+        }
         if !annotate_active
             && (self.annotations.is_dragging()
                 || self.annotations.is_editing_text()
@@ -945,7 +1370,39 @@ impl Render for FocusView {
         let focus_handle = self.focus.clone();
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
-        let overlay_t = if growing { 0. } else { t };
+        let rewind_bar_hovered = self.rewind_bar.read(cx).is_hovered();
+        let rewind_paused = self
+            .rewind
+            .as_ref()
+            .is_some_and(|rw| rw.uid == uid && rw.session.status().phase == RewindPhase::Paused);
+        let show_rewind_bar = !growing
+            && !kbm_engaged_now
+            && !annotate_active
+            && !preview_paused
+            && (self.rewind.as_ref().is_some_and(|rw| rw.uid == uid)
+                || rewind_ctx
+                    .as_ref()
+                    .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0));
+        let rewind_available = rewind_ctx
+            .as_ref()
+            .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0)
+            || self.rewind.is_some();
+        let overlay_t = if growing {
+            0.
+        } else if rewind_bar_hovered || rewind_paused {
+            1.
+        } else {
+            t
+        };
+        if show_rewind_bar && overlay_t > 0. && self.rewind.is_none() {
+            if let Some(st) = self.current_rewind_bar_state(cx) {
+                let want_timer = st.window_ms < st.max_ms;
+                let bar = self.rewind_bar.clone();
+                window.defer(cx, move |_, cx| {
+                    bar.update(cx, |b, cx| b.set_state(st, want_timer, cx));
+                });
+            }
+        }
         // Keep top pills clear of `VoicePane`'s floating top header (56 px tall) and keep the
         // bottom-right zoom minimap clear of `VoicePane`'s floating bottom utility dock (80 px).
         let (top_inset, bottom_inset) = if fullscreen {
@@ -1125,6 +1582,34 @@ impl Render for FocusView {
                 if decibell_ui::opens_context_menu(&e.keystroke) {
                     cx.stop_propagation();
                     crate::state::open_stream_menu(uid, bounds_for_key.get().center(), cx);
+                    return;
+                }
+                if rewind_available && !takeover_kbm && !annotate_active {
+                    match e.keystroke.key.as_str() {
+                        "space" => {
+                            cx.stop_propagation();
+                            this.handle_rewind_action(RewindAction::TogglePause, cx);
+                            return;
+                        }
+                        "left" => {
+                            cx.stop_propagation();
+                            this.seek_relative_ms(-5_000, cx);
+                            return;
+                        }
+                        "right" => {
+                            cx.stop_propagation();
+                            this.seek_relative_ms(5_000, cx);
+                            return;
+                        }
+                        "end" => {
+                            if this.rewind.is_some() {
+                                cx.stop_propagation();
+                                this.return_to_live(cx);
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
@@ -1362,6 +1847,22 @@ impl Render for FocusView {
                             this.child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap())
                         })
                         .children(quality_capsule),
+                )
+            })
+            // Bottom: Live Stream Rewind scrubber bar (shown only on clippable watched streams
+            // with server DVR enabled; auto-hides with the hover overlay unless paused/dragging).
+            .when(show_rewind_bar, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_4()
+                        .right_4()
+                        .bottom(px(bottom_inset))
+                        .flex()
+                        .justify_center()
+                        .opacity(overlay_t)
+                        .when(overlay_t == 0., |d| d.invisible())
+                        .child(self.rewind_bar.clone()),
                 )
             });
 

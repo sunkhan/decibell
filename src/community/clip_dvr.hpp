@@ -1,6 +1,7 @@
 #pragma once
 // Zero-knowledge server-side rolling DVR for MLS-encrypted community streams.
-// See docs/superpowers/specs/2026-12-25-server-side-clipping-design.md.
+// See docs/superpowers/specs/2026-12-25-server-side-clipping-design.md and
+// docs/superpowers/specs/2026-12-27-live-stream-rewind-design.md.
 //
 // Design invariants:
 // - The Boost.Asio io_context thread NEVER blocks on DVR writes or disk I/O.
@@ -8,16 +9,25 @@
 //   (drop-on-full) and drained by one dedicated worker thread.
 // - Raw MLS-encrypted UDP datagrams (VIDEO_SEALED, FEC, STREAM_AUDIO_SEALED,
 //   AUDIO_SEALED) are buffered verbatim; the server never holds any MLS key.
+// - Stream rings store immutable 2 s `DvrSegment` blocks (both in RAM mode via
+//   `std::shared_ptr<const DvrSegment>` and in Disk mode via `seg_<seq>.bin`
+//   files), sealed on IDR/frame boundaries in standalone `.dcdvr` format.
+//   Live Rewind (`GET /dvr/meta`, `GET /dvr/segment`) and `freeze_clip` grab
+//   immutable segment handles under `state_mu_` in microseconds with zero
+//   payload copies.
 // - Users who opted out (`clip_opt_out == true`) NEVER have their voice
 //   packets buffered, and toggling opt-out mid-session retroactively purges
 //   all of their already-buffered voice packets across every ring/segment.
-// - Frozen clips are written in the compact `.dcdvr` format:
+//   Voice rings (`AUDIO_SEALED`) are strictly separate and never served by
+//   Live Rewind endpoints.
+// - `.dcdvr` format:
 //     Header:  8 bytes magic "DCDVR1\0\0"
 //     Records: [ts_us: i64 LE][pkt_type: u8][sender_uid: i64 LE][len: u16 LE][raw: len bytes]
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +38,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -66,6 +77,56 @@ struct ClipFreezeResult {
     std::string source_app;
 };
 
+// Immutable sealed (or point-in-time active) DVR segment in standalone `.dcdvr`
+// wire format (`"DCDVR1\0\0"` + 19-byte-header records with absolute monotonic
+// `ts_us`). Shared zero-copy across concurrent rewind readers and `freeze_clip`.
+struct DvrSegment {
+    uint64_t seq = 0;
+    int64_t start_us = 0;
+    int64_t end_us = 0;
+    bool has_keyframe = false;
+    int64_t first_keyframe_us = 0;
+    uint32_t min_epoch = 0;
+    uint32_t max_epoch = 0;
+    int64_t size_bytes = 0;
+    bool sealed = true;
+    // Populated in RAM mode (or for active-segment snapshots); empty in Disk mode.
+    std::vector<uint8_t> wire_bytes;
+    // Populated in Disk mode; empty in RAM mode.
+    std::string disk_path;
+
+    bool is_disk() const { return !disk_path.empty(); }
+};
+
+struct DvrSegmentMeta {
+    uint64_t seq = 0;
+    int64_t start_us = 0;
+    int64_t end_us = 0;
+    bool has_keyframe = false;
+    int64_t first_keyframe_us = 0;
+    uint32_t min_epoch = 0;
+    uint32_t max_epoch = 0;
+    int64_t size_bytes = 0;
+    bool sealed = true;
+};
+
+struct DvrMetaSnapshot {
+    bool ok = false;
+    int32_t dvr_max_secs = 0;
+    int64_t server_now_us = 0;
+    int32_t codec = 1;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t active_seq = 0;
+    std::vector<DvrSegmentMeta> segments;
+};
+
+struct DvrSegmentResult {
+    enum class Status { NotFound, Gone, Found };
+    Status status = Status::NotFound;
+    std::shared_ptr<const DvrSegment> segment;
+};
+
 class ClipDvrManager {
 public:
     static constexpr const char kMagic[8] = {'D', 'C', 'D', 'V', 'R', '1', '\0', '\0'};
@@ -77,7 +138,8 @@ public:
     static constexpr size_t kMaxAnnotationHistory = 2048;
     static constexpr int64_t kMaxAnnotationBytesPerStream = 512 * 1024;
     static constexpr int64_t kAnnotationRetentionUs = 10LL * 60 * 1'000'000LL;
-    static constexpr int64_t kSegmentDurationUs = 2'000'000; // 2s segments in Disk mode
+    static constexpr int64_t kSegmentDurationUs = 2'000'000;   // 2 s target segment length
+    static constexpr int64_t kIdrSealMinUs = 1'000'000;        // seal before IDR once >= 1 s elapsed
 
     explicit ClipDvrManager(std::string temp_root)
         : temp_root_(std::move(temp_root)) {
@@ -124,6 +186,22 @@ public:
                 total_disk_bytes_ = 0;
                 sync_active_keys_locked_();
             } else {
+                // Ensure disk directories exist if switching into Disk mode live.
+                if (cfg.dvr_mode == 2 && !temp_root_.empty()) {
+                    std::error_code ec;
+                    for (auto& [k, sr] : streams_) {
+                        if (sr.disk_dir.empty()) {
+                            sr.disk_dir = make_stream_dir_(k.channel_id, k.streamer_uid);
+                            std::filesystem::create_directories(sr.disk_dir, ec);
+                        }
+                    }
+                    for (auto& [ch, vr] : voice_rings_) {
+                        if (vr.disk_dir.empty()) {
+                            vr.disk_dir = make_voice_dir_(ch);
+                            std::filesystem::create_directories(vr.disk_dir, ec);
+                        }
+                    }
+                }
                 // Evict excess buffers if duration or cap shrank.
                 const int64_t now = now_us_();
                 prune_all_locked_(now);
@@ -263,6 +341,152 @@ public:
         return opted_out_uids_.count(uid) > 0;
     }
 
+    // ---- Zero-copy Live Rewind read API (called from HTTPS port 8085) ----
+    // Strictly reads StreamRing only (VIDEO_SEALED, FEC, STREAM_AUDIO_SEALED);
+    // VoiceRing (AUDIO_SEALED) is NEVER exposed.
+
+    DvrMetaSnapshot get_rewind_meta(const std::string& channel_id,
+                                    int64_t streamer_uid,
+                                    uint32_t min_epoch) const {
+        DvrMetaSnapshot out;
+        if (dvr_mode_atomic_.load(std::memory_order_relaxed) == 0 ||
+            active_stream_count_.load(std::memory_order_relaxed) == 0) {
+            return out;
+        }
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (cfg_.dvr_mode == 0) return out;
+        auto it = streams_.find(StreamKey{channel_id, streamer_uid});
+        if (it == streams_.end()) return out;
+        const auto& sr = it->second;
+
+        out.ok = true;
+        out.dvr_max_secs = cfg_.max_duration_secs;
+        out.server_now_us = now_us_();
+        out.codec = sr.codec;
+        out.width = sr.width;
+        out.height = sr.height;
+        out.active_seq = sr.active_seg_seq;
+        out.segments.reserve(sr.sealed_segments.size() + 1);
+
+        for (const auto& seg : sr.sealed_segments) {
+            if (min_epoch > 0 && seg->max_epoch > 0 && seg->max_epoch < min_epoch) {
+                continue;
+            }
+            DvrSegmentMeta m;
+            m.seq = seg->seq;
+            m.start_us = seg->start_us;
+            m.end_us = seg->end_us;
+            m.has_keyframe = seg->has_keyframe;
+            m.first_keyframe_us = seg->first_keyframe_us;
+            m.min_epoch = seg->min_epoch;
+            m.max_epoch = seg->max_epoch;
+            m.size_bytes = seg->size_bytes;
+            m.sealed = true;
+            out.segments.push_back(m);
+        }
+
+        if (!sr.active_seg_buf.empty()) {
+            const uint32_t act_max_ep = sr.active_max_epoch;
+            if (min_epoch == 0 || act_max_ep == 0 || act_max_ep >= min_epoch) {
+                DvrSegmentMeta m;
+                m.seq = sr.active_seg_seq;
+                m.start_us = sr.active_seg_buf.front().ts_us;
+                m.end_us = sr.active_seg_buf.back().ts_us;
+                m.has_keyframe = sr.active_has_keyframe;
+                m.first_keyframe_us = sr.active_first_keyframe_us;
+                m.min_epoch = sr.active_min_epoch == UINT32_MAX ? 0 : sr.active_min_epoch;
+                m.max_epoch = act_max_ep;
+                m.size_bytes = sr.active_wire_bytes_estimate();
+                m.sealed = false;
+                out.segments.push_back(m);
+            }
+        }
+        return out;
+    }
+
+    DvrSegmentResult get_rewind_segment(const std::string& channel_id,
+                                        int64_t streamer_uid,
+                                        uint64_t seq) const {
+        DvrSegmentResult res;
+        if (dvr_mode_atomic_.load(std::memory_order_relaxed) == 0 ||
+            active_stream_count_.load(std::memory_order_relaxed) == 0 ||
+            seq == 0) {
+            return res;
+        }
+        // For the active (unsealed) segment we copy its small vector (<2 s)
+        // under `state_mu_` and serialize outside the lock.
+        std::vector<DvrPacket> active_copy;
+        uint64_t active_seq = 0;
+        bool active_has_kf = false;
+        int64_t active_kf_us = 0;
+        uint32_t active_min_ep = 0;
+        uint32_t active_max_ep = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            if (cfg_.dvr_mode == 0) return res;
+            auto it = streams_.find(StreamKey{channel_id, streamer_uid});
+            if (it == streams_.end()) return res;
+            const auto& sr = it->second;
+
+            if (seq == sr.active_seg_seq) {
+                if (sr.active_seg_buf.empty()) {
+                    res.status = DvrSegmentResult::Status::NotFound;
+                    return res;
+                }
+                active_copy = sr.active_seg_buf;
+                active_seq = sr.active_seg_seq;
+                active_has_kf = sr.active_has_keyframe;
+                active_kf_us = sr.active_first_keyframe_us;
+                active_min_ep = sr.active_min_epoch == UINT32_MAX ? 0 : sr.active_min_epoch;
+                active_max_ep = sr.active_max_epoch;
+            } else if (!sr.sealed_segments.empty()) {
+                if (seq < sr.sealed_segments.front()->seq) {
+                    res.status = DvrSegmentResult::Status::Gone;
+                    return res;
+                }
+                if (seq > sr.active_seg_seq) {
+                    res.status = DvrSegmentResult::Status::NotFound;
+                    return res;
+                }
+                // `sealed_segments` is strictly increasing by `seq`.
+                auto sit = std::lower_bound(
+                    sr.sealed_segments.begin(), sr.sealed_segments.end(), seq,
+                    [](const std::shared_ptr<const DvrSegment>& s, uint64_t target) {
+                        return s->seq < target;
+                    });
+                if (sit != sr.sealed_segments.end() && (*sit)->seq == seq) {
+                    res.status = DvrSegmentResult::Status::Found;
+                    res.segment = *sit; // Zero-copy shared_ptr grab.
+                    return res;
+                }
+                res.status = DvrSegmentResult::Status::Gone;
+                return res;
+            } else {
+                res.status = (seq < sr.active_seg_seq)
+                                 ? DvrSegmentResult::Status::Gone
+                                 : DvrSegmentResult::Status::NotFound;
+                return res;
+            }
+        }
+
+        // Serialize the active (<2 s) snapshot outside `state_mu_`.
+        auto seg = std::make_shared<DvrSegment>();
+        seg->seq = active_seq;
+        seg->start_us = active_copy.front().ts_us;
+        seg->end_us = active_copy.back().ts_us;
+        seg->has_keyframe = active_has_kf;
+        seg->first_keyframe_us = active_kf_us;
+        seg->min_epoch = active_min_ep;
+        seg->max_epoch = active_max_ep;
+        seg->sealed = false;
+        serialize_dcdvr_records_(active_copy, seg->wire_bytes);
+        seg->size_bytes = static_cast<int64_t>(seg->wire_bytes.size());
+        res.status = DvrSegmentResult::Status::Found;
+        res.segment = std::move(seg);
+        return res;
+    }
+
     // ---- Non-blocking hot-path ingress (called from io_context UDP relay) ----
 
     void enqueue_video(const std::string& channel_id,
@@ -340,8 +564,8 @@ public:
 
     // Freeze the last `requested_duration_secs` (0 = server max) of the target
     // stream + non-opted-out channel voice audio into `out_path` (`.dcdvr`).
-    // Runs on a worker or caller thread; writes to `out_path + ".tmp"` and
-    // atomically renames.
+    // Grabs immutable `shared_ptr<const DvrSegment>` handles under `state_mu_`
+    // and performs all deserialization and file I/O outside the lock.
     ClipFreezeResult freeze_clip(const std::string& channel_id,
                                  int64_t streamer_uid,
                                  int32_t requested_duration_secs,
@@ -355,12 +579,10 @@ public:
             opted_out_snapshot = opted_out_uids_;
         }
 
-        // Snapshot packets under state_mu_ so we release the lock before disk I/O
-        // of the final `.dcdvr` file whenever possible.
-        std::vector<DvrPacket> stream_pkts;
+        std::vector<std::shared_ptr<const DvrSegment>> stream_segs;
+        std::vector<DvrPacket> active_stream_pkts;
         std::vector<DvrPacket> voice_pkts;
         std::vector<DvrPacket> ann_pkts;
-        std::vector<std::string> stream_seg_files;
         std::vector<std::string> voice_seg_files;
         int32_t dvr_mode = 0;
         int32_t dur_secs = 60;
@@ -389,24 +611,20 @@ public:
             res.source_app = sr.source_app;
             ann_pkts.assign(sr.ann_packets.begin(), sr.ann_packets.end());
 
-            if (dvr_mode == 1) {
-                stream_pkts.assign(sr.ram_packets.begin(), sr.ram_packets.end());
-                auto vit = voice_rings_.find(channel_id);
-                if (vit != voice_rings_.end()) {
+            // Zero-copy grab of sealed segments + tiny (<2 s) active tail.
+            stream_segs.assign(sr.sealed_segments.begin(), sr.sealed_segments.end());
+            active_stream_pkts = sr.active_seg_buf;
+
+            auto vit = voice_rings_.find(channel_id);
+            if (vit != voice_rings_.end()) {
+                if (dvr_mode == 1) {
                     voice_pkts.reserve(vit->second.ram_packets.size());
                     for (const auto& vp : vit->second.ram_packets) {
                         if (opted_out_snapshot.count(vp.sender_uid) == 0) {
                             voice_pkts.push_back(vp);
                         }
                     }
-                }
-            } else if (dvr_mode == 2) {
-                flush_stream_segment_locked_(sr);
-                for (const auto& seg : sr.segments) {
-                    stream_seg_files.push_back(seg.path);
-                }
-                auto vit = voice_rings_.find(channel_id);
-                if (vit != voice_rings_.end()) {
+                } else if (dvr_mode == 2) {
                     flush_voice_segment_locked_(vit->second);
                     for (const auto& seg : vit->second.segments) {
                         voice_seg_files.push_back(seg.path);
@@ -415,14 +633,20 @@ public:
             }
         }
 
-        // In Disk mode, load segments outside state_mu_.
-        if (dvr_mode == 2) {
-            for (const auto& path : stream_seg_files) {
-                read_segment_file_(path, stream_pkts, nullptr);
+        // Parse stream packets from immutable segments outside `state_mu_`.
+        std::vector<DvrPacket> stream_pkts;
+        for (const auto& seg : stream_segs) {
+            if (seg->is_disk()) {
+                read_dcdvr_file_(seg->disk_path, stream_pkts, nullptr);
+            } else {
+                parse_dcdvr_buffer_(seg->wire_bytes, stream_pkts, nullptr);
             }
-            for (const auto& path : voice_seg_files) {
-                read_segment_file_(path, voice_pkts, &opted_out_snapshot);
-            }
+        }
+        for (auto& p : active_stream_pkts) {
+            stream_pkts.push_back(std::move(p));
+        }
+        for (const auto& path : voice_seg_files) {
+            read_voice_segment_file_(path, voice_pkts, &opted_out_snapshot);
         }
 
         if (stream_pkts.empty()) {
@@ -592,19 +816,35 @@ private:
         uint32_t width = 0;
         uint32_t height = 0;
         std::string source_app;
-        // RAM mode
-        std::deque<DvrPacket> ram_packets;
+
+        // Immutable sealed 2 s segments (shared_ptr in RAM mode, disk_path in Disk mode).
+        std::deque<std::shared_ptr<const DvrSegment>> sealed_segments;
         int64_t ram_bytes = 0;
+        int64_t disk_bytes = 0;
+
+        // In-progress (<2 s) active segment accumulator.
+        uint64_t active_seg_seq = 1;
+        std::vector<DvrPacket> active_seg_buf;
+        int64_t active_seg_start_us = 0;
+        int64_t active_ram_bytes = 0;
+        int64_t active_wire_payload_bytes = 0;
+        bool active_has_video_frame = false;
+        uint32_t active_last_video_frame_id = 0;
+        bool active_has_keyframe = false;
+        int64_t active_first_keyframe_us = 0;
+        uint32_t active_min_epoch = UINT32_MAX;
+        uint32_t active_max_epoch = 0;
+
         // Stream annotations (always tiny RAM history, capped at 2048 packets / 512 KiB)
         std::deque<DvrPacket> ann_packets;
         int64_t ann_bytes = 0;
-        // Disk mode
+
+        // Disk mode directory
         std::string disk_dir;
-        std::deque<DiskSegment> segments;
-        int64_t disk_bytes = 0;
-        uint64_t next_seg_seq = 1;
-        std::vector<DvrPacket> active_seg_buf;
-        int64_t active_seg_start_us = 0;
+
+        int64_t active_wire_bytes_estimate() const {
+            return 8 + active_wire_payload_bytes;
+        }
     };
 
     struct VoiceRing {
@@ -636,6 +876,112 @@ private:
         uint64_t u = 0;
         for (int i = 0; i < 8; ++i) u |= (static_cast<uint64_t>(src[i]) << (8 * i));
         return static_cast<int64_t>(u);
+    }
+
+    static uint16_t read_u16_le_(const uint8_t* src) {
+        return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+    }
+
+    static uint32_t read_u32_le_(const uint8_t* src) {
+        return static_cast<uint32_t>(src[0]) |
+               (static_cast<uint32_t>(src[1]) << 8) |
+               (static_cast<uint32_t>(src[2]) << 16) |
+               (static_cast<uint32_t>(src[3]) << 24);
+    }
+
+    // Extract plaintext MLS epoch from a sealed UDP datagram (zero-knowledge).
+    // Returns 0 when the packet does not carry an epoch prefix (plain / FEC / non-zero video fragment).
+    static uint32_t extract_plaintext_epoch_(uint8_t pkt_type, const std::vector<uint8_t>& raw) {
+        if (pkt_type == static_cast<uint8_t>(UdpPacketType::VIDEO_SEALED)) {
+            // UdpVideoPacket header is 45 bytes; packet_index is at offset 37..39.
+            if (raw.size() >= 49 && read_u16_le_(raw.data() + 37) == 0) {
+                return read_u32_le_(raw.data() + 45);
+            }
+        } else if (pkt_type == static_cast<uint8_t>(UdpPacketType::STREAM_AUDIO_SEALED)) {
+            // UdpAudioPacket header is 37 bytes; sealed payload starts with [epoch u32 LE].
+            if (raw.size() >= 41) {
+                return read_u32_le_(raw.data() + 37);
+            }
+        }
+        return 0;
+    }
+
+    static bool is_video_keyframe_record_(uint8_t pkt_type, const std::vector<uint8_t>& raw) {
+        return (pkt_type == static_cast<uint8_t>(UdpPacketType::VIDEO) ||
+                pkt_type == static_cast<uint8_t>(UdpPacketType::VIDEO_SEALED)) &&
+               raw.size() >= 45 && raw[43] != 0;
+    }
+
+    static void serialize_dcdvr_records_(const std::vector<DvrPacket>& pkts,
+                                         std::vector<uint8_t>& out) {
+        size_t total = 8;
+        for (const auto& p : pkts) {
+            if (p.raw.size() <= 65535) total += 19 + p.raw.size();
+        }
+        out.clear();
+        out.reserve(total);
+        out.insert(out.end(), kMagic, kMagic + 8);
+        uint8_t hdr[19];
+        for (const auto& p : pkts) {
+            if (p.raw.size() > 65535) continue;
+            write_i64_le_(hdr + 0, p.ts_us);
+            hdr[8] = p.pkt_type;
+            write_i64_le_(hdr + 9, p.sender_uid);
+            const uint16_t len = static_cast<uint16_t>(p.raw.size());
+            hdr[17] = static_cast<uint8_t>(len & 0xFF);
+            hdr[18] = static_cast<uint8_t>((len >> 8) & 0xFF);
+            out.insert(out.end(), hdr, hdr + sizeof(hdr));
+            out.insert(out.end(), p.raw.begin(), p.raw.end());
+        }
+    }
+
+    static void parse_dcdvr_buffer_(const std::vector<uint8_t>& buf,
+                                    std::vector<DvrPacket>& dst,
+                                    const std::unordered_set<int64_t>* skip_uids) {
+        if (buf.size() < 8 || std::memcmp(buf.data(), kMagic, 8) != 0) return;
+        size_t pos = 8;
+        while (pos + 19 <= buf.size()) {
+            const uint8_t* hdr = buf.data() + pos;
+            pos += 19;
+            const int64_t ts_us = read_i64_le_(hdr + 0);
+            const uint8_t pkt_type = hdr[8];
+            const int64_t sender_uid = read_i64_le_(hdr + 9);
+            const uint16_t len = read_u16_le_(hdr + 17);
+            if (len > kMaxDatagramBytes || pos + len > buf.size()) break;
+            if (!skip_uids || skip_uids->count(sender_uid) == 0) {
+                DvrPacket p;
+                p.ts_us = ts_us;
+                p.pkt_type = pkt_type;
+                p.sender_uid = sender_uid;
+                p.raw.assign(buf.data() + pos, buf.data() + pos + len);
+                p.is_keyframe = is_video_keyframe_record_(pkt_type, p.raw);
+                dst.push_back(std::move(p));
+            }
+            pos += len;
+        }
+    }
+
+    static void read_dcdvr_file_(const std::string& path,
+                                 std::vector<DvrPacket>& dst,
+                                 const std::unordered_set<int64_t>* skip_uids) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return;
+        char magic[8];
+        if (!in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) return;
+        uint8_t hdr[19];
+        while (in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+            DvrPacket p;
+            p.ts_us = read_i64_le_(hdr + 0);
+            p.pkt_type = hdr[8];
+            p.sender_uid = read_i64_le_(hdr + 9);
+            const uint16_t len = read_u16_le_(hdr + 17);
+            if (len > kMaxDatagramBytes) break;
+            p.raw.resize(len);
+            if (!in.read(reinterpret_cast<char*>(p.raw.data()), len)) break;
+            if (skip_uids && skip_uids->count(p.sender_uid) > 0) continue;
+            p.is_keyframe = is_video_keyframe_record_(p.pkt_type, p.raw);
+            dst.push_back(std::move(p));
+        }
     }
 
     std::string make_stream_dir_(const std::string& channel_id, int64_t streamer_uid) const {
@@ -752,18 +1098,119 @@ private:
     }
 
     void append_stream_packet_locked_(StreamRing& sr, DvrPacket pkt) {
-        if (cfg_.dvr_mode == 1) {
-            const int64_t bytes = static_cast<int64_t>(pkt.raw.size() + sizeof(DvrPacket));
-            sr.ram_bytes += bytes;
-            total_ram_bytes_ += bytes;
-            sr.ram_packets.push_back(std::move(pkt));
-        } else if (cfg_.dvr_mode == 2) {
-            if (sr.active_seg_buf.empty()) sr.active_seg_start_us = pkt.ts_us;
-            const int64_t ts = pkt.ts_us;
-            sr.active_seg_buf.push_back(std::move(pkt));
-            if (ts - sr.active_seg_start_us >= kSegmentDurationUs) {
-                flush_stream_segment_locked_(sr);
+        const bool is_video = (pkt.pkt_type == static_cast<uint8_t>(UdpPacketType::VIDEO) ||
+                               pkt.pkt_type == static_cast<uint8_t>(UdpPacketType::VIDEO_SEALED));
+        uint32_t frame_id = 0;
+        uint16_t packet_index = 0;
+        bool has_video_hdr = false;
+        if (is_video && pkt.raw.size() >= 45) {
+            frame_id = read_u32_le_(pkt.raw.data() + 33);
+            packet_index = read_u16_le_(pkt.raw.data() + 37);
+            has_video_hdr = true;
+        }
+
+        // Seal BEFORE appending on clean IDR or frame boundary so IDR keyframes
+        // start at byte 0 of their segment and single-frame fragments stay together.
+        if (!sr.active_seg_buf.empty()) {
+            const int64_t elapsed = pkt.ts_us - sr.active_seg_start_us;
+            if (has_video_hdr && pkt.is_keyframe && packet_index == 0 && elapsed >= kIdrSealMinUs) {
+                seal_stream_segment_locked_(sr);
+            } else if (has_video_hdr && elapsed >= kSegmentDurationUs &&
+                       (!sr.active_has_video_frame || frame_id != sr.active_last_video_frame_id)) {
+                seal_stream_segment_locked_(sr);
+            } else if (!is_video && elapsed >= kSegmentDurationUs + 500'000LL) {
+                // Static/paused video fallback so audio-only spans still seal.
+                seal_stream_segment_locked_(sr);
             }
+        }
+
+        if (sr.active_seg_buf.empty()) {
+            sr.active_seg_start_us = pkt.ts_us;
+            sr.active_has_video_frame = false;
+            sr.active_last_video_frame_id = 0;
+            sr.active_has_keyframe = false;
+            sr.active_first_keyframe_us = 0;
+            sr.active_min_epoch = UINT32_MAX;
+            sr.active_max_epoch = 0;
+        }
+
+        if (has_video_hdr) {
+            sr.active_has_video_frame = true;
+            sr.active_last_video_frame_id = frame_id;
+            if (pkt.is_keyframe && !sr.active_has_keyframe) {
+                sr.active_has_keyframe = true;
+                sr.active_first_keyframe_us = pkt.ts_us;
+            }
+        }
+        const uint32_t ep = extract_plaintext_epoch_(pkt.pkt_type, pkt.raw);
+        if (ep > 0) {
+            if (ep < sr.active_min_epoch) sr.active_min_epoch = ep;
+            if (ep > sr.active_max_epoch) sr.active_max_epoch = ep;
+        }
+
+        const int64_t ram_b = static_cast<int64_t>(pkt.raw.size() + sizeof(DvrPacket));
+        sr.active_ram_bytes += ram_b;
+        sr.ram_bytes += ram_b;
+        total_ram_bytes_ += ram_b;
+        sr.active_wire_payload_bytes += static_cast<int64_t>(19 + pkt.raw.size());
+        sr.active_seg_buf.push_back(std::move(pkt));
+    }
+
+    void seal_stream_segment_locked_(StreamRing& sr) {
+        if (sr.active_seg_buf.empty()) return;
+
+        auto seg = std::make_shared<DvrSegment>();
+        seg->seq = sr.active_seg_seq++;
+        seg->start_us = sr.active_seg_buf.front().ts_us;
+        seg->end_us = sr.active_seg_buf.back().ts_us;
+        seg->has_keyframe = sr.active_has_keyframe;
+        seg->first_keyframe_us = sr.active_first_keyframe_us;
+        seg->min_epoch = sr.active_min_epoch == UINT32_MAX ? 0 : sr.active_min_epoch;
+        seg->max_epoch = sr.active_max_epoch;
+        seg->sealed = true;
+
+        std::vector<uint8_t> serialized;
+        serialize_dcdvr_records_(sr.active_seg_buf, serialized);
+
+        // Release active buffer accounting before committing sealed segment.
+        sr.ram_bytes -= sr.active_ram_bytes;
+        total_ram_bytes_ -= sr.active_ram_bytes;
+        sr.active_ram_bytes = 0;
+        sr.active_wire_payload_bytes = 0;
+        sr.active_seg_buf.clear();
+        sr.active_has_video_frame = false;
+        sr.active_has_keyframe = false;
+        sr.active_first_keyframe_us = 0;
+        sr.active_min_epoch = UINT32_MAX;
+        sr.active_max_epoch = 0;
+
+        if (cfg_.dvr_mode == 2 && !temp_root_.empty()) {
+            if (sr.disk_dir.empty()) {
+                sr.disk_dir = make_stream_dir_(sr.channel_id, sr.streamer_uid);
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(sr.disk_dir, ec);
+            const std::string path = (std::filesystem::path(sr.disk_dir) /
+                                      ("seg_" + std::to_string(seg->seq) + ".dcdvr")).string();
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(reinterpret_cast<const char*>(serialized.data()),
+                          static_cast<std::streamsize>(serialized.size()));
+                out.flush();
+                if (out.good()) {
+                    seg->disk_path = path;
+                    seg->size_bytes = static_cast<int64_t>(serialized.size());
+                    sr.disk_bytes += seg->size_bytes;
+                    total_disk_bytes_ += seg->size_bytes;
+                    sr.sealed_segments.push_back(std::move(seg));
+                }
+            }
+        } else {
+            seg->size_bytes = static_cast<int64_t>(serialized.size());
+            seg->wire_bytes = std::move(serialized);
+            sr.ram_bytes += seg->size_bytes;
+            total_ram_bytes_ += seg->size_bytes;
+            sr.sealed_segments.push_back(std::move(seg));
         }
     }
 
@@ -783,9 +1230,9 @@ private:
         }
     }
 
-    static bool write_segment_file_(const std::string& path,
-                                    const std::vector<DvrPacket>& pkts,
-                                    int64_t& out_size) {
+    static bool write_voice_segment_file_(const std::string& path,
+                                          const std::vector<DvrPacket>& pkts,
+                                          int64_t& out_size) {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         int64_t total = 0;
@@ -809,9 +1256,9 @@ private:
         return true;
     }
 
-    static void read_segment_file_(const std::string& path,
-                                   std::vector<DvrPacket>& dst,
-                                   const std::unordered_set<int64_t>* skip_uids) {
+    static void read_voice_segment_file_(const std::string& path,
+                                         std::vector<DvrPacket>& dst,
+                                         const std::unordered_set<int64_t>* skip_uids) {
         std::ifstream in(path, std::ios::binary);
         if (!in) return;
         uint8_t hdr[20];
@@ -821,34 +1268,13 @@ private:
             p.pkt_type = hdr[8];
             p.sender_uid = read_i64_le_(hdr + 9);
             p.is_keyframe = (hdr[17] != 0);
-            const uint16_t len = static_cast<uint16_t>(hdr[18]) |
-                                 (static_cast<uint16_t>(hdr[19]) << 8);
+            const uint16_t len = read_u16_le_(hdr + 18);
             if (len > kMaxDatagramBytes) break;
             p.raw.resize(len);
             if (!in.read(reinterpret_cast<char*>(p.raw.data()), len)) break;
             if (skip_uids && skip_uids->count(p.sender_uid) > 0) continue;
             dst.push_back(std::move(p));
         }
-    }
-
-    void flush_stream_segment_locked_(StreamRing& sr) {
-        if (sr.active_seg_buf.empty() || sr.disk_dir.empty()) return;
-        std::error_code ec;
-        std::filesystem::create_directories(sr.disk_dir, ec);
-        const std::string path = (std::filesystem::path(sr.disk_dir) /
-                                  ("seg_" + std::to_string(sr.next_seg_seq++) + ".bin")).string();
-        int64_t sz = 0;
-        if (write_segment_file_(path, sr.active_seg_buf, sz)) {
-            DiskSegment seg;
-            seg.path = path;
-            seg.start_us = sr.active_seg_buf.front().ts_us;
-            seg.end_us = sr.active_seg_buf.back().ts_us;
-            seg.size_bytes = sz;
-            sr.disk_bytes += sz;
-            total_disk_bytes_ += sz;
-            sr.segments.push_back(std::move(seg));
-        }
-        sr.active_seg_buf.clear();
     }
 
     void flush_voice_segment_locked_(VoiceRing& vr) {
@@ -858,7 +1284,7 @@ private:
         const std::string path = (std::filesystem::path(vr.disk_dir) /
                                   ("seg_" + std::to_string(vr.next_seg_seq++) + ".bin")).string();
         int64_t sz = 0;
-        if (write_segment_file_(path, vr.active_seg_buf, sz)) {
+        if (write_voice_segment_file_(path, vr.active_seg_buf, sz)) {
             DiskSegment seg;
             seg.path = path;
             seg.start_us = vr.active_seg_buf.front().ts_us;
@@ -869,6 +1295,21 @@ private:
             vr.segments.push_back(std::move(seg));
         }
         vr.active_seg_buf.clear();
+    }
+
+    void drop_front_sealed_segment_locked_(StreamRing& sr) {
+        if (sr.sealed_segments.empty()) return;
+        const auto& seg = sr.sealed_segments.front();
+        if (seg->is_disk()) {
+            std::error_code ec;
+            std::filesystem::remove(seg->disk_path, ec);
+            sr.disk_bytes -= seg->size_bytes;
+            total_disk_bytes_ -= seg->size_bytes;
+        } else {
+            sr.ram_bytes -= seg->size_bytes;
+            total_ram_bytes_ -= seg->size_bytes;
+        }
+        sr.sealed_segments.pop_front();
     }
 
     void prune_all_locked_(int64_t now_us) {
@@ -884,17 +1325,12 @@ private:
                 sr.ann_bytes -= b;
                 sr.ann_packets.pop_front();
             }
+            while (!sr.sealed_segments.empty() && sr.sealed_segments.front()->end_us < cutoff_us) {
+                drop_front_sealed_segment_locked_(sr);
+            }
         }
 
         if (cfg_.dvr_mode == 1) {
-            for (auto& [_, sr] : streams_) {
-                while (!sr.ram_packets.empty() && sr.ram_packets.front().ts_us < cutoff_us) {
-                    const int64_t b = static_cast<int64_t>(sr.ram_packets.front().raw.size() + sizeof(DvrPacket));
-                    sr.ram_bytes -= b;
-                    total_ram_bytes_ -= b;
-                    sr.ram_packets.pop_front();
-                }
-            }
             for (auto& [_, vr] : voice_rings_) {
                 while (!vr.ram_packets.empty() && vr.ram_packets.front().ts_us < cutoff_us) {
                     const int64_t b = static_cast<int64_t>(vr.ram_packets.front().raw.size() + sizeof(DvrPacket));
@@ -903,36 +1339,20 @@ private:
                     vr.ram_packets.pop_front();
                 }
             }
-            // Enforce global RAM cap by trimming oldest packets from the largest stream ring.
+            // Enforce global RAM cap by evicting oldest sealed segment from the largest stream ring.
             while (total_ram_bytes_ > cap_bytes && !streams_.empty()) {
                 StreamRing* largest = nullptr;
                 for (auto& [_, sr] : streams_) {
-                    if (!sr.ram_packets.empty() && (!largest || sr.ram_bytes > largest->ram_bytes)) {
+                    if (!sr.sealed_segments.empty() &&
+                        (!largest || sr.ram_bytes > largest->ram_bytes)) {
                         largest = &sr;
                     }
                 }
                 if (!largest) break;
-                // Drop a chunk of packets (up to 64 or until next keyframe) so eviction is O(1) amortized.
-                int dropped = 0;
-                while (!largest->ram_packets.empty() && dropped < 64) {
-                    if (dropped > 0 && largest->ram_packets.front().is_keyframe) break;
-                    const int64_t b = static_cast<int64_t>(largest->ram_packets.front().raw.size() + sizeof(DvrPacket));
-                    largest->ram_bytes -= b;
-                    total_ram_bytes_ -= b;
-                    largest->ram_packets.pop_front();
-                    ++dropped;
-                }
+                drop_front_sealed_segment_locked_(*largest);
             }
         } else if (cfg_.dvr_mode == 2) {
             std::error_code ec;
-            for (auto& [_, sr] : streams_) {
-                while (!sr.segments.empty() && sr.segments.front().end_us < cutoff_us) {
-                    std::filesystem::remove(sr.segments.front().path, ec);
-                    sr.disk_bytes -= sr.segments.front().size_bytes;
-                    total_disk_bytes_ -= sr.segments.front().size_bytes;
-                    sr.segments.pop_front();
-                }
-            }
             for (auto& [_, vr] : voice_rings_) {
                 while (!vr.segments.empty() && vr.segments.front().end_us < cutoff_us) {
                     std::filesystem::remove(vr.segments.front().path, ec);
@@ -944,15 +1364,13 @@ private:
             while (total_disk_bytes_ > cap_bytes && !streams_.empty()) {
                 StreamRing* largest = nullptr;
                 for (auto& [_, sr] : streams_) {
-                    if (!sr.segments.empty() && (!largest || sr.disk_bytes > largest->disk_bytes)) {
+                    if (!sr.sealed_segments.empty() &&
+                        (!largest || sr.disk_bytes > largest->disk_bytes)) {
                         largest = &sr;
                     }
                 }
                 if (!largest) break;
-                std::filesystem::remove(largest->segments.front().path, ec);
-                largest->disk_bytes -= largest->segments.front().size_bytes;
-                total_disk_bytes_ -= largest->segments.front().size_bytes;
-                largest->segments.pop_front();
+                drop_front_sealed_segment_locked_(*largest);
             }
         }
     }
@@ -984,9 +1402,9 @@ private:
         std::unordered_set<int64_t> skip{uid};
         for (auto& seg : vr.segments) {
             std::vector<DvrPacket> kept;
-            read_segment_file_(seg.path, kept, &skip);
+            read_voice_segment_file_(seg.path, kept, &skip);
             int64_t new_sz = 0;
-            if (write_segment_file_(seg.path, kept, new_sz)) {
+            if (write_voice_segment_file_(seg.path, kept, new_sz)) {
                 total_disk_bytes_ += (new_sz - seg.size_bytes);
                 vr.disk_bytes += (new_sz - seg.size_bytes);
                 seg.size_bytes = new_sz;

@@ -73,12 +73,36 @@ pub fn chroma_444_opts(encoder_name: &str) -> &'static [(&'static str, &'static 
 /// that path.
 pub const STREAM_KEYFRAME_SECS: u32 = 10;
 
+/// Periodic keyframe interval for high-FPS clippable / Live Rewind streams
+/// (including `Crisp 4:4:4` at ≥30 fps). Bounds worst-case exact-seek
+/// decode-and-skip to 4 s (~240 frames @ 60 fps, ~150–300 ms on GPU) while
+/// aligning cleanly with the community server's 2 s DVR segments.
+pub const CLIPPABLE_KEYFRAME_SECS: u32 = 4;
+
 /// A `detail` stream's keyframe interval. Every keyframe briefly softens a
 /// still slide (it has to fit the rate-control buffer, while the frames
 /// before it had refined the picture), and the usual 2 to 4 s made that a
 /// pulse. A viewer joining or losing packets asks for a keyframe anyway;
 /// this is only the safety net.
 pub const DETAIL_KEYFRAME_SECS: u32 = 60;
+
+/// Resolve the periodic IDR keyframe interval in seconds for a screen share.
+///
+/// - `detail` (5 fps): always 60 s (at 5 fps that is at most 300 frames, fast to seek,
+///   and prevents periodic softening on static slides/text).
+/// - `!detail && clippable_gop` (including `Crisp 4:4:4` ≥30 fps): 4 s for snappy Live Rewind.
+/// - `!detail && !clippable_gop`: 60 s for `chroma_444`, 10 s otherwise.
+pub const fn stream_keyframe_secs(detail: bool, chroma_444: bool, clippable_gop: bool) -> u32 {
+    if detail {
+        DETAIL_KEYFRAME_SECS
+    } else if clippable_gop {
+        CLIPPABLE_KEYFRAME_SECS
+    } else if chroma_444 {
+        DETAIL_KEYFRAME_SECS
+    } else {
+        STREAM_KEYFRAME_SECS
+    }
+}
 
 /// What every NVENC stream is opened with, whatever the codec and the OS
 /// (libavcodec/nvenc.c and nvenc_{h264,hevc,av1}.c, FFmpeg 8.0 / 8.1; each
@@ -834,7 +858,17 @@ mod tests {
     #[test]
     fn periodic_keyframes_are_the_safety_net() {
         assert_eq!(STREAM_KEYFRAME_SECS, 10);
+        assert_eq!(CLIPPABLE_KEYFRAME_SECS, 4);
         assert!(DETAIL_KEYFRAME_SECS >= STREAM_KEYFRAME_SECS);
+        // 5 fps Detail always keeps 60 s GOP even when clippable.
+        assert_eq!(stream_keyframe_secs(true, false, true), DETAIL_KEYFRAME_SECS);
+        assert_eq!(stream_keyframe_secs(true, true, true), DETAIL_KEYFRAME_SECS);
+        // High-FPS clippable streams (including 4:4:4) use 4 s GOP for Live Rewind.
+        assert_eq!(stream_keyframe_secs(false, false, true), CLIPPABLE_KEYFRAME_SECS);
+        assert_eq!(stream_keyframe_secs(false, true, true), CLIPPABLE_KEYFRAME_SECS);
+        // Non-clippable streams keep existing 10 s / 60 s cadence.
+        assert_eq!(stream_keyframe_secs(false, false, false), STREAM_KEYFRAME_SECS);
+        assert_eq!(stream_keyframe_secs(false, true, false), DETAIL_KEYFRAME_SECS);
     }
 
     #[test]

@@ -102,6 +102,8 @@ pub struct EncoderThreadConfig {
     pub detail: bool,
     /// Unsubsampled 4:4:4 chroma mode (HEVC Range Extensions).
     pub chroma_444: bool,
+    /// Use shorter periodic IDR cadence (4 s) for server DVR / Live Rewind.
+    pub clippable_gop: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
     /// every frame.
     pub local_username: Arc<str>,
@@ -155,6 +157,7 @@ impl EncoderThread {
             cfg.bitrate_kbps.get(),
             cfg.detail,
             cfg.chroma_444,
+            cfg.clippable_gop,
         )?;
         // One flag for the stream's whole life: the loop forwards it to
         // whichever encoder is open (a fallthrough replaces the encoder).
@@ -471,7 +474,7 @@ fn run_encode_loop(
             } else {
                 super::encoder_probe::note_failed(current.0, current.1, &why);
             }
-            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail, false) {
+            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail, false, cfg.clippable_gop) {
                 Ok(software) => {
                     log::warn!(
                         "[encoder] {encoder_name} failed before its first packet ({why}); continuing with {SOFTWARE_ENCODER}"
@@ -569,7 +572,7 @@ fn run_encode_loop(
                                 bitrate_ctrl.configured_kbps(),
                             )
                         {
-                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, reopen_target, cfg.detail, cfg.chroma_444) {
+                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, reopen_target, cfg.detail, cfg.chroma_444, cfg.clippable_gop) {
                                 Ok(reopened) => {
                                     *encoder = reopened;
                                     encoder_keyframe = encoder.force_keyframe_handle();

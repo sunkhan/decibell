@@ -125,6 +125,7 @@ impl Encoder {
         bitrate_kbps: u32,
         detail: bool,
         chroma_444: bool,
+        clippable_gop: bool,
     ) -> Result<Self, String> {
         let is_qsv = encoder_name.ends_with("_qsv");
         if !(encoder_name.contains("nvenc") || encoder_name.contains("_amf") || is_qsv) {
@@ -314,15 +315,10 @@ impl Encoder {
             .video()
             .map_err(|e| format!("encoder().video(): {e:?}"))?;
 
-        // GOP: a periodic keyframe every STREAM_KEYFRAME_SECS (it was 4 s;
-        // the constant says why) plus on-demand via force_keyframe (a
-        // `detail` or 4:4:4 stream: once a minute, see DETAIL_KEYFRAME_SECS).
+        // GOP: periodic keyframe cadence (4 s for high-FPS clippable streams,
+        // 60 s for 5 fps detail or non-clippable 4:4:4, 10 s otherwise).
         let gop = fps
-            * if detail || chroma_444 {
-                super::bitrate_preset::DETAIL_KEYFRAME_SECS
-            } else {
-                super::bitrate_preset::STREAM_KEYFRAME_SECS
-            };
+            * super::bitrate_preset::stream_keyframe_secs(detail, chroma_444, clippable_gop);
         context.set_width(width);
         context.set_height(height);
         context.set_frame_rate(Some(ff::Rational::new(fps as i32, 1)));
@@ -717,16 +713,9 @@ pub struct SoftwarePath {
 unsafe impl Send for SoftwarePath {}
 
 impl SoftwarePath {
-    pub fn open(gpu: &GpuDevice, width: u32, height: u32, fps: u32, bitrate_kbps: u32, detail: bool) -> Result<Self, String> {
+    pub fn open(gpu: &GpuDevice, width: u32, height: u32, fps: u32, bitrate_kbps: u32, detail: bool, clippable_gop: bool) -> Result<Self, String> {
         let fps = fps.max(1);
-        // The GOP of the hardware path: STREAM_KEYFRAME_SECS, or a minute
-        // for a `detail` stream.
-        let gop = fps
-            * if detail {
-                super::bitrate_preset::DETAIL_KEYFRAME_SECS
-            } else {
-                super::bitrate_preset::STREAM_KEYFRAME_SECS
-            };
+        let gop = fps * super::bitrate_preset::stream_keyframe_secs(detail, false, clippable_gop);
         let encoder = SoftwareEncoder::open(width, height, fps, bitrate_kbps, gop, detail)?;
         let readback = Nv12Readback::new(gpu, width, height, fps)?;
         Ok(Self { encoder, readback, force_keyframe: Arc::new(AtomicBool::new(false)) })
@@ -814,14 +803,15 @@ impl StreamEncoder {
         bitrate_kbps: u32,
         detail: bool,
         chroma_444: bool,
+        clippable_gop: bool,
     ) -> Result<Self, String> {
         if encoder_name == SOFTWARE_ENCODER {
             if chroma_444 {
                 return Err("software SVT-AV1 encoder does not support 4:4:4 chroma".into());
             }
-            SoftwarePath::open(gpu, width, height, fps, bitrate_kbps, detail).map(StreamEncoder::Software)
+            SoftwarePath::open(gpu, width, height, fps, bitrate_kbps, detail, clippable_gop).map(StreamEncoder::Software)
         } else {
-            Encoder::open(gpu, encoder_name, width, height, fps, bitrate_kbps, detail, chroma_444).map(StreamEncoder::Hardware)
+            Encoder::open(gpu, encoder_name, width, height, fps, bitrate_kbps, detail, chroma_444, clippable_gop).map(StreamEncoder::Hardware)
         }
     }
 
@@ -940,7 +930,7 @@ mod tests {
             return Ok(None);
         };
         let gpu = GpuDevice::create_for_vendor(vendor_id)?;
-        let mut encoder = match StreamEncoder::open(&gpu, name, W, H, FPS, KBPS, false, false) {
+        let mut encoder = match StreamEncoder::open(&gpu, name, W, H, FPS, KBPS, false, false, false) {
             Ok(e) => e,
             Err(e) => {
                 println!("{label} {name}: cannot run here: {e}");
@@ -1057,7 +1047,7 @@ mod tests {
         };
         let vendor_id = entry.candidate.adapter.map_or(0, |i| probed.adapters[i].vendor_id);
         let gpu = GpuDevice::create_for_vendor(vendor_id).expect("create D3D11 device");
-        let mut encoder = StreamEncoder::open(&gpu, &entry.encoder_name, W, H, FPS, KBPS, true, true)
+        let mut encoder = StreamEncoder::open(&gpu, &entry.encoder_name, W, H, FPS, KBPS, true, true, false)
             .expect("open 4:4:4 hardware HEVC encoder");
         let screen = Screen::new(W, H, 3);
         let mut pixels = vec![0u8; screen.frame_bytes()];

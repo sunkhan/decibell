@@ -25,6 +25,9 @@ use crate::state::VoiceUi;
 pub struct Players {
     /// The loaded stream and the viewer that keeps its decoder alive across views.
     pip: Option<(Uid, Viewer)>,
+    /// Streamer whose live decoder is temporarily suspended while the viewer is
+    /// actively rewound (keeps at most 1 hardware decoder open at a time).
+    rewind_suspended: Option<Uid>,
     /// Owners live anywhere at the last look (to remove the ones that ended from the hub).
     live: HashSet<Uid>,
     fullscreen: bool,
@@ -64,7 +67,7 @@ impl Players {
                 cx.observe(&model.settings, |this, _, cx| this.follow(cx)),
                 cx.observe(&ui, |this, _, cx| this.follow(cx)),
             ];
-            Players { pip: None, live: HashSet::new(), fullscreen: false, _subscriptions: subscriptions }
+            Players { pip: None, rewind_suspended: None, live: HashSet::new(), fullscreen: false, _subscriptions: subscriptions }
         });
         cx.set_global(Handle(entity));
     }
@@ -72,6 +75,19 @@ impl Players {
     /// The loaded stream (`pipStream`), if its viewer is held.
     pub fn loaded(cx: &App) -> Option<Uid> {
         cx.try_global::<Handle>().and_then(|h| h.0.read(cx).pip.as_ref().map(|(uid, _)| *uid))
+    }
+
+    /// Pause (or resume) the live keeper `Viewer` for `uid` while `FocusView` is actively
+    /// displaying a Live Rewind session, ensuring only 1 hardware decoder runs at a time.
+    pub fn set_rewind_suspended(uid: Option<Uid>, cx: &mut App) {
+        if let Some(h) = cx.try_global::<Handle>().map(|h| h.0.clone()) {
+            h.update(cx, |this, cx| {
+                if this.rewind_suspended != uid {
+                    this.rewind_suspended = uid;
+                    this.follow(cx);
+                }
+            });
+        }
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
@@ -115,7 +131,9 @@ impl Players {
         let dm_shows_stream = call_peer.is_some() && view == ActiveView::Dm && dm_peer == call_peer;
         let away_from_stream = view != ActiveView::Voice && !dm_shows_stream;
         let mini_dismissed = VoiceUi::global(cx).update(cx, |u, cx| u.sync_mini_dismiss(next, away_from_stream, cx));
-        let keep_uid = next.filter(|_| !away_from_stream || (mini_enabled && !mini_dismissed));
+        let keep_uid = next.filter(|&u| {
+            Some(u) != self.rewind_suspended && (!away_from_stream || (mini_enabled && !mini_dismissed))
+        });
         match keep_uid {
             Some(uid) if self.pip.as_ref().map(|(u, _)| *u) != Some(uid) => {
                 // The new viewer first, then the old one goes. It is never drawn itself (the

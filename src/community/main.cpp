@@ -10561,6 +10561,11 @@ int main() {
             [&manager](const chatproj::DbClip& clip) {
                 manager.broadcast_clip_gallery_upsert(clip);
             });
+        attachment_server.set_clip_dvr(manager.clip_dvr());
+        attachment_server.set_voice_channel_lookup(
+            [&manager](int64_t uid) {
+                return manager.voice_channel_of(uid);
+            });
         std::cout << "Decibell Community Server running on port 8082...\n";
         std::cout << "[Community] Owner uid: " << db.owner_uid()
                   << " | Members: " << manager.member_count() << "\n";

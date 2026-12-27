@@ -33,6 +33,7 @@
 
 pub mod clips;
 pub mod crypto;
+pub mod dvr;
 mod error;
 pub mod fetch;
 mod http;

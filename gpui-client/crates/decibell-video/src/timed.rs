@@ -114,6 +114,15 @@ impl Stream {
         *self.shared.timing.write() = timing;
     }
 
+    /// Like [`Self::set_timing`], but keeps low-delay (no B-frame reordering) and live-stream
+    /// 4:4:4 HEVC hardware-decode detection active. Used by Live Stream Rewind where every
+    /// Decibell stream is encoded with `max_b_frames = 0` and single-IDR drag previews must
+    /// output a picture immediately.
+    pub fn set_timing_low_delay(&self, timing: Option<Arc<dyn Timing>>) {
+        self.shared.target.set_reorder(false);
+        *self.shared.timing.write() = timing;
+    }
+
     /// Packets waiting for the decoder thread.
     pub fn queued(&self) -> usize {
         self.shared.queue.len()

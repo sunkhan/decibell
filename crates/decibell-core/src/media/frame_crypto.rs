@@ -670,6 +670,16 @@ pub fn snapshot_clip_epochs() -> Vec<(u32, [u8; 32])> {
     arch.entries.iter().map(|(e, s, _)| (*e, **s)).collect()
 }
 
+/// Oldest `(epoch, recorded_at)` currently retained in the rolling MLS archive.
+/// Used by Live Stream Rewind to pass `min_epoch` to `/dvr/meta` and bound the
+/// scrub bar to the decryptable time range for late joiners.
+pub fn earliest_clip_epoch() -> Option<(u32, Instant)> {
+    let now = Instant::now();
+    let mut arch = clip_epoch_archive().lock().unwrap_or_else(|e| e.into_inner());
+    arch.prune(now);
+    arch.entries.front().map(|(e, _, ts)| (*e, *ts))
+}
+
 /// Derive a single `(sender, kind)` 32-byte AES-256-GCM key from an MLS epoch exporter.
 pub fn derive_sender_kind_key(exporter: &[u8; 32], sender: &str, kind: Kind) -> Zeroizing<[u8; 32]> {
     let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, exporter);

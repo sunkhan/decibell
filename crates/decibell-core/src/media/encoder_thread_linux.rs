@@ -162,6 +162,8 @@ pub struct LinuxEncoderThreadConfig {
     pub detail: bool,
     /// Unsubsampled 4:4:4 chroma mode (HEVC Range Extensions).
     pub chroma_444: bool,
+    /// Use shorter periodic IDR cadence (4 s) for server DVR / Live Rewind.
+    pub clippable_gop: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
     /// every frame.
     pub local_username: Arc<str>,
@@ -181,11 +183,11 @@ impl LinuxEncoderThread {
             height: cfg.height,
             fps: cfg.fps,
             bitrate_kbps: cfg.bitrate_kbps.get(),
-            keyframe_interval_secs: if cfg.detail || cfg.chroma_444 {
-                super::bitrate_preset::DETAIL_KEYFRAME_SECS
-            } else {
-                KEYFRAME_INTERVAL_SECS
-            },
+            keyframe_interval_secs: super::bitrate_preset::stream_keyframe_secs(
+                cfg.detail,
+                cfg.chroma_444,
+                cfg.clippable_gop,
+            ),
             detail: cfg.detail,
             chroma_444: cfg.chroma_444,
             source_size: (0, 0),
@@ -991,6 +993,8 @@ mod tests {
             bitrate_kbps: PictureKbps::exactly(500),
             adaptive_bitrate: true,
             detail: false,
+            chroma_444: false,
+            clippable_gop: false,
             local_username: Arc::from("7"),
             video_sender: sender,
             thumbnail_tx,
@@ -1120,6 +1124,8 @@ mod tests {
             bitrate_kbps: PictureKbps::exactly(500),
             adaptive_bitrate: true,
             detail: false,
+            chroma_444: false,
+            clippable_gop: false,
             local_username: Arc::from("7"),
             video_sender: Arc::new(VideoSender::new(
                 Arc::new(crate::media::media_socket::MediaSocket::plain(sock, "7")),
@@ -1190,6 +1196,8 @@ mod tests {
             bitrate_kbps: PictureKbps::exactly(1500),
             adaptive_bitrate: true,
             detail: false,
+            chroma_444: false,
+            clippable_gop: false,
             local_username: Arc::from("7"),
             video_sender: sender,
             thumbnail_tx,

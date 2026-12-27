@@ -1560,6 +1560,12 @@ fn launch_screen_share(
     let (initial, enforced) = st.start_codecs(first_probed);
     let (width, height) = st.resolution.request_size();
     let audio_apps = model.live.voice.own_stream.read(cx).effective_audio_apps(&st.audio_apps);
+    let clippable_gop = st.allow_clipping
+        && key.as_ref().is_some_and(|k| {
+            model
+                .community(k.0, cx)
+                .is_some_and(|c| c.clips.read(cx).config.dvr_mode != 0)
+        });
     let args = api::streaming::StartScreenShareArgs {
         server_id: key.as_ref().map(|k| k.0.wire()),
         channel_id: key.as_ref().map(|k| k.1.to_string()),
@@ -1585,6 +1591,7 @@ fn launch_screen_share(
         blocked_annotators: Some(model.settings.read(cx).get().annotation_blocked_uids.clone()),
         auto_bitrate: Some(st.auto_bitrate),
         allow_clipping: Some(st.allow_clipping),
+        clippable_gop: Some(clippable_gop),
         source_app: model.live.voice.own_stream.read(cx).source_app.clone(),
     };
     let fps = st.fps;

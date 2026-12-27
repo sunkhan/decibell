@@ -17,6 +17,7 @@ namespace chatproj {
 class CommunityDb;
 class Authorizer;
 class ConnectionLimits;
+class ClipDvrManager;
 struct DbSoundboardSound;
 struct DbClip;
 }
@@ -59,6 +60,9 @@ public:
     void set_on_soundboard_uploaded(SoundboardUploadCallback cb) { on_soundboard_uploaded_ = std::move(cb); }
     using ClipPublishedCallback = std::function<void(const chatproj::DbClip&)>;
     void set_on_clip_published(ClipPublishedCallback cb) { on_clip_published_ = std::move(cb); }
+    void set_clip_dvr(chatproj::ClipDvrManager* dvr) { clip_dvr_ = dvr; }
+    using VoiceChannelLookup = std::function<std::string(int64_t)>;
+    void set_voice_channel_lookup(VoiceChannelLookup fn) { voice_channel_lookup_ = std::move(fn); }
     int64_t max_attachment_bytes() const { return max_attachment_bytes_; }
     const std::string& storage_root() const { return storage_root_; }
 
@@ -76,6 +80,8 @@ private:
     const chatproj::Authorizer* authz_ = nullptr;
     SoundboardUploadCallback on_soundboard_uploaded_;
     ClipPublishedCallback on_clip_published_;
+    chatproj::ClipDvrManager* clip_dvr_ = nullptr;
+    VoiceChannelLookup voice_channel_lookup_;
     std::string jwt_secret_;
     std::string storage_root_;
     int64_t max_attachment_bytes_;

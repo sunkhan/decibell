@@ -35,6 +35,8 @@ pub mod pane;
 pub mod people;
 pub mod players;
 pub mod plugin_overlay;
+pub mod rewind;
+pub mod rewind_bar;
 pub mod scrim;
 pub mod soundboard_popover;
 pub mod spatial;

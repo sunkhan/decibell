@@ -533,6 +533,13 @@ pub async fn set_stream_volume(args: SetStreamVolumeArgs) -> Result<(), CoreErro
     .await
 }
 
+/// Smoothly silence (or restore) live `STREAM_AUDIO` for one remote streamer
+/// while the viewer is actively rewound on that stream. Live voice chat and
+/// other streams continue uninterrupted.
+pub fn set_stream_audio_suppressed(streamer_uid: Option<i64>) {
+    crate::media::set_stream_audio_suppressed(streamer_uid);
+}
+
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct SetStreamStereoArgs {
     pub enabled: bool,

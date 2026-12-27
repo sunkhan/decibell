@@ -22,6 +22,11 @@ use crate::render::{CHANNELS, Renderer};
 /// across the change.
 pub type RendererCell = Arc<Mutex<Renderer>>;
 
+/// Wraps a fresh [`Renderer`] for `shared` in a [`RendererCell`] for [`AudioOutput::open`].
+pub fn renderer_cell(shared: Arc<crate::render::Shared>) -> RendererCell {
+    Arc::new(Mutex::new(Renderer::new(shared)))
+}
+
 /// A place sound can go.
 pub trait AudioOutput: Send + Sync + 'static {
     /// The sample rate a stream opened now would have.

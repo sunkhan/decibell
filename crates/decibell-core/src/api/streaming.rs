@@ -89,6 +89,9 @@ pub struct StartScreenShareArgs {
     /// Allow the community server to buffer this stream for server-side clipping.
     /// Defaults to true when absent.
     pub allow_clipping: Option<bool>,
+    /// Use shorter 4 s periodic IDR cadence for high-FPS streams when community
+    /// server DVR clipping / Live Rewind is active. Absent = false.
+    pub clippable_gop: Option<bool>,
     /// Captured window/game name when streaming a single window directly; None/empty for screenshares.
     pub source_app: Option<String>,
 }
@@ -342,6 +345,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     auto_bitrate,
                     detail,
                     chroma_444,
+                    args.clippable_gop.unwrap_or(false),
                     args.include_cursor.unwrap_or(true),
                 ) {
                     Ok(res) => res,
@@ -444,6 +448,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     auto_bitrate,
                     args.detail.unwrap_or(false),
                     chroma_444,
+                    args.clippable_gop.unwrap_or(false),
                     args.include_cursor.unwrap_or(true),
                     args.takeover_enabled.unwrap_or(false),
                 )

@@ -24,6 +24,7 @@
 
 #include "db.hpp"
 #include "authz.hpp"
+#include "clip_dvr.hpp"
 #include "rate_limit.hpp"
 #include "connection_limits.hpp"
 
@@ -393,6 +394,79 @@ InitRateLimiter& init_rate_limiter() {
     return l;
 }
 
+// Per-user rate limits & concurrency caps for Live Stream Rewind (/dvr/*).
+// Runs exclusively on the single Boost.Asio io_context thread.
+struct DvrRewindGuard {
+    static constexpr int kMaxInflightSegmentsPerUser = 2;
+
+    std::unordered_map<int64_t, chatproj::TokenBucket> meta_buckets;
+    std::unordered_map<int64_t, chatproj::TokenBucket> seg_buckets;
+    std::unordered_map<int64_t, int> inflight_segments;
+
+    bool take_meta(int64_t uid) {
+        prune_if_large(meta_buckets);
+        auto [it, _] = meta_buckets.try_emplace(uid, 8.0, 4.0);
+        return it->second.try_take();
+    }
+
+    bool take_segment(int64_t uid) {
+        prune_if_large(seg_buckets);
+        auto [it, _] = seg_buckets.try_emplace(uid, 24.0, 12.0);
+        return it->second.try_take();
+    }
+
+    bool try_acquire_inflight(int64_t uid) {
+        int& n = inflight_segments[uid];
+        if (n >= kMaxInflightSegmentsPerUser) return false;
+        ++n;
+        return true;
+    }
+
+    void release_inflight(int64_t uid) {
+        auto it = inflight_segments.find(uid);
+        if (it == inflight_segments.end()) return;
+        if (--it->second <= 0) inflight_segments.erase(it);
+    }
+
+private:
+    static void prune_if_large(std::unordered_map<int64_t, chatproj::TokenBucket>& m) {
+        if (m.size() <= 256) return;
+        for (auto it = m.begin(); it != m.end(); ) {
+            if (it->second.full()) it = m.erase(it);
+            else ++it;
+        }
+    }
+};
+
+struct DvrInflightSlot {
+    DvrRewindGuard* guard = nullptr;
+    int64_t uid = 0;
+
+    DvrInflightSlot() = default;
+    DvrInflightSlot(DvrRewindGuard* g, int64_t u) : guard(g), uid(u) {}
+    ~DvrInflightSlot() { release(); }
+    DvrInflightSlot(const DvrInflightSlot&) = delete;
+    DvrInflightSlot& operator=(const DvrInflightSlot&) = delete;
+    DvrInflightSlot(DvrInflightSlot&& o) noexcept : guard(o.guard), uid(o.uid) {
+        o.guard = nullptr; o.uid = 0;
+    }
+    DvrInflightSlot& operator=(DvrInflightSlot&& o) noexcept {
+        if (this != &o) { release(); guard = o.guard; uid = o.uid; o.guard = nullptr; o.uid = 0; }
+        return *this;
+    }
+    void release() {
+        if (guard && uid > 0) { guard->release_inflight(uid); }
+        guard = nullptr;
+        uid = 0;
+    }
+};
+
+// Shared guard instance per process (single io_context thread).
+DvrRewindGuard& dvr_rewind_guard() {
+    static DvrRewindGuard g;
+    return g;
+}
+
 class AttachmentConnection : public std::enable_shared_from_this<AttachmentConnection> {
 public:
     AttachmentConnection(tcp::socket socket,
@@ -401,6 +475,8 @@ public:
                          const chatproj::Authorizer* authz,
                          AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded,
                          AttachmentHttpServer::ClipPublishedCallback on_clip_published,
+                         chatproj::ClipDvrManager* clip_dvr,
+                         AttachmentHttpServer::VoiceChannelLookup voice_channel_lookup,
                          const std::string& jwt_secret,
                          const std::string& storage_root,
                          int64_t max_attachment_bytes,
@@ -414,6 +490,8 @@ public:
           authz_(authz),
           on_sb_uploaded_(std::move(on_sb_uploaded)),
           on_clip_published_(std::move(on_clip_published)),
+          clip_dvr_(clip_dvr),
+          voice_channel_lookup_(std::move(voice_channel_lookup)),
           jwt_secret_(jwt_secret),
           storage_root_(storage_root),
           max_attachment_bytes_(max_attachment_bytes) {}
@@ -456,6 +534,7 @@ private:
     // held the connection) closed it. Idempotent.
     void close_now() {
         if (patch_fp_ && *patch_fp_) { std::fclose(*patch_fp_); *patch_fp_ = nullptr; }
+        dvr_inflight_.release();
         ++deadline_gen_;   // a deadline completion already queued is stale now
         deadline_timer_.cancel();
         shutdown_timer_.cancel();
@@ -519,6 +598,12 @@ private:
         }
         if (req_.method == "POST" && req_.path == "/clips/publish/init") {
             return handle_clip_publish_init();
+        }
+        if (req_.method == "GET" && req_.path == "/dvr/meta") {
+            return handle_dvr_meta();
+        }
+        if (req_.method == "GET" && req_.path == "/dvr/segment") {
+            return handle_dvr_segment();
         }
         int64_t id = 0;
         std::string tail;
@@ -1550,6 +1635,209 @@ private:
         send_response("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n" + conn_header() + "\r\n");
     }
 
+    // ---- Live Stream Rewind DVR endpoints (GET /dvr/meta, GET /dvr/segment) ----
+    // Zero-knowledge, read-only access to StreamRing segments only (never VoiceRing).
+
+    bool authorize_dvr_request(std::string& channel_id_out, int64_t& streamer_uid_out) {
+        if (!clip_dvr_) { send_error(404, "Not Found"); return false; }
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return false; }
+
+        auto ch_it = req_.query.find("channel_id");
+        auto st_it = req_.query.find("streamer_uid");
+        if (ch_it == req_.query.end() || ch_it->second.empty() ||
+            st_it == req_.query.end() || st_it->second.empty()) {
+            send_error(400, "Bad Request");
+            return false;
+        }
+        channel_id_out = percent_decode(ch_it->second);
+        try {
+            streamer_uid_out = std::stoll(st_it->second);
+        } catch (...) {
+            send_error(400, "Bad Request");
+            return false;
+        }
+        if (channel_id_out.empty() || channel_id_out.size() > 128 || streamer_uid_out <= 0) {
+            send_error(400, "Bad Request");
+            return false;
+        }
+        if (voice_channel_lookup_) {
+            const std::string active_ch = voice_channel_lookup_(uid_);
+            if (active_ch.empty() || active_ch != channel_id_out) {
+                send_error(403, "Forbidden");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void handle_dvr_meta() {
+        std::string channel_id;
+        int64_t streamer_uid = 0;
+        if (!authorize_dvr_request(channel_id, streamer_uid)) return;
+
+        if (!dvr_rewind_guard().take_meta(uid_)) {
+            send_response(
+                "HTTP/1.1 429 Too Many Requests\r\n"
+                "Retry-After: 1\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 29\r\n" +
+                conn_header() + "\r\n"
+                "{\"error\":\"Too Many Requests\"}");
+            return;
+        }
+
+        uint32_t min_epoch = 0;
+        if (auto it = req_.query.find("min_epoch"); it != req_.query.end() && !it->second.empty()) {
+            try {
+                const unsigned long v = std::stoul(it->second);
+                min_epoch = static_cast<uint32_t>(v);
+            } catch (...) {
+                send_error(400, "Bad Request");
+                return;
+            }
+        }
+
+        const auto snap = clip_dvr_->get_rewind_meta(channel_id, streamer_uid, min_epoch);
+        if (!snap.ok) {
+            send_error(404, "Not Found");
+            return;
+        }
+
+        json segs = json::array();
+        for (const auto& m : snap.segments) {
+            segs.push_back({
+                {"seq", m.seq},
+                {"startUs", m.start_us},
+                {"endUs", m.end_us},
+                {"hasKeyframe", m.has_keyframe},
+                {"firstKeyframeUs", m.first_keyframe_us},
+                {"minEpoch", m.min_epoch},
+                {"maxEpoch", m.max_epoch},
+                {"bytes", m.size_bytes},
+                {"sealed", m.sealed},
+            });
+        }
+        json body = {
+            {"dvrMaxSecs", snap.dvr_max_secs},
+            {"serverNowUs", snap.server_now_us},
+            {"codec", snap.codec},
+            {"width", snap.width},
+            {"height", snap.height},
+            {"activeSeq", snap.active_seq},
+            {"segments", std::move(segs)},
+        };
+        send_json(200, "OK", body.dump());
+    }
+
+    void handle_dvr_segment() {
+        std::string channel_id;
+        int64_t streamer_uid = 0;
+        if (!authorize_dvr_request(channel_id, streamer_uid)) return;
+
+        auto seq_it = req_.query.find("seq");
+        if (seq_it == req_.query.end() || seq_it->second.empty()) {
+            send_error(400, "Bad Request");
+            return;
+        }
+        uint64_t seq = 0;
+        try {
+            seq = std::stoull(seq_it->second);
+        } catch (...) {
+            send_error(400, "Bad Request");
+            return;
+        }
+        if (seq == 0) { send_error(400, "Bad Request"); return; }
+
+        auto& guard = dvr_rewind_guard();
+        if (!guard.take_segment(uid_) || !guard.try_acquire_inflight(uid_)) {
+            send_response(
+                "HTTP/1.1 429 Too Many Requests\r\n"
+                "Retry-After: 1\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 29\r\n" +
+                conn_header() + "\r\n"
+                "{\"error\":\"Too Many Requests\"}");
+            return;
+        }
+        dvr_inflight_ = DvrInflightSlot(&guard, uid_);
+
+        const auto res = clip_dvr_->get_rewind_segment(channel_id, streamer_uid, seq);
+        if (res.status == chatproj::DvrSegmentResult::Status::NotFound || !res.segment) {
+            dvr_inflight_.release();
+            send_error(404, "Not Found");
+            return;
+        }
+        if (res.status == chatproj::DvrSegmentResult::Status::Gone) {
+            dvr_inflight_.release();
+            send_json(410, "Gone", "{\"error\":\"Gone\"}");
+            return;
+        }
+
+        const auto& seg = res.segment;
+        auto make_headers = [&](int64_t content_len) {
+            std::string headers = "HTTP/1.1 200 OK\r\n";
+            headers += "Content-Type: application/octet-stream\r\n";
+            headers += "X-Content-Type-Options: nosniff\r\n";
+            headers += "X-Dvr-Segment-Seq: " + std::to_string(seg->seq) + "\r\n";
+            headers += std::string("X-Dvr-Segment-Sealed: ") + (seg->sealed ? "1" : "0") + "\r\n";
+            headers += "X-Dvr-Start-Us: " + std::to_string(seg->start_us) + "\r\n";
+            headers += "X-Dvr-End-Us: " + std::to_string(seg->end_us) + "\r\n";
+            headers += "Content-Length: " + std::to_string(content_len) + "\r\n";
+            headers += conn_header() + "\r\n";
+            return headers;
+        };
+
+        if (seg->is_disk()) {
+            std::error_code ec;
+            const int64_t total = static_cast<int64_t>(std::filesystem::file_size(seg->disk_path, ec));
+            if (ec || total <= 0) {
+                dvr_inflight_.release();
+                send_error(410, "Gone");
+                return;
+            }
+            auto fp = std::make_shared<std::FILE*>(std::fopen(seg->disk_path.c_str(), "rb"));
+            if (!*fp) {
+                dvr_inflight_.release();
+                send_error(410, "Gone");
+                return;
+            }
+            auto self = shared_from_this();
+            auto hdr = std::make_shared<std::string>(make_headers(total));
+            boost::asio::async_write(socket_, boost::asio::buffer(*hdr),
+                [this, self, hdr, fp, total](const boost::system::error_code& write_ec, std::size_t) {
+                    if (write_ec) { std::fclose(*fp); *fp = nullptr; close_now(); return; }
+                    send_file_body(fp, total);
+                });
+            return;
+        }
+
+        // RAM mode (or active segment snapshot): zero-copy chunked async_write
+        // directly from the immutable `seg->wire_bytes`.
+        const int64_t total = static_cast<int64_t>(seg->wire_bytes.size());
+        auto self = shared_from_this();
+        auto hdr = std::make_shared<std::string>(make_headers(total));
+        boost::asio::async_write(socket_, boost::asio::buffer(*hdr),
+            [this, self, hdr, seg](const boost::system::error_code& write_ec, std::size_t) {
+                if (write_ec) { close_now(); return; }
+                send_dvr_ram_body(seg, 0);
+            });
+    }
+
+    void send_dvr_ram_body(std::shared_ptr<const chatproj::DvrSegment> seg, size_t offset) {
+        if (offset >= seg->wire_bytes.size()) {
+            finish_request();
+            return;
+        }
+        const size_t n = std::min<size_t>(seg->wire_bytes.size() - offset, static_cast<size_t>(GET_BUF_SIZE));
+        auto self = shared_from_this();
+        boost::asio::async_write(socket_, boost::asio::buffer(seg->wire_bytes.data() + offset, n),
+            [this, self, seg, next = offset + n](const boost::system::error_code& ec, std::size_t) {
+                if (ec) { close_now(); return; }
+                arm_deadline();
+                send_dvr_ram_body(seg, next);
+            });
+    }
+
     // ---- Clips HTTP endpoints (server-side clipping & Clips Gallery) ----
 
     // GET /clips/<id> and GET /clips/<id>/thumbnail
@@ -1943,6 +2231,7 @@ private:
         patch_id_ = 0; patch_is_clip_ = false; patch_final_ = 0; patch_remain_ = 0; patch_fp_.reset(); patch_chunk_.clear();
         thumb_id_ = 0; thumb_is_clip_ = false; thumb_remain_ = 0; thumb_size_px_ = 0; thumb_path_.clear(); thumb_buf_.clear();
         sb_remain_ = 0; sb_name_.clear(); sb_emoji_.clear(); sb_volume_ = 100; sb_buf_.clear();
+        dvr_inflight_.release();
         arm_deadline();
         read_head();
     }
@@ -1988,6 +2277,9 @@ private:
     const chatproj::Authorizer* authz_;
     AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded_;
     AttachmentHttpServer::ClipPublishedCallback on_clip_published_;
+    chatproj::ClipDvrManager* clip_dvr_ = nullptr;
+    AttachmentHttpServer::VoiceChannelLookup voice_channel_lookup_;
+    DvrInflightSlot dvr_inflight_;
     std::string jwt_secret_;
     std::string storage_root_;
     int64_t max_attachment_bytes_;
@@ -2088,6 +2380,7 @@ void AttachmentHttpServer::do_accept() {
                             conn = std::make_shared<AttachmentConnection>(
                                 std::move(socket), ssl_ctx_, db_, authz_,
                                 on_soundboard_uploaded_, on_clip_published_,
+                                clip_dvr_, voice_channel_lookup_,
                                 jwt_secret_, storage_root_, max_attachment_bytes_, &limits_, ip);
                         } catch (...) {
                             limits_.release(ip);   // never constructed: its slot isn't held
