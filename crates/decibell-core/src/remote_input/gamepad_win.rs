@@ -21,11 +21,13 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidP_Input, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_VALUE_CAPS, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::CreateEventW;
@@ -197,19 +199,59 @@ fn find_vigem_device_path() -> Option<Vec<u16>> {
     }
 }
 
-fn open_vigem_bus() -> Result<HANDLE, String> {
+const VIGEM_MAX_SERIAL_PROBE: u32 = 16;
+
+fn vigem_ioctl<T>(
+    bus: HANDLE,
+    event: HANDLE,
+    code: u32,
+    payload: &T,
+) -> windows_core::Result<()> {
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let mut returned: u32 = 0;
+    let res = unsafe {
+        DeviceIoControl(
+            bus,
+            code,
+            Some(payload as *const T as *const c_void),
+            core::mem::size_of::<T>() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            Some(&mut ov),
+        )
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => unsafe {
+            GetOverlappedResult(bus, &ov, &mut returned, true)
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn open_vigem_bus() -> Result<(HANDLE, HANDLE), String> {
     let path = find_vigem_device_path().ok_or_else(|| {
         "ViGEmBus driver is not installed. Install ViGEmBus to allow virtual controllers on Windows."
             .to_string()
     })?;
+    // ViGEmBus requires an overlapped handle (matches official ViGEmClient.cpp);
+    // without FILE_FLAG_OVERLAPPED, WAIT_DEVICE_READY and XUSB_SUBMIT_REPORT fail
+    // with ERROR_DEVICE_HARDWARE_ERROR (483) / ERROR_BUSY (170).
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            GENERIC_READ.0 | GENERIC_WRITE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL
+                | FILE_FLAG_NO_BUFFERING
+                | FILE_FLAG_WRITE_THROUGH
+                | FILE_FLAG_OVERLAPPED,
             None,
         )
         .map_err(|e| format!("Failed to open ViGEmBus device: {e}"))?
@@ -217,41 +259,35 @@ fn open_vigem_bus() -> Result<HANDLE, String> {
     if handle == INVALID_HANDLE_VALUE {
         return Err("Failed to open ViGEmBus device handle".into());
     }
+    let event = unsafe {
+        CreateEventW(None, false, false, PCWSTR::null()).map_err(|e| {
+            let _ = CloseHandle(handle);
+            format!("Failed to create ViGEmBus event handle: {e}")
+        })?
+    };
 
     let check = VigemCheckVersion {
         size: core::mem::size_of::<VigemCheckVersion>() as u32,
         version: VIGEM_COMMON_VERSION,
     };
-    let mut returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_VIGEM_CHECK_VERSION,
-            Some(&check as *const _ as *const c_void),
-            check.size,
-            None,
-            0,
-            Some(&mut returned),
-            None,
-        )
-        .is_ok()
-    };
-    if !ok {
+    if vigem_ioctl(handle, event, IOCTL_VIGEM_CHECK_VERSION, &check).is_err() {
         unsafe {
+            let _ = CloseHandle(event);
             let _ = CloseHandle(handle);
         }
         return Err(
             "Installed ViGEmBus driver version is incompatible. Please update ViGEmBus.".into(),
         );
     }
-    Ok(handle)
+    Ok((handle, event))
 }
 
 /// Probe whether ViGEmBus is installed and compatible on this Windows machine.
 pub fn probe_backend() -> GamepadBackendStatus {
     match open_vigem_bus() {
-        Ok(h) => {
+        Ok((h, ev)) => {
             unsafe {
+                let _ = CloseHandle(ev);
                 let _ = CloseHandle(h);
             }
             GamepadBackendStatus::Available
@@ -263,19 +299,22 @@ pub fn probe_backend() -> GamepadBackendStatus {
 /// Manages up to 4 virtual Xbox 360 controllers on ViGEmBus (slots `1..=4`).
 pub struct VirtualGamepads {
     bus: HANDLE,
-    plugged: [bool; 5],
+    event: HANDLE,
+    /// Assigned ViGEmBus serial number per Decibell slot (`0` = not plugged).
+    serial_nos: [u32; 5],
     warned_submit: [bool; 5],
 }
 
-// `HANDLE` is a kernel file handle safe to move into the dedicated injector thread.
+// `HANDLE` is a kernel file/event handle safe to move into the dedicated injector thread.
 unsafe impl Send for VirtualGamepads {}
 
 impl VirtualGamepads {
     pub fn open() -> Result<Self, String> {
-        let bus = open_vigem_bus()?;
+        let (bus, event) = open_vigem_bus()?;
         Ok(Self {
             bus,
-            plugged: [false; 5],
+            event,
+            serial_nos: [0; 5],
             warned_submit: [false; 5],
         })
     }
@@ -284,48 +323,52 @@ impl VirtualGamepads {
         if !(1..=4).contains(&slot) {
             return Err(format!("Invalid gamepad slot {slot}"));
         }
-        if self.plugged[slot as usize] {
+        if self.serial_nos[slot as usize] != 0 {
             return Ok(());
         }
-        let plugin = VigemPluginTarget {
-            size: core::mem::size_of::<VigemPluginTarget>() as u32,
-            serial_no: slot as u32,
-            target_type: VIGEM_TARGET_XBOX360_WIRED,
-            vendor_id: XBOX360_VID,
-            product_id: XBOX360_PID,
-        };
-        let mut returned: u32 = 0;
-        unsafe {
-            DeviceIoControl(
-                self.bus,
-                IOCTL_VIGEM_PLUGIN_TARGET,
-                Some(&plugin as *const _ as *const c_void),
-                plugin.size,
-                None,
-                0,
-                Some(&mut returned),
-                None,
-            )
-            .map_err(|e| format!("ViGEmBus plug-in failed for slot {slot}: {e}"))?;
+        // Probe serial numbers 1..=16 (matching ViGEmClient::vigem_target_add)
+        // so we don't collide if another app already owns serial 1 on ViGEmBus.
+        let mut last_err = None;
+        let mut assigned = 0u32;
+        for serial_no in 1..=VIGEM_MAX_SERIAL_PROBE {
+            if self.serial_nos.contains(&serial_no) {
+                continue;
+            }
+            let plugin = VigemPluginTarget {
+                size: core::mem::size_of::<VigemPluginTarget>() as u32,
+                serial_no,
+                target_type: VIGEM_TARGET_XBOX360_WIRED,
+                vendor_id: XBOX360_VID,
+                product_id: XBOX360_PID,
+            };
+            match vigem_ioctl(self.bus, self.event, IOCTL_VIGEM_PLUGIN_TARGET, &plugin) {
+                Ok(()) => {
+                    assigned = serial_no;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if assigned == 0 {
+            return Err(match last_err {
+                Some(e) => format!("ViGEmBus plug-in failed for slot {slot}: {e}"),
+                None => format!("No free ViGEmBus serial slot available for slot {slot}"),
+            });
         }
 
         let wait = VigemWaitDeviceReady {
             size: core::mem::size_of::<VigemWaitDeviceReady>() as u32,
-            serial_no: slot as u32,
+            serial_no: assigned,
         };
-        unsafe {
-            let _ = DeviceIoControl(
-                self.bus,
-                IOCTL_VIGEM_WAIT_DEVICE_READY,
-                Some(&wait as *const _ as *const c_void),
-                wait.size,
-                None,
-                0,
-                Some(&mut returned),
-                None,
+        if let Err(e) = vigem_ioctl(self.bus, self.event, IOCTL_VIGEM_WAIT_DEVICE_READY, &wait) {
+            log::warn!(
+                "[remote-input] ViGEmBus WAIT_DEVICE_READY warning for slot {slot} (serial {assigned}): {e}"
             );
         }
-        self.plugged[slot as usize] = true;
+        self.serial_nos[slot as usize] = assigned;
+        log::info!(
+            "[remote-input] plugged ViGEmBus virtual Xbox 360 controller (slot {slot}, serial {assigned})"
+        );
         Ok(())
     }
 
@@ -333,12 +376,13 @@ impl VirtualGamepads {
         if !(1..=4).contains(&slot) {
             return;
         }
-        if !self.plugged[slot as usize] && self.ensure_slot(slot).is_err() {
+        if self.serial_nos[slot as usize] == 0 && self.ensure_slot(slot).is_err() {
             return;
         }
+        let serial_no = self.serial_nos[slot as usize];
         let report = XusbSubmitReport {
             size: core::mem::size_of::<XusbSubmitReport>() as u32,
-            serial_no: slot as u32,
+            serial_no,
             report: XusbReport {
                 w_buttons: frame.buttons,
                 b_left_trigger: frame.left_trigger,
@@ -349,58 +393,36 @@ impl VirtualGamepads {
                 s_thumb_ry: frame.ry,
             },
         };
-        let mut returned: u32 = 0;
-        let res = unsafe {
-            DeviceIoControl(
-                self.bus,
-                IOCTL_XUSB_SUBMIT_REPORT,
-                Some(&report as *const _ as *const c_void),
-                report.size,
-                None,
-                0,
-                Some(&mut returned),
-                None,
-            )
-        };
-        match res {
+        match vigem_ioctl(self.bus, self.event, IOCTL_XUSB_SUBMIT_REPORT, &report) {
             Ok(()) => self.warned_submit[slot as usize] = false,
             Err(e) if !self.warned_submit[slot as usize] => {
                 self.warned_submit[slot as usize] = true;
-                log::warn!("[remote-input] ViGEmBus submit report failed for slot {slot}: {e}");
+                log::warn!(
+                    "[remote-input] ViGEmBus submit report failed for slot {slot} (serial {serial_no}): {e}"
+                );
             }
             Err(_) => {}
         }
     }
 
     pub fn neutralize(&mut self, slot: u8) {
-        if (1..=4).contains(&slot) && self.plugged[slot as usize] {
+        if (1..=4).contains(&slot) && self.serial_nos[slot as usize] != 0 {
             self.submit(slot, &GamepadFrame::default());
         }
     }
 
     pub fn unplug_slot(&mut self, slot: u8) {
-        if !(1..=4).contains(&slot) || !self.plugged[slot as usize] {
+        if !(1..=4).contains(&slot) || self.serial_nos[slot as usize] == 0 {
             return;
         }
+        let serial_no = self.serial_nos[slot as usize];
         self.neutralize(slot);
         let unplug = VigemUnplugTarget {
             size: core::mem::size_of::<VigemUnplugTarget>() as u32,
-            serial_no: slot as u32,
+            serial_no,
         };
-        let mut returned: u32 = 0;
-        unsafe {
-            let _ = DeviceIoControl(
-                self.bus,
-                IOCTL_VIGEM_UNPLUG_TARGET,
-                Some(&unplug as *const _ as *const c_void),
-                unplug.size,
-                None,
-                0,
-                Some(&mut returned),
-                None,
-            );
-        }
-        self.plugged[slot as usize] = false;
+        let _ = vigem_ioctl(self.bus, self.event, IOCTL_VIGEM_UNPLUG_TARGET, &unplug);
+        self.serial_nos[slot as usize] = 0;
         self.warned_submit[slot as usize] = false;
     }
 }
@@ -411,6 +433,7 @@ impl Drop for VirtualGamepads {
             self.unplug_slot(slot);
         }
         unsafe {
+            let _ = CloseHandle(self.event);
             let _ = CloseHandle(self.bus);
         }
     }
@@ -652,8 +675,8 @@ impl WinHidDevice {
             return None;
         }
 
-        let access_rw = (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0;
-        let access_ro = FILE_GENERIC_READ.0;
+        let access_rw = GENERIC_READ.0 | GENERIC_WRITE.0;
+        let access_ro = GENERIC_READ.0;
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(wide_path.as_ptr()),
@@ -803,8 +826,13 @@ impl WinHidDevice {
             last_triton_maintain: None,
         };
 
-        if matches!(kind, HidControllerKind::SteamTriton { is_dongle: false }) {
+        if matches!(kind, HidControllerKind::SteamTriton { .. }) {
+            // Send once on open so an already-connected dongle controller exits
+            // lizard mode immediately (harmlessly fails on empty dongle slots).
             dev.maintain_triton();
+            if matches!(kind, HidControllerKind::SteamTriton { is_dongle: true }) {
+                dev.last_triton_maintain = None;
+            }
         }
         if dev.start_read().is_err() {
             return None;
@@ -904,15 +932,20 @@ impl WinHidDevice {
             HidControllerKind::SteamTriton { .. } => {
                 match parse_steam_triton_report(&self.buf[..n]) {
                     TritonEvent::State(f) => {
+                        let was_connected = self.connected;
                         self.frame = f;
                         self.connected = true;
+                        if !was_connected || self.last_triton_maintain.is_none() {
+                            self.maintain_triton();
+                        }
                     }
                     TritonEvent::Connected => {
                         self.connected = true;
-                        self.last_triton_maintain = None;
+                        self.maintain_triton();
                     }
                     TritonEvent::Disconnected => {
                         self.connected = false;
+                        self.last_triton_maintain = None;
                         self.frame = GamepadFrame::default();
                         return true;
                     }
@@ -1227,5 +1260,81 @@ mod tests {
         assert_eq!(core::mem::size_of::<VigemWaitDeviceReady>(), 8);
         assert_eq!(core::mem::size_of::<XusbReport>(), 12);
         assert_eq!(core::mem::size_of::<XusbSubmitReport>(), 20);
+    }
+
+    /// Live hardware verification against an installed ViGEmBus driver on Windows:
+    /// plugs in a virtual Xbox 360 controller, submits a non-neutral state, and
+    /// confirms XInput observes the exact buttons/trigger/stick before unplugging.
+    #[test]
+    #[ignore]
+    fn vigem_live_roundtrip_via_xinput() {
+        let mut gp = VirtualGamepads::open().expect("ViGEmBus must be installed");
+        gp.ensure_slot(1).expect("plug slot 1");
+        let sent = GamepadFrame {
+            buttons: BIT_A | BIT_RB,
+            left_trigger: 180,
+            right_trigger: 90,
+            lx: 20_000,
+            ly: -15_000,
+            rx: 5_000,
+            ry: -5_000,
+        };
+        gp.submit(1, &sent);
+        std::thread::sleep(Duration::from_millis(60));
+
+        let mut matched = false;
+        for i in 0..4u32 {
+            let mut st = XINPUT_STATE::default();
+            if unsafe { XInputGetState(i, &mut st) } == 0 {
+                let g = st.Gamepad;
+                if g.wButtons.0 == sent.buttons
+                    && g.bLeftTrigger == sent.left_trigger
+                    && g.bRightTrigger == sent.right_trigger
+                    && g.sThumbLX == sent.lx
+                    && g.sThumbLY == sent.ly
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        gp.unplug_slot(1);
+        assert!(matched, "XInput did not observe submitted ViGEmBus gamepad frame");
+    }
+
+    /// Live hardware diagnostic for viewer-side controller polling: runs for 5 s
+    /// and prints opened HID devices + every distinct `GamepadFrame` observed.
+    #[test]
+    #[ignore]
+    fn viewer_live_poll_smoke() {
+        let mut reader = ViewerGamepadReader::new();
+        let start = Instant::now();
+        let mut last = None;
+        let mut saw_any = false;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(frame) = reader.poll() {
+                if !saw_any {
+                    eprintln!(
+                        "detected controller (hid_devices={}), initial frame={:?}",
+                        reader.hid_devices.len(),
+                        frame
+                    );
+                    saw_any = true;
+                }
+                if last != Some(frame) {
+                    eprintln!("frame: {:?}", frame);
+                    last = Some(frame);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        eprintln!(
+            "done: saw_any={saw_any}, hid_devices={:?}",
+            reader
+                .hid_devices
+                .iter()
+                .map(|d| (d.kind, d.connected, &d.path_lower))
+                .collect::<Vec<_>>()
+        );
     }
 }
