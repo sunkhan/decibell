@@ -272,15 +272,15 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
         assert_eq!((*fid, *len), (i as u32, sizes[i].0));
     }
 
-    // The keyframe: 300 chunks + 60 parity = 360 datagrams, in the plan's bursts at
-    // the plan's step: its last burst leaves (groups − 1) steps after its first, inside
-    // 40 % of the interval and at least half of it.
+    // The keyframe: 300 chunks + 60 parity = 360 datagrams, in the healthy
+    // keyframe plan's bursts at its step: its last burst leaves (groups − 1)
+    // steps after its first, inside 85 % of the 8.33 ms interval.
     assert_eq!(sizes[0].1, 360);
-    let key = pace_plan(360, 8_333).expect("a 120 fps keyframe is paced");
+    let key = pace_plan_for(360, 8_333, true, false).expect("a 120 fps keyframe is paced");
     let groups = 360usize.div_ceil(key.burst) as u32;
     assert_eq!(spent[0], key.gap * (groups - 1), "the keyframe's pauses");
-    let budget = interval * 2 / 5;
-    assert_eq!(key.budget, Duration::from_micros(3_333));
+    let budget = Duration::from_micros(8_333u64 * 17 / 20);
+    assert!(key.budget <= budget);
     assert!(spent[0] >= budget / 2, "the keyframe is paced: sent over {:?}", spent[0]);
     assert!(spent[0] <= budget, "the keyframe stays inside its budget: {:?}", spent[0]);
     // Read as it arrived: one read per burst, a step apart, none above the burst size.
@@ -298,12 +298,12 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
         }
     }
 
-    // Deltas: 25 chunks + 5 parity = 30 datagrams, over one burst: paced too, in
-    // 4 bursts of 8 across the budget, well inside the interval.
+    // Deltas: 25 chunks + 5 parity = 30 datagrams, paced across 80 % of the
+    // 8.33 ms interval in small bursts, well inside the interval.
     assert_eq!(sizes[1].1, 30);
-    let delta = pace_plan(30, 8_333).expect("a 30-datagram delta at 120 fps is paced");
+    let delta = pace_plan_for(30, 8_333, false, false).expect("a 30-datagram delta at 120 fps is paced");
     let delta_groups = 30usize.div_ceil(delta.burst) as u32;
-    assert_eq!((delta.burst, delta.gap), (PACE_BURST, Duration::from_micros(3_333 / delta_groups as u64)));
+    assert!(delta.burst <= 3 && delta.gap >= Duration::from_micros(PACE_MIN_GAP_US));
     for (i, d) in spent.iter().enumerate().filter(|(i, _)| i % 60 != 0) {
         assert_eq!(*d, delta.gap * (delta_groups - 1), "delta {i}'s pauses");
         assert!(*d < interval);
@@ -697,14 +697,23 @@ fn a_frame_sealed_before_a_retarget_is_not_kept() {
 fn no_offered_frame_rate_pauses_longer_than_max_pace_gap() {
     let mut widest = Duration::ZERO;
     for fps in [5u32, 15, 30, 60, 120] {
-        for datagrams in 1..=6_000usize {
-            if let Some(plan) = pace_plan(datagrams, 1_000_000 / fps) {
-                assert!(plan.gap <= MAX_PACE_GAP, "{fps} fps, {datagrams} datagrams: {:?}", plan.gap);
-                widest = widest.max(plan.gap);
+        for is_key in [false, true] {
+            for tight in [false, true] {
+                for datagrams in 1..=6_000usize {
+                    if let Some(plan) = pace_plan_for(datagrams, 1_000_000 / fps, is_key, tight) {
+                        assert!(
+                            plan.gap <= MAX_PACE_GAP,
+                            "{fps} fps key={is_key} tight={tight}, {datagrams} datagrams: {:?}",
+                            plan.gap
+                        );
+                        widest = widest.max(plan.gap);
+                    }
+                }
             }
         }
     }
-    assert_eq!(widest, MAX_PACE_GAP, "the bound is the 5 fps two-burst frame's");
+    assert!(widest <= MAX_PACE_GAP, "widest pause {widest:?} exceeded MAX_PACE_GAP");
+    assert_eq!(widest, Duration::from_micros(MAX_INTRA_FRAME_GAP_US));
 }
 
 /// M2-4: several viewers' NACKs for one loss upstream of the relay arrive up to a

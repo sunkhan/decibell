@@ -7,9 +7,11 @@
 //! 60/120 fps keyframes and high-bitrate frames do not overflow router
 //! uplink queues or the community relay's socket receive buffer.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -59,6 +61,11 @@ pub struct VideoSender {
     /// the NACK resend budget (5 % instead of 10 %) to avoid re-inflating
     /// an already-full uplink queue.
     congested: AtomicBool,
+    /// True when media RTT shows uplink queuing delay or active congestion;
+    /// widens keyframe pacing across ~2–2.5 frame intervals (up to 35 ms) so
+    /// periodic IDRs don't spike concurrent game ping, while strong links keep
+    /// keyframes inside a single frame interval.
+    tight_pacing: AtomicBool,
     /// True when delta frames emit 1/5 XOR FEC parity packets. Starts `true`
     /// (protecting joins/bursts); cleared after sustained 0%-loss windows so
     /// clean links reclaim the 16.7% parity overhead for picture quality, and
@@ -66,10 +73,13 @@ pub struct VideoSender {
     /// keep XOR FEC regardless of this flag.
     delta_fec_enabled: AtomicBool,
     /// Per-window telemetry atomically drained every 1 s by the encoder
-    /// thread's congestion controller (`take_loss_window`).
+    /// thread's congestion controller (`take_loss_window` / `take_rtt_window_ms`).
     window_sent_packets: AtomicU64,
     window_nack_packets: AtomicU64,
     window_plis: AtomicU32,
+    /// Packed `(sample_count: u32 << 32) | (sum_rtt_ms: u32)` accumulated
+    /// lock-free from media-socket PING echoes and drained atomically every 1 s.
+    window_rtt_packed: AtomicU64,
     /// Last time a new watcher joined this stream (`STREAM_WATCHER_NOTIFY`
     /// JOINED); PLIs arriving within `WATCHER_JOIN_PLI_GRACE` are normal join
     /// keyframe requests rather than congestion signals.
@@ -321,27 +331,28 @@ impl SendHistory {
     }
 }
 
-/// Wire datagrams (video + FEC) `send_frame_paced` emits per burst before
-/// pausing (~9.6 KB at 1200 B payload — smooth enough for constrained
-/// 4–8 Mbps residential uplinks while still sending small P-frames in one go).
-const PACE_BURST: usize = 8;
-/// Threshold between slow streams (≤20 fps, which can spread a huge frame
-/// across 50% of the interval) and high-rate streams (30/60/120 fps, which
-/// cap pacing to 40% of the interval so the encoder thread always keeps
-/// ≥60% headroom for capture + GPU encode).
-const SLOW_STREAM_INTERVAL_US: u32 = 50_000;
-/// The widest pause `pace_plan` leaves between two bursts of one frame at the
-/// frame rates Go Live offers (5 fps and up): a slow stream's budget is half
-/// its interval, in at least two bursts. A viewer must not take a frame that
-/// has been quiet for this long for one that stalled (`video_receiver`'s
-/// `TAIL_QUIET`).
+/// Wire datagrams (video + FEC) `send_frame_paced` emits per mini-burst
+/// before pausing (~2.4 KB at 1200 B payload). Small 2-packet bursts prevent
+/// 10 KB wire-speed micro-bursts from bloating home routers and Wi-Fi queues
+/// while still sending tiny 1–2 packet frames immediately.
+const PACE_BURST: usize = 2;
+/// The widest pause `pace_plan` is permitted to leave between two bursts of
+/// one frame at the frame rates Go Live offers (`video_receiver`'s
+/// `TAIL_QUIET` is set above this + 15 ms).
 pub(crate) const MAX_PACE_GAP: Duration = Duration::from_millis(50);
+/// Practical per-gap cap (12 ms) so small frames at low frame rates (5/15 fps)
+/// finish promptly instead of sitting silent for 50 ms between tiny bursts.
+const MAX_INTRA_FRAME_GAP_US: u64 = 12_000;
 /// Minimum inter-burst sleep target (~0.45 ms, matching Windows
 /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` ~0.5 ms wake granularity). When a
 /// giant frame at 60/120 fps has too many packets for `PACE_BURST` at this
 /// step, `pace_plan` widens the burst size rather than requesting shorter
 /// sleeps.
 const PACE_MIN_GAP_US: u64 = 450;
+/// Hard ceiling on tight-paced keyframe spreading (35 ms, ~2 frames at 60 fps):
+/// smooths 150–200 KB IDRs on constrained uplinks without stalling playback.
+const TIGHT_KEYFRAME_MAX_US: u64 = 35_000;
+const TIGHT_KEYFRAME_MIN_US: u64 = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PacePlan {
@@ -351,15 +362,41 @@ struct PacePlan {
 }
 
 /// Compute the burst size, inter-burst step, and hard wall-clock budget for
-/// a frame of `total_datagrams` wire packets, or `None` to send at once.
+/// a normal frame of `total_datagrams` wire packets, or `None` to send at once.
+#[cfg_attr(not(test), allow(dead_code))]
 fn pace_plan(total_datagrams: usize, interval_us: u32) -> Option<PacePlan> {
+    pace_plan_for(total_datagrams, interval_us, false, false)
+}
+
+/// Compute the burst size, inter-burst step, and wall-clock budget for a frame:
+/// - Normal frames spread smoothly across 80% of the frame interval (because
+///   pacing runs on `decibell-video-pacer`, off the encoder thread), cutting
+///   the peak send rate from 2.5x down to ~1.25x average bitrate.
+/// - Keyframes on strong links (`tight_pacing == false`) stay inside 85% of a
+///   single frame interval (zero periodic hitch, >2x smoother than 40%).
+/// - Keyframes on delay-inflated/congested links (`tight_pacing == true`)
+///   spread across ~2 frames (clamped to 20–35 ms at high fps, or 80% at low
+///   fps) so periodic IDRs don't inject 80–160 ms game ping spikes.
+fn pace_plan_for(
+    total_datagrams: usize,
+    interval_us: u32,
+    is_keyframe: bool,
+    tight_pacing: bool,
+) -> Option<PacePlan> {
     if interval_us == 0 || total_datagrams <= PACE_BURST {
         return None;
     }
-    let budget_us = if interval_us >= SLOW_STREAM_INTERVAL_US {
-        interval_us as u64 / 2
+    let normal_budget_us = interval_us as u64 * 4 / 5;
+    let budget_us = if is_keyframe {
+        if tight_pacing {
+            (interval_us as u64 * 2)
+                .clamp(TIGHT_KEYFRAME_MIN_US, TIGHT_KEYFRAME_MAX_US)
+                .max(normal_budget_us)
+        } else {
+            interval_us as u64 * 17 / 20
+        }
     } else {
-        interval_us as u64 * 2 / 5
+        normal_budget_us
     };
     let max_groups = budget_us / PACE_MIN_GAP_US;
     if max_groups < 2 {
@@ -374,10 +411,12 @@ fn pace_plan(total_datagrams: usize, interval_us: u32) -> Option<PacePlan> {
     if groups < 2 {
         return None;
     }
+    let gap_us = (budget_us / groups).min(MAX_INTRA_FRAME_GAP_US).max(1);
+    let effective_budget_us = (gap_us * groups).min(budget_us);
     Some(PacePlan {
         burst,
-        gap: Duration::from_micros(budget_us / groups),
-        budget: Duration::from_micros(budget_us),
+        gap: Duration::from_micros(gap_us),
+        budget: Duration::from_micros(effective_budget_us),
     })
 }
 
@@ -566,10 +605,12 @@ impl VideoSender {
             total_kbps: AtomicU32::new(0),
             effective_total_kbps: AtomicU32::new(0),
             congested: AtomicBool::new(false),
+            tight_pacing: AtomicBool::new(false),
             delta_fec_enabled: AtomicBool::new(true),
             window_sent_packets: AtomicU64::new(0),
             window_nack_packets: AtomicU64::new(0),
             window_plis: AtomicU32::new(0),
+            window_rtt_packed: AtomicU64::new(0),
             last_watcher_join: Mutex::new(None),
             seal_buf: Mutex::new(Vec::new()),
             history: Mutex::new(SendHistory::new()),
@@ -645,6 +686,31 @@ impl VideoSender {
         }
     }
 
+    /// Enable tighter multi-frame keyframe pacing while media RTT shows uplink
+    /// queuing delay or congestion; cleared automatically on clean links.
+    pub fn set_tight_pacing(&self, tight: bool) {
+        self.tight_pacing.store(tight, Ordering::Relaxed);
+    }
+
+    /// Record a media-socket PING RTT sample (ms) for bufferbloat detection.
+    pub fn note_rtt_ms(&self, rtt_ms: u32) {
+        let clamped = rtt_ms.min(60_000) as u64;
+        self.window_rtt_packed
+            .fetch_add((1u64 << 32) | clamped, Ordering::Relaxed);
+    }
+
+    /// Atomically drain the average media-socket RTT (ms) observed since the
+    /// last 1-second congestion-control tick, or `None` if no PING echo landed.
+    pub fn take_rtt_window_ms(&self) -> Option<u32> {
+        let packed = self.window_rtt_packed.swap(0, Ordering::Relaxed);
+        let count = packed >> 32;
+        if count == 0 {
+            return None;
+        }
+        let sum = packed & 0xFFFF_FFFF;
+        Some((sum / count) as u32)
+    }
+
     /// Re-point the sender at a new media socket and key ring in one swap,
     /// and forget pre-move packets so a NACK can never resend a frame sealed
     /// for the old channel onto the new socket.
@@ -652,6 +718,8 @@ impl VideoSender {
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         self.route.store(Arc::new(SendRoute { socket, ring }));
         self.delta_fec_enabled.store(true, Ordering::Relaxed);
+        self.tight_pacing.store(false, Ordering::Relaxed);
+        self.window_rtt_packed.store(0, Ordering::Relaxed);
         h.clear();
     }
 
@@ -838,7 +906,9 @@ impl VideoSender {
         };
         let total_datagrams = total_chunks + fec_packets;
         let total = total_chunks as u16;
-        let plan = pace_interval_us.and_then(|interval| pace_plan(total_datagrams, interval));
+        let tight = self.tight_pacing.load(Ordering::Relaxed);
+        let plan = pace_interval_us
+            .and_then(|interval| pace_plan_for(total_datagrams, interval, is_keyframe, tight));
         let started = pace_clock::now();
         let deadline = plan.map(|p| started + p.budget);
         let mut datagram_idx = 0usize;
@@ -1014,6 +1084,16 @@ pub struct BitrateController {
     /// `effective_picture_kbps()` reclaims the freed parity headroom.
     fec_clean_ticks: u32,
     delta_fec_active: bool,
+    /// Rolling windowed baseline RTT (ms): two 15 s buckets so a permanent ISP
+    /// route change adapts within ~30 s while transient bloat stays visible.
+    min_rtt_cur_ms: u32,
+    min_rtt_prev_ms: u32,
+    min_rtt_ticks: u32,
+    rtt_samples: u32,
+    /// EWMA excess RTT above `min_rtt` (ms) — estimates uplink queuing delay.
+    smoothed_delay_ms: f32,
+    /// Consecutive ticks with severe queuing delay (`>= DELAY_SEVERE_MS`).
+    delay_severe_streak: u32,
 }
 
 impl BitrateController {
@@ -1021,8 +1101,9 @@ impl BitrateController {
     /// (`configured_kbps / 8`, clamped to `500..=1_500`, never above configured).
     const MIN_FLOOR_KBPS: u32 = 500;
     const MAX_FLOOR_KBPS: u32 = 1_500;
-    /// Minimum packets in a 1 s window before adjusting on NACK ratio alone
-    /// (prevents calm/static screens with 1-chunk frames from falsely cutting).
+    /// Minimum packets in a 1 s window before adjusting on NACK ratio or RTT
+    /// delay (prevents calm/static screens from falsely cutting on external
+    /// traffic).
     const MIN_SENT_PACKETS: u64 = 30;
     /// Absolute lost-packet floors so 1–3 lost packets on a low-packet-rate
     /// window never trigger a congestion cut.
@@ -1034,6 +1115,20 @@ impl BitrateController {
     const STABLE_TICKS_TO_LOCK: u32 = 4;
     /// Clean 1 s windows at the ceiling with 0 loss before disabling delta FEC.
     const FEC_OFF_CLEAN_TICKS: u32 = 5;
+    /// Half-window length (ticks = seconds) for rolling baseline `min_rtt`.
+    const MIN_RTT_WINDOW_TICKS: u32 = 15;
+    /// Smoothed queuing delay (ms above baseline) that pauses upward probing
+    /// and engages tighter keyframe pacing so we sit below the bufferbloat knee.
+    const DELAY_HOLD_MS: f32 = 20.0;
+    /// Smoothed queuing delay (ms) that counts as moderate congestion (cuts 15%
+    /// after 2 consecutive ticks).
+    const DELAY_MODERATE_MS: f32 = 35.0;
+    /// Smoothed queuing delay (ms) that counts as severe congestion (cuts 25%
+    /// after 2 consecutive ticks).
+    const DELAY_SEVERE_MS: f32 = 75.0;
+    /// Immediate single-tick severe cut threshold when raw excess RTT jumps
+    /// massively while smoothed delay is already high (e.g. sudden uplink bloat).
+    const DELAY_SPIKE_SEVERE_MS: f32 = 120.0;
 
     pub fn new(configured_picture_kbps: u32) -> Self {
         let configured_kbps = configured_picture_kbps.max(1);
@@ -1053,6 +1148,12 @@ impl BitrateController {
             severe_congested_ticks: 0,
             fec_clean_ticks: 0,
             delta_fec_active: true,
+            min_rtt_cur_ms: u32::MAX,
+            min_rtt_prev_ms: u32::MAX,
+            min_rtt_ticks: 0,
+            rtt_samples: 0,
+            smoothed_delay_ms: 0.0,
+            delay_severe_streak: 0,
         }
     }
 
@@ -1097,6 +1198,18 @@ impl BitrateController {
         self.current_kbps < self.configured_kbps && self.severe_congested_ticks > 0
     }
 
+    /// True while media RTT shows uplink queuing delay (`>= DELAY_HOLD_MS`) or
+    /// active congestion — signals `VideoSender` to switch keyframes to tighter
+    /// multi-frame pacing to protect game ping.
+    pub fn is_delay_inflated(&self) -> bool {
+        self.smoothed_delay_ms >= Self::DELAY_HOLD_MS || self.is_congested()
+    }
+
+    /// Current smoothed excess queuing delay above rolling baseline RTT (ms).
+    pub fn queuing_delay_ms(&self) -> f32 {
+        self.smoothed_delay_ms
+    }
+
     /// Whether a non-NVENC encoder (AMF, Quick Sync, VAAPI, SVT-AV1) that
     /// requires a full reopen to change bitrate should reopen from
     /// `encoder_open_kbps` to `target_kbps`.
@@ -1113,23 +1226,73 @@ impl BitrateController {
         diverged || back_to_ceiling
     }
 
-    /// Feed one 1-second `LossWindow`. Returns `Some(new_picture_kbps)` when
-    /// the target bitrate changed.
+    /// Feed one 1-second `LossWindow` (without RTT telemetry).
     pub fn on_window(&mut self, w: LossWindow) -> Option<u32> {
+        self.on_window_with_rtt(w, None)
+    }
+
+    /// Feed one 1-second `LossWindow` and optional mean media-socket RTT (ms).
+    /// Returns `Some(new_picture_kbps)` when the target bitrate changed.
+    pub fn on_window_with_rtt(&mut self, w: LossWindow, rtt_ms: Option<u32>) -> Option<u32> {
+        let enough_packets = w.sent_packets >= Self::MIN_SENT_PACKETS;
+
+        // Update rolling baseline RTT and EWMA queuing delay (bufferbloat
+        // detector). Works even with 0% packet loss and 0 watchers.
+        let mut delay_hold = false;
+        let mut delay_moderate = false;
+        let mut delay_severe = false;
+        if let Some(rtt) = rtt_ms {
+            self.rtt_samples = self.rtt_samples.saturating_add(1);
+            self.min_rtt_cur_ms = self.min_rtt_cur_ms.min(rtt);
+            self.min_rtt_ticks = self.min_rtt_ticks.saturating_add(1);
+            if self.min_rtt_ticks >= Self::MIN_RTT_WINDOW_TICKS {
+                self.min_rtt_prev_ms = self.min_rtt_cur_ms;
+                self.min_rtt_cur_ms = rtt;
+                self.min_rtt_ticks = 0;
+            }
+            let baseline = self.min_rtt_cur_ms.min(self.min_rtt_prev_ms);
+            if self.rtt_samples >= 2 && baseline < u32::MAX {
+                let excess = rtt.saturating_sub(baseline) as f32;
+                let alpha = if excess > self.smoothed_delay_ms || excess < Self::DELAY_HOLD_MS {
+                    0.5
+                } else {
+                    0.35
+                };
+                self.smoothed_delay_ms += (excess - self.smoothed_delay_ms) * alpha;
+
+                let severe_sample =
+                    self.smoothed_delay_ms >= Self::DELAY_SEVERE_MS && excess >= Self::DELAY_MODERATE_MS;
+                let spike_severe = excess >= Self::DELAY_SPIKE_SEVERE_MS && self.smoothed_delay_ms >= 60.0;
+                if severe_sample {
+                    self.delay_severe_streak = self.delay_severe_streak.saturating_add(1);
+                } else {
+                    self.delay_severe_streak = 0;
+                }
+                delay_hold = self.smoothed_delay_ms >= Self::DELAY_HOLD_MS;
+                delay_severe = enough_packets && (self.delay_severe_streak >= 2 || spike_severe);
+                delay_moderate = enough_packets
+                    && self.smoothed_delay_ms >= Self::DELAY_MODERATE_MS
+                    && excess >= Self::DELAY_MODERATE_MS;
+            }
+        }
+
         // Adaptive delta-frame XOR FEC: any loss or non-join PLI re-arms FEC
-        // immediately; 5 consecutive clean active windows at full ceiling turn
-        // delta FEC off so clean links reclaim the 16.7% parity overhead.
+        // immediately; 5 consecutive clean active windows at full ceiling (and
+        // without uplink queuing delay) turn delta FEC off so clean links
+        // reclaim the 16.7% parity overhead.
         if w.nack_packets > 0 || w.plis > 0 {
             self.fec_clean_ticks = 0;
             self.delta_fec_active = true;
         } else if self.current_kbps < self.configured_kbps {
             self.fec_clean_ticks = 0;
             self.delta_fec_active = true;
-        } else if w.sent_packets >= Self::MIN_SENT_PACKETS {
+        } else if enough_packets && !delay_hold {
             self.fec_clean_ticks = self.fec_clean_ticks.saturating_add(1);
             if self.fec_clean_ticks >= Self::FEC_OFF_CLEAN_TICKS {
                 self.delta_fec_active = false;
             }
+        } else if delay_hold {
+            self.fec_clean_ticks = 0;
         }
 
         let pli_2s = self.prev_plis.saturating_add(w.plis);
@@ -1141,45 +1304,52 @@ impl BitrateController {
             0.0
         };
 
-        let enough_packets = w.sent_packets >= Self::MIN_SENT_PACKETS;
         let severe_nack = enough_packets && w.nack_packets >= Self::MIN_SEVERE_NACKS && loss_ratio >= 0.12;
         let severe_pli = pli_2s >= 4 || (pli_2s >= 3 && w.nack_packets >= 2);
         let moderate_nack = enough_packets && w.nack_packets >= Self::MIN_MODERATE_NACKS && loss_ratio >= 0.04;
         let moderate_pli = pli_2s >= 2 && w.nack_packets >= 2;
 
         if !enough_packets && !severe_pli && !moderate_pli {
-            // Too few packets to judge NACK ratio on an idle/static screen.
-            // Still allow clean ticks to progress recovery if there was zero loss/PLI.
-            if w.nack_packets == 0 && w.plis == 0 && self.current_kbps < self.configured_kbps {
+            // Too few packets to judge NACK ratio or attribute delay on an
+            // idle/static screen. Still allow clean ticks to progress recovery
+            // if there was zero loss, zero PLI, and no queuing delay.
+            if w.nack_packets == 0
+                && w.plis == 0
+                && !delay_hold
+                && self.current_kbps < self.configured_kbps
+            {
                 return self.on_clean_tick();
             }
             return None;
         }
 
-        let next = if severe_nack || severe_pli {
-            // Severe congestion / corroborated keyframe storm: cut 25% immediately,
-            // consuming the PLI burst so a clean follow-up tick isn't double-penalized.
+        let next = if severe_nack || severe_pli || delay_severe {
+            // Severe congestion / corroborated keyframe storm / severe
+            // bufferbloat: cut 25% immediately, consuming the PLI burst so a
+            // clean follow-up tick isn't double-penalized.
             let was_climbing = self.current_kbps < self.configured_kbps && self.clean_ticks > 0;
             self.clean_ticks = 0;
             self.moderate_streak = 0;
+            self.delay_severe_streak = 0;
             self.backoff_hold = 0;
             self.prev_plis = 0;
             self.severe_congested_ticks = 2;
             self.cuts_in_episode = self.cuts_in_episode.saturating_add(1);
-            if self.cuts_in_episode >= 2 && self.last_stable_kbps == 0 {
+            if delay_severe || (self.cuts_in_episode >= 2 && self.last_stable_kbps == 0) {
                 self.link_capped = true;
             }
             let cut = ((self.current_kbps as f32) * 0.75).round() as u32;
-            if was_climbing {
-                // Bumped into the link ceiling while probing up: mark capped and
-                // keep `last_stable_kbps` at or below the new safe rate.
+            if was_climbing || delay_severe {
+                // Bumped into the link ceiling (or saturated the uplink queue):
+                // mark capped and keep `last_stable_kbps` at or below the safe rate.
                 self.link_capped = true;
                 self.last_stable_kbps = self.last_stable_kbps.min(cut);
             }
             cut
-        } else if moderate_nack || moderate_pli {
-            // Moderate congestion: require 2 consecutive moderate windows before
-            // cutting 15%, then hold 1 tick for in-flight packets to drain.
+        } else if moderate_nack || moderate_pli || delay_moderate {
+            // Moderate congestion / sustained queuing delay: require 2
+            // consecutive moderate windows before cutting 15%, then hold 1 tick
+            // for in-flight packets / router queue to drain.
             if self.backoff_hold > 0 {
                 self.backoff_hold -= 1;
                 self.moderate_streak = 0;
@@ -1196,7 +1366,7 @@ impl BitrateController {
             self.prev_plis = 0;
             self.backoff_hold = 1;
             self.cuts_in_episode = self.cuts_in_episode.saturating_add(1);
-            if self.cuts_in_episode >= 2 && self.last_stable_kbps == 0 {
+            if delay_moderate || (self.cuts_in_episode >= 2 && self.last_stable_kbps == 0) {
                 self.link_capped = true;
             }
             let cut = ((self.current_kbps as f32) * 0.85).round() as u32;
@@ -1204,16 +1374,16 @@ impl BitrateController {
                 // Deep backoff (<70% of ceiling): briefly tighten resend budget.
                 self.severe_congested_ticks = self.severe_congested_ticks.max(1);
             }
-            if was_climbing {
+            if was_climbing || delay_moderate {
                 self.link_capped = true;
                 self.last_stable_kbps = self.last_stable_kbps.min(cut);
             }
             cut
-        } else if loss_ratio < 0.015 && w.plis == 0 {
+        } else if loss_ratio < 0.015 && w.plis == 0 && !delay_hold {
             return self.on_clean_tick();
         } else {
-            // Mild hold zone (1.5–4% loss, <4 NACKs, or isolated PLIs without loss):
-            // pause recovery gently instead of wiping `clean_ticks` to zero.
+            // Mild hold zone (1.5–4% loss, <4 NACKs, isolated PLIs, or 20–35 ms
+            // queuing delay): pause recovery gently instead of wiping `clean_ticks`.
             self.moderate_streak = 0;
             self.backoff_hold = 0;
             self.clean_ticks = self.clean_ticks.saturating_sub(1);
@@ -1550,6 +1720,12 @@ fn spawn_nack_thread(sender: Arc<VideoSender>) -> Option<SyncSender<NackJob>> {
     }
 }
 
+/// Lock-free flag mirroring whether `frame_sink_slot` holds an active outgoing
+/// stream, read by `decibell-video-recv` on every poll wakeup to switch media
+/// PING cadence from 3 s (idle/watching) to 500 ms (streaming RTT probing)
+/// without taking a mutex.
+static HAS_ACTIVE_SENDER: AtomicBool = AtomicBool::new(false);
+
 /// Install the active sender into the slot. Called from
 /// `start_screen_share` after constructing the engine. The
 /// `decibell-video-send` thread is spawned lazily on the first
@@ -1564,6 +1740,7 @@ pub fn set_frame_sink(sender: Arc<VideoSender>) {
         nack_queue: Mutex::new(NackQueue::Unstarted),
     });
     *frame_sink_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    HAS_ACTIVE_SENDER.store(true, Ordering::Relaxed);
 }
 
 /// Clear the slot — but only if it still holds `sender`. Engine teardown
@@ -1579,10 +1756,17 @@ pub fn clear_frame_sink_if(sender: &Arc<VideoSender>) -> bool {
     match slot.as_ref() {
         Some(cur) if Arc::ptr_eq(&cur.sender, sender) => {
             *slot = None;
+            HAS_ACTIVE_SENDER.store(false, Ordering::Relaxed);
             true
         }
         _ => false,
     }
+}
+
+/// Fast lock-free check for whether an outgoing screen share is active.
+#[inline]
+pub(crate) fn has_active_sender() -> bool {
+    HAS_ACTIVE_SENDER.load(Ordering::Relaxed)
 }
 
 /// Read the active sender (Arc clone is ~atomic refcount bump).
@@ -1592,6 +1776,218 @@ pub(crate) fn active_sender() -> Option<Arc<VideoSender>> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.sender.clone())
+}
+
+/// Record a media-socket PING RTT sample (ms) on the active outgoing stream.
+pub(crate) fn note_media_rtt_ms(rtt_ms: u32) {
+    if !has_active_sender() {
+        return;
+    }
+    if let Some(sender) = active_sender() {
+        sender.note_rtt_ms(rtt_ms);
+    }
+}
+
+/// Maximum encoded frames queued ahead of `decibell-video-pacer`. Three frames
+/// (~50 ms at 60 fps) absorbs a tight-paced keyframe without stalling capture
+/// or encode while bounding worst-case queueing latency on a stalled socket.
+const MAX_PACER_QUEUE: usize = 3;
+/// Cap recycled buffer retention so a freak multi-megabyte keyframe doesn't
+/// pin huge RAM forever across the rest of the stream.
+const MAX_RECYCLED_FRAME_CAP: usize = 2 * 1024 * 1024;
+
+struct PacedFrame {
+    codec: u8,
+    keyframe: bool,
+    data: Vec<u8>,
+}
+
+struct PacerQueue {
+    pending: VecDeque<PacedFrame>,
+    free_bufs: Vec<Vec<u8>>,
+    stopped: bool,
+}
+
+/// Outcome of [`FramePacer::submit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacerSubmit {
+    /// Queued for `decibell-video-pacer` (or sent inline on spawn failure).
+    Queued,
+    /// Queue was full or waiting for a keyframe after an earlier shed.
+    Shed { request_keyframe: bool },
+}
+
+/// Dedicated per-stream smooth packet pacer (`decibell-video-pacer`).
+///
+/// Decouples inter-burst pacing sleeps from the native capture/encoder thread
+/// so `pace_plan_for` can spread frames smoothly across 80–85% of the frame
+/// interval (and spread keyframes across ~2 frames under uplink congestion)
+/// without ever stalling capture or GPU encode. Recycles frame buffers via a
+/// small pool so steady-state streaming performs zero heap allocations per
+/// frame, and joins cleanly on `Drop`.
+pub struct FramePacer {
+    state: Arc<(Mutex<PacerQueue>, Condvar)>,
+    sender: Arc<VideoSender>,
+    thread: Option<JoinHandle<()>>,
+    awaiting_keyframe: bool,
+    last_keyframe_request: Option<Instant>,
+}
+
+impl FramePacer {
+    pub fn start(sender: Arc<VideoSender>) -> Self {
+        let state = Arc::new((
+            Mutex::new(PacerQueue {
+                pending: VecDeque::with_capacity(MAX_PACER_QUEUE),
+                free_bufs: Vec::with_capacity(MAX_PACER_QUEUE + 1),
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let state_t = state.clone();
+        let sender_t = sender.clone();
+        let thread = match std::thread::Builder::new()
+            .name("decibell-video-pacer".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state_t;
+                loop {
+                    let mut frame = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.pending.is_empty() && !q.stopped {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if q.stopped {
+                            break;
+                        }
+                        match q.pending.pop_front() {
+                            Some(f) => f,
+                            None => continue,
+                        }
+                    };
+                    sender_t.send_frame_paced(frame.codec, frame.keyframe, &frame.data);
+                    frame.data.clear();
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !q.stopped
+                        && q.free_bufs.len() < MAX_PACER_QUEUE + 1
+                        && frame.data.capacity() <= MAX_RECYCLED_FRAME_CAP
+                    {
+                        q.free_bufs.push(frame.data);
+                    }
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::warn!("[video-pacer] thread spawn failed ({e}); pacing inline");
+                None
+            }
+        };
+        Self {
+            state,
+            sender,
+            thread,
+            awaiting_keyframe: false,
+            last_keyframe_request: None,
+        }
+    }
+
+    /// Hand one encoded frame to `decibell-video-pacer` without blocking the
+    /// encoder thread. Keyframes always take priority (evicting stale queued
+    /// deltas if the queue is full); if a delta is shed, returns
+    /// `PacerSubmit::Shed { request_keyframe }` so the encoder thread can
+    /// request a clean recovery IDR.
+    pub fn submit(&mut self, codec: u8, keyframe: bool, data: &[u8]) -> PacerSubmit {
+        if self.thread.is_none() {
+            self.sender.send_frame_paced(codec, keyframe, data);
+            return PacerSubmit::Queued;
+        }
+        if self.awaiting_keyframe && !keyframe {
+            return PacerSubmit::Shed {
+                request_keyframe: self.should_request_keyframe(),
+            };
+        }
+        // Take a recycled buffer under a brief lock, copy outside the lock so
+        // `decibell-video-pacer` never contends on memcpy.
+        let mut buf = {
+            let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !keyframe && q.pending.len() >= MAX_PACER_QUEUE {
+                drop(q);
+                self.awaiting_keyframe = true;
+                self.last_keyframe_request = None;
+                return PacerSubmit::Shed {
+                    request_keyframe: self.should_request_keyframe(),
+                };
+            }
+            q.free_bufs.pop().unwrap_or_else(|| Vec::with_capacity(data.len()))
+        };
+        buf.clear();
+        buf.extend_from_slice(data);
+
+        let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stopped {
+            return PacerSubmit::Shed { request_keyframe: false };
+        }
+        if q.pending.len() >= MAX_PACER_QUEUE {
+            if keyframe {
+                // Never drop a keyframe: evict stale queued deltas and return
+                // their buffers to the pool so the fresh IDR goes out next.
+                while let Some(mut old) = q.pending.pop_front() {
+                    old.data.clear();
+                    if q.free_bufs.len() < MAX_PACER_QUEUE + 1
+                        && old.data.capacity() <= MAX_RECYCLED_FRAME_CAP
+                    {
+                        q.free_bufs.push(old.data);
+                    }
+                }
+            } else {
+                buf.clear();
+                if q.free_bufs.len() < MAX_PACER_QUEUE + 1
+                    && buf.capacity() <= MAX_RECYCLED_FRAME_CAP
+                {
+                    q.free_bufs.push(buf);
+                }
+                drop(q);
+                self.awaiting_keyframe = true;
+                self.last_keyframe_request = None;
+                return PacerSubmit::Shed {
+                    request_keyframe: self.should_request_keyframe(),
+                };
+            }
+        }
+        if keyframe {
+            self.awaiting_keyframe = false;
+            self.last_keyframe_request = None;
+        }
+        q.pending.push_back(PacedFrame { codec, keyframe, data: buf });
+        self.state.1.notify_one();
+        PacerSubmit::Queued
+    }
+
+    fn should_request_keyframe(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_keyframe_request
+            .is_some_and(|t| now.duration_since(t) < KEYFRAME_RETRY)
+        {
+            return false;
+        }
+        self.last_keyframe_request = Some(now);
+        true
+    }
+}
+
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.stopped = true;
+            q.pending.clear();
+            q.free_bufs.clear();
+            cvar.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Serve a viewer's NACK from the active outgoing stream without blocking
@@ -1771,36 +2167,55 @@ mod tests {
 
     #[test]
     fn pace_plan_covers_high_fps_keyframes_and_slow_streams() {
-        // Unknown fps or single-burst frames: sent at once.
+        // Unknown fps or tiny 1–2 packet frames: sent at once.
         assert_eq!(pace_plan(200, 0), None);
         assert_eq!(pace_plan(PACE_BURST, 16_666), None);
         assert_eq!(pace_plan(PACE_BURST, 200_000), None);
 
-        // 60 fps (16_666 us) 60-datagram frame (~72 KB): 8 bursts of 8
-        // spread across 40% of the frame interval (6_666 us).
+        // Previously unpaced 8-datagram (~10 KB) P-frame at 60 fps is now
+        // smoothly paced in 2-packet bursts across 80% of the frame interval.
+        let p60_small = pace_plan(8, 16_666).expect("60 fps 8-packet frame is paced");
+        assert_eq!(p60_small.burst, PACE_BURST);
+        assert_eq!(p60_small.budget, Duration::from_micros(13_332));
+        assert_eq!(p60_small.gap, Duration::from_micros(13_332 / 4));
+
+        // 60 fps (16_666 us) 60-datagram frame (~72 KB): widens burst slightly
+        // to stay >= PACE_MIN_GAP_US across the 80% budget (13_332 us).
         let p60_med = pace_plan(60, 16_666).expect("60 fps medium frame is paced");
-        assert_eq!(p60_med.burst, PACE_BURST);
-        assert_eq!(p60_med.budget, Duration::from_micros(6_666));
-        assert_eq!(p60_med.gap, Duration::from_micros(6_666 / 8));
+        assert!(p60_med.burst >= PACE_BURST && p60_med.burst <= 4);
+        assert!(p60_med.gap >= Duration::from_micros(PACE_MIN_GAP_US));
+        assert!(p60_med.budget <= Duration::from_micros(13_332));
 
-        // 60 fps (16_666 us) 180-datagram keyframe (~220 KB): widens burst
-        // slightly so inter-burst sleep stays >= PACE_MIN_GAP_US (450 us).
-        let p60 = pace_plan(180, 16_666).expect("60 fps keyframe is paced");
-        assert!(p60.burst > PACE_BURST && p60.burst < 24);
-        assert!(p60.gap >= Duration::from_micros(PACE_MIN_GAP_US));
-        assert_eq!(p60.budget, Duration::from_micros(6_666));
+        // 60 fps (16_666 us) 180-datagram keyframe (~220 KB):
+        // - Healthy link (`tight = false`): fits inside 85% of ONE frame (zero hitch).
+        let p60_kf_clean = pace_plan_for(180, 16_666, true, false).expect("60 fps clean keyframe");
+        assert!(p60_kf_clean.burst > PACE_BURST && p60_kf_clean.burst <= 8);
+        assert!(p60_kf_clean.gap >= Duration::from_micros(PACE_MIN_GAP_US));
+        assert!(p60_kf_clean.budget <= Duration::from_micros(14_166));
+        // - Tight/bloated link (`tight = true`): spreads across ~2 frames (~33 ms)
+        //   with smaller bursts to protect game ping.
+        let p60_kf_tight = pace_plan_for(180, 16_666, true, true).expect("60 fps tight keyframe");
+        assert!(p60_kf_tight.burst < p60_kf_clean.burst);
+        assert!(p60_kf_tight.budget >= Duration::from_millis(30));
+        assert!(p60_kf_tight.budget <= Duration::from_micros(TIGHT_KEYFRAME_MAX_US));
 
-        // 120 fps (8_333 us) 350-datagram giant keyframe: widens burst size so
-        // inter-burst sleep never drops below PACE_MIN_GAP_US (450 us).
-        let p120 = pace_plan(350, 8_333).expect("120 fps keyframe is paced");
+        // 120 fps (8_333 us) 350-datagram giant keyframe: healthy fits inside
+        // 85% of 8.33 ms; tight spreads across ~20 ms.
+        let p120 = pace_plan_for(350, 8_333, true, false).expect("120 fps keyframe is paced");
         assert!(p120.burst > PACE_BURST);
         assert!(p120.gap >= Duration::from_micros(PACE_MIN_GAP_US));
-        assert_eq!(p120.budget, Duration::from_micros(3_333));
+        assert!(p120.budget <= Duration::from_micros(7_083));
+        let p120_tight = pace_plan_for(350, 8_333, true, true).expect("120 fps tight keyframe");
+        assert!(p120_tight.burst < p120.burst);
+        assert!(p120_tight.budget >= Duration::from_micros(TIGHT_KEYFRAME_MIN_US - 1_000));
 
-        // 5 fps (200_000 us), 240 datagrams: 30 bursts of 8 over 100 ms.
+        // 5 fps (200_000 us), 240 datagrams: 120 bursts of 2 over 80% (160 ms).
         let p5 = pace_plan(240, 200_000).expect("5 fps large frame is paced");
         assert_eq!(p5.burst, PACE_BURST);
-        assert_eq!(p5.gap, Duration::from_micros(100_000 / 30));
+        assert_eq!(p5.gap, Duration::from_micros(160_000 / 120));
+        // Small 5 fps frame caps inter-burst gap at MAX_INTRA_FRAME_GAP_US (12 ms).
+        let p5_small = pace_plan(6, 200_000).expect("5 fps small frame");
+        assert_eq!(p5_small.gap, Duration::from_micros(MAX_INTRA_FRAME_GAP_US));
     }
 
     /// On the pacing's virtual clock (the 120 fps test's reason: a busy machine's oversleeps
@@ -1815,12 +2230,22 @@ mod tests {
         let t0 = clock.now();
         let (ok, err) = s.send_frame_paced(4, true, &frame);
         let took = clock.now() - t0;
-        let plan = pace_plan(180, 16_666).unwrap();
+        let plan = pace_plan_for(180, 16_666, true, false).unwrap();
         let groups = 180usize.div_ceil(plan.burst) as u32;
         assert_eq!(took, plan.gap * (groups - 1), "groups-1 pauses");
         assert_eq!((ok, err), (180, 0));
-        assert!(took >= Duration::from_millis(4), "expected sub-frame pacing, took {took:?}");
-        assert!(took < Duration::from_millis(16), "must stay inside 60 fps frame interval, took {took:?}");
+        assert!(took >= Duration::from_millis(12), "expected smooth sub-frame pacing, took {took:?}");
+        assert!(took < Duration::from_millis(16), "healthy keyframe stays inside 60 fps interval, took {took:?}");
+
+        // Under uplink queuing delay (`tight_pacing`), the same keyframe spreads
+        // across ~2 frames (~33 ms) to avoid slamming the router queue.
+        s.set_tight_pacing(true);
+        let t1 = clock.now();
+        let (ok2, err2) = s.send_frame_paced(4, true, &frame);
+        let took_tight = clock.now() - t1;
+        assert_eq!((ok2, err2), (180, 0));
+        assert!(took_tight >= Duration::from_millis(28), "tight keyframe must spread wider, took {took_tight:?}");
+        assert!(took_tight <= Duration::from_millis(36), "tight keyframe stays bounded, took {took_tight:?}");
     }
 
     #[test]
@@ -1922,16 +2347,16 @@ mod tests {
     }
 
     #[test]
-    fn a_paced_frame_takes_about_half_its_interval() {
+    fn a_paced_frame_takes_about_four_fifths_of_its_interval() {
         let s = sender();
         s.set_frame_rate(5);
         let frame = vec![0u8; UDP_MAX_PAYLOAD * 250];
         let t0 = Instant::now();
         s.send_frame_paced(1, false, &frame);
         let took = t0.elapsed();
-        // 7 pauses of 12.5 ms after the first group.
-        assert!(took >= Duration::from_micros(87_000), "took {took:?}");
-        assert!(took < Duration::from_millis(150), "took {took:?}");
+        // 80% of 200 ms = 160 ms spread smoothly across small 2-packet bursts.
+        assert!(took >= Duration::from_millis(140), "took {took:?}");
+        assert!(took < Duration::from_millis(230), "took {took:?}");
         // The unpaced path doesn't wait.
         let t0 = Instant::now();
         s.send_frame(1, false, &frame);
@@ -2336,5 +2761,137 @@ mod tests {
         assert_eq!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 30, 3, false, true), 19_000);
         // Never exceeds the 30 Mbps cap.
         assert!(optimal_stream_bitrate_kbps_with_chroma(3840, 2160, 120, 3, false, true) <= 30_000);
+    }
+
+    #[test]
+    fn bitrate_controller_detects_bufferbloat_with_zero_loss_and_stays_clean_on_strong_links() {
+        // 1) Strong link (baseline 18 ms, jitter 18–26 ms + single 55 ms blip):
+        //    never cuts, never triggers tight pacing, and disables delta FEC for full quality.
+        let mut strong = BitrateController::new(9_166);
+        let active = LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 };
+        for rtt in [18, 20, 24, 19, 25, 55, 19, 21, 18, 22] {
+            assert_eq!(strong.on_window_with_rtt(active, Some(rtt)), None, "strong link cut on rtt={rtt}");
+        }
+        assert_eq!(strong.current_kbps(), 9_166);
+        assert!(!strong.is_delay_inflated());
+        assert!(!strong.delta_fec_active(), "strong link still reclaims delta FEC overhead");
+
+        // 2) Bloated residential uplink (0% packet loss, 0 watchers, RTT climbs
+        //    20 ms -> 90 ms -> 100 ms): engages tight pacing, backs off bitrate,
+        //    and holds below the delay knee instead of sawtoothing back into bloat.
+        let mut bloated = BitrateController::new(9_166);
+        assert_eq!(bloated.on_window_with_rtt(active, Some(20)), None); // anchor baseline
+        assert_eq!(bloated.on_window_with_rtt(active, Some(90)), None); // tick 1 moderate delay
+        assert!(bloated.is_delay_inflated(), "elevated delay must engage tight pacing");
+        let cut1 = bloated
+            .on_window_with_rtt(active, Some(95))
+            .expect("sustained bufferbloat cuts bitrate even with 0% loss");
+        assert!(cut1 < 9_166);
+        // Sudden severe bloat spike (+140 ms) cuts 25% immediately.
+        let cut2 = bloated
+            .on_window_with_rtt(active, Some(165))
+            .expect("severe bloat spike cuts immediately");
+        assert!(cut2 < cut1);
+        assert!(bloated.is_congested());
+
+        // Once queue drains back near baseline (24 ms), controller clears delay
+        // inflation and recovers cautiously without double-cutting during decay.
+        for _ in 0..5 {
+            bloated.on_window_with_rtt(active, Some(24));
+        }
+        assert!(!bloated.is_delay_inflated());
+        let recovered = bloated.current_kbps();
+        assert!(recovered > cut2, "recovers once RTT drains");
+
+        // As soon as RTT rises by +25 ms into the hold zone (45 ms), probing pauses
+        // instead of pushing back into 150 ms bufferbloat.
+        let _ = bloated.on_window_with_rtt(active, Some(45));
+        let before_hold = bloated.current_kbps();
+        for _ in 0..4 {
+            assert_eq!(bloated.on_window_with_rtt(active, Some(45)), None);
+        }
+        assert_eq!(bloated.current_kbps(), before_hold, "hold zone prevents sawtoothing into bloat");
+        assert!(bloated.is_delay_inflated());
+
+        // 3) Idle screen (< MIN_SENT_PACKETS) must NOT cut on external RTT spikes.
+        let mut idle = BitrateController::new(9_166);
+        let quiet = LossWindow { sent_packets: 5, nack_packets: 0, plis: 0 };
+        for rtt in [20, 150, 180, 200] {
+            assert_eq!(idle.on_window_with_rtt(quiet, Some(rtt)), None);
+        }
+        assert_eq!(idle.current_kbps(), 9_166);
+
+        // 4) Rolling min_rtt adapts to a permanent +25 ms ISP route change without cutting.
+        let mut rerouted = BitrateController::new(9_166);
+        assert_eq!(rerouted.on_window_with_rtt(active, Some(20)), None);
+        for _ in 0..(BitrateController::MIN_RTT_WINDOW_TICKS * 2 + 2) {
+            assert_eq!(rerouted.on_window_with_rtt(active, Some(45)), None);
+        }
+        assert_eq!(rerouted.current_kbps(), 9_166);
+        assert!(!rerouted.is_delay_inflated(), "rolling baseline adapted to new 45 ms route");
+    }
+
+    #[test]
+    fn sender_rtt_window_averages_samples_and_resets_on_retarget() {
+        let s = sender();
+        assert_eq!(s.take_rtt_window_ms(), None);
+        s.note_rtt_ms(20);
+        s.note_rtt_ms(40);
+        s.note_rtt_ms(30);
+        assert_eq!(s.take_rtt_window_ms(), Some(30));
+        assert_eq!(s.take_rtt_window_ms(), None);
+
+        s.note_rtt_ms(120);
+        s.set_tight_pacing(true);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(sock.local_addr().unwrap()).unwrap();
+        s.retarget(Arc::new(MediaSocket::plain(sock, "me")), None);
+        assert_eq!(s.take_rtt_window_ms(), None);
+        assert!(!s.tight_pacing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn frame_pacer_delivers_off_thread_with_zero_steady_allocs_and_clean_drop() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let s = Arc::new(VideoSender::new(Arc::new(MediaSocket::plain(tx, "me")), "me".into(), None));
+        // Unpaced (fps unset) so the test verifies async delivery + buffer recycling fast.
+        let mut pacer = FramePacer::start(s);
+
+        let payload = vec![0x42u8; 3_000];
+        // Warm up the recycled buffer pool.
+        for i in 0..8 {
+            assert_eq!(pacer.submit(1, i == 0, &payload), PacerSubmit::Queued);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Steady-state submits on the encoder thread allocate zero heap blocks.
+        let before = crate::test_alloc::allocations_on_this_thread();
+        for _ in 0..10 {
+            assert_eq!(pacer.submit(1, false, &payload), PacerSubmit::Queued);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let allocs = crate::test_alloc::allocations_on_this_thread() - before;
+        assert_eq!(allocs, 0, "steady FramePacer submits allocated {allocs} times");
+
+        // Drain socket to confirm packets actually arrived from `decibell-video-pacer`.
+        let mut got = 0usize;
+        let mut buf = [0u8; 2048];
+        rx.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while got < 18 * 3 && Instant::now() < deadline {
+            match rx.recv(&mut buf) {
+                Ok(n) if n > 0 => got += 1,
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(got >= 18 * 3, "expected at least 54 video chunks, got {got}");
+
+        // Drop joins `decibell-video-pacer` promptly.
+        let t0 = Instant::now();
+        drop(pacer);
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

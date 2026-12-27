@@ -46,7 +46,7 @@ use super::encoder_backend::{software_refusal, Backend, Candidate};
 pub use super::encoder_backend::StartedEncoder;
 use super::encoder_linux::{EncodedFrame, EncoderConfig, EncoderTarget, H264Encoder};
 use super::thumb_encode::{ThumbnailJob, ThumbnailSchedule, ThumbnailWorker};
-use super::video_pipeline::{BitrateController, PictureKbps, VideoSender};
+use super::video_pipeline::{BitrateController, FramePacer, PacerSubmit, PictureKbps, VideoSender};
 use crate::events;
 use crate::media::video_packet::WIRE_DESCRIPTION_MAGIC;
 
@@ -224,8 +224,9 @@ impl LinuxEncoderThread {
                 // thread while the app keeps claiming to stream. Contained,
                 // logged, and surfaced to the renderer below.
                 let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut pacer = FramePacer::start(cfg.video_sender.clone());
                     let mut next = |errors: &mut Vec<String>| open_next(&mut remaining, &config, errors);
-                    run_encode_loop(&mut encoder, &mut current, &mut next, input, &cfg, &stop_t, &fk_t, stream_start)
+                    run_encode_loop(&mut encoder, &mut current, &mut next, input, &cfg, Some(&mut pacer), &stop_t, &fk_t, stream_start)
                 }))
                 .unwrap_or_else(|panic| {
                     let msg = panic
@@ -259,7 +260,7 @@ impl LinuxEncoderThread {
                     let mut frames_sent = 0;
                     let mut emit_scratch = EmitScratch::default();
                     for ef in encoder.flush() {
-                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, stream_start, &mut frames_sent, &mut emit_scratch);
+                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, None, stream_start, &mut frames_sent, &mut emit_scratch);
                     }
                 }
             });
@@ -407,15 +408,18 @@ struct EmitScratch {
 /// Packetise + ship one encoded frame: UDP wire (with HEVC/AV1 keyframe
 /// description prefix) and the renderer self-preview TSFN. Takes the frame:
 /// the preview gets the encoder's own buffer once the wire is done with it.
+/// Returns `true` if the pacer shed a delta and wants a recovery keyframe.
+#[allow(clippy::too_many_arguments)]
 fn emit_encoded(
     mut ef: EncodedFrame,
     codec: u8,
     backend: Backend,
     cfg: &LinuxEncoderThreadConfig,
+    pacer: Option<&mut FramePacer>,
     stream_start: Instant,
     frames_sent: &mut u32,
     scratch: &mut EmitScratch,
-) {
+) -> bool {
     if ef.is_keyframe {
         scratch.tagged.clear();
         // Linux H.265 (`encoder_linux.rs`) always emits 4-byte length-prefixed
@@ -454,7 +458,16 @@ fn emit_encoded(
     } else {
         &ef.data
     };
-    cfg.video_sender.send_frame_paced(codec, ef.is_keyframe, wire);
+    let request_keyframe = match pacer {
+        Some(p) => matches!(
+            p.submit(codec, ef.is_keyframe, wire),
+            PacerSubmit::Shed { request_keyframe: true }
+        ),
+        None => {
+            cfg.video_sender.send_frame_paced(codec, ef.is_keyframe, wire);
+            false
+        }
+    };
     super::clip::recorder().record_own_video(
         codec,
         ef.is_keyframe,
@@ -484,6 +497,7 @@ fn emit_encoded(
     }
     // Counts frames put on the wire (telemetry), preview or not.
     *frames_sent += 1;
+    request_keyframe
 }
 
 /// What the encode loop needs of an encoder (the real one is `H264Encoder`;
@@ -542,6 +556,7 @@ fn run_encode_loop<E: FrameEncoder>(
     open_next: &mut dyn FnMut(&mut Vec<String>) -> Option<(E, EncoderChoice)>,
     capture: CaptureInput,
     cfg: &LinuxEncoderThreadConfig,
+    mut pacer: Option<&mut FramePacer>,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
     stream_start: Instant,
@@ -658,7 +673,9 @@ fn run_encode_loop<E: FrameEncoder>(
                             super::encoder_probe::note_working(current.candidate, current.codec);
                         }
                     }
-                    emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, stream_start, &mut frames_sent, &mut emit_scratch);
+                    if emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, pacer.as_deref_mut(), stream_start, &mut frames_sent, &mut emit_scratch) {
+                        force_keyframe.store(true, Ordering::Relaxed);
+                    }
                     next = encoder.receive_pending();
                 }
                 trial_failure = trial_verdict(proven, consecutive_failures, frames_in, cfg.fps, None);
@@ -711,9 +728,11 @@ fn run_encode_loop<E: FrameEncoder>(
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             let loss = cfg.video_sender.take_loss_window();
+            let rtt_ms = cfg.video_sender.take_rtt_window_ms();
             if cfg.adaptive_bitrate {
-                let _ = bitrate_ctrl.on_window(loss);
+                let _ = bitrate_ctrl.on_window_with_rtt(loss, rtt_ms);
                 cfg.video_sender.set_delta_fec(bitrate_ctrl.delta_fec_active());
+                cfg.video_sender.set_tight_pacing(bitrate_ctrl.is_delay_inflated());
                 let target_kbps = bitrate_ctrl.effective_picture_kbps();
                 let congested = bitrate_ctrl.is_congested();
                 cfg.video_sender
@@ -722,7 +741,7 @@ fn run_encode_loop<E: FrameEncoder>(
                     if encoder.set_bitrate_kbps(target_kbps) {
                         encoder_open_kbps = target_kbps;
                         log::info!(
-                            "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={})",
+                            "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={} rtt={:?} qdelay={:.0}ms)",
                             current.label,
                             target_kbps,
                             bitrate_ctrl.configured_kbps(),
@@ -730,6 +749,8 @@ fn run_encode_loop<E: FrameEncoder>(
                             loss.sent_packets,
                             loss.nack_packets,
                             loss.plis,
+                            rtt_ms,
+                            bitrate_ctrl.queuing_delay_ms(),
                         );
                     } else {
                         let reopen_target = bitrate_ctrl.current_kbps();
@@ -746,13 +767,15 @@ fn run_encode_loop<E: FrameEncoder>(
                                     encoder_open_kbps = reopen_target;
                                     last_bitrate_reopen = Some(Instant::now());
                                     log::info!(
-                                        "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
+                                        "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={} rtt={:?} qdelay={:.0}ms)",
                                         current.label,
                                         reopen_target,
                                         bitrate_ctrl.configured_kbps(),
                                         loss.sent_packets,
                                         loss.nack_packets,
                                         loss.plis,
+                                        rtt_ms,
+                                        bitrate_ctrl.queuing_delay_ms(),
                                     );
                                 }
                                 Err(e) => {
@@ -772,6 +795,9 @@ fn run_encode_loop<E: FrameEncoder>(
                     true,
                     congested,
                 );
+            } else if rtt_ms.is_some() {
+                let _ = bitrate_ctrl.on_window_with_rtt(loss, rtt_ms);
+                cfg.video_sender.set_tight_pacing(bitrate_ctrl.is_delay_inflated());
             }
             log::debug!(
                 "[encoder-linux] {} codec_byte={} {}x{}@{} picture {} kbps (configured {}, mode={}) frames_sent={} thumbs_sent={}",
@@ -1003,6 +1029,7 @@ mod tests {
             &mut next,
             CaptureInput { frames: frame_rx, end },
             &cfg,
+            None,
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             Instant::now(),
@@ -1107,6 +1134,7 @@ mod tests {
             &mut next,
             CaptureInput { frames: frame_rx, end },
             &cfg,
+            None,
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             Instant::now(),

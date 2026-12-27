@@ -43,8 +43,10 @@ pub(crate) enum Control {
         count: u16,
         indices: [u16; NACK_MAX_ENTRIES],
     },
-    /// Our media PING came back: the relay has bound this endpoint.
-    PingEcho,
+    /// Our media PING came back: the relay has bound this endpoint, and
+    /// `sent_ns` carries the echoed monotonic send timestamp (when the payload
+    /// is an 8-byte LE u64) for uplink queuing-delay (RTT) tracking.
+    PingEcho { sent_ns: Option<u64> },
     /// Authenticated remote game takeover input datagram for us (the host).
     RemoteInput {
         sender_uid: i64,
@@ -167,7 +169,17 @@ impl VideoRecvPath {
                 }
             }
         } else if packet_type == PACKET_TYPE_PING {
-            return Control::PingEcho;
+            let sent_ns = if dgram.len() >= super::packet::AUDIO_HEADER_SIZE + 8
+                && u16::from_le_bytes([dgram[35], dgram[36]]) == 8
+            {
+                Some(u64::from_le_bytes([
+                    dgram[37], dgram[38], dgram[39], dgram[40],
+                    dgram[41], dgram[42], dgram[43], dgram[44],
+                ]))
+            } else {
+                None
+            };
+            return Control::PingEcho { sent_ns };
         } else if (self.ring.is_some() && packet_type == PACKET_TYPE_REMOTE_INPUT_SEALED)
             || (self.ring.is_none() && packet_type == PACKET_TYPE_REMOTE_INPUT)
         {
@@ -676,8 +688,12 @@ mod tests {
             path.on_datagram(&nack.wire_bytes()[..crate::media::video_packet::NACK_HEADER_SIZE], &mut |_| {}),
             Control::None
         );
-        let ping = crate::media::packet::UdpAudioPacket::new_ping("me", 1).to_bytes();
-        assert_eq!(path.on_datagram(&ping, &mut |_| {}), Control::PingEcho);
+        let ping = crate::media::packet::UdpAudioPacket::new_ping("me", 123_456_789).to_bytes();
+        assert_eq!(
+            path.on_datagram(&ping, &mut |_| {}),
+            Control::PingEcho { sent_ns: Some(123_456_789) }
+        );
+        assert_eq!(path.on_datagram(&[PACKET_TYPE_PING, 0, 0], &mut |_| {}), Control::PingEcho { sent_ns: None });
         assert_eq!(path.on_datagram(&[], &mut |_| {}), Control::None);
     }
 

@@ -45,7 +45,7 @@ use super::encoder_backend::{Backend, Candidate, SOFTWARE_ENCODER};
 use super::gpu_pipeline::GpuDevice;
 use super::thumb_encode::{ThumbnailSchedule, ThumbnailWorker};
 use super::thumbnail::ThumbnailGenerator;
-use super::video_pipeline::{BitrateController, PictureKbps, VideoSender};
+use super::video_pipeline::{BitrateController, FramePacer, PacerSubmit, PictureKbps, VideoSender};
 use crate::events;
 
 /// Consecutive frames that may fail (dropped by the encoder, failed blit,
@@ -316,13 +316,18 @@ fn run_encode_loop(
     let stream_start = Instant::now();
     let mut last_pts: i64 = -1;
 
+    // Dedicated smooth packet pacer thread: decouples inter-burst sleeps from
+    // this encoder thread so capture/encode keep 100% of the frame interval
+    // while frames spread evenly across 80–85% of the interval.
+    let mut pacer = FramePacer::start(cfg.video_sender.clone());
+
     // Reusable scratch buffer for injecting our codec-standard encoder tag
     // into keyframes (delta frames bypass it completely with zero copies).
     let mut tagged_key: Vec<u8> = Vec::new();
     // Every encoded packet — from the per-frame drain and from the drain
     // send_bgra does when the encoder input is full — goes through here.
     let mut on_packet = |data: &[u8], is_key: bool, pkt_pts: i64| {
-        // Wire: packetise + UDP send.
+        // Wire: packetise + UDP send on `decibell-video-pacer`.
         proven.set(true);
         let codec_byte = wire_codec.get();
         let payload: &[u8] = if is_key
@@ -338,7 +343,9 @@ fn run_encode_loop(
         } else {
             data
         };
-        cfg.video_sender.send_frame_paced(codec_byte, is_key, payload);
+        if let PacerSubmit::Shed { request_keyframe: true } = pacer.submit(codec_byte, is_key, payload) {
+            force_keyframe.store(true, Ordering::Relaxed);
+        }
         super::clip::recorder().record_own_video(codec_byte, is_key, cfg.width, cfg.height, payload, None);
         // Self-preview: ship same encoded bytes to renderer via per-
         // stream Buffer TSFN keyed by local username. Convert
@@ -525,9 +532,11 @@ fn run_encode_loop(
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             let loss = cfg.video_sender.take_loss_window();
+            let rtt_ms = cfg.video_sender.take_rtt_window_ms();
             if cfg.adaptive_bitrate {
-                let _ = bitrate_ctrl.on_window(loss);
+                let _ = bitrate_ctrl.on_window_with_rtt(loss, rtt_ms);
                 cfg.video_sender.set_delta_fec(bitrate_ctrl.delta_fec_active());
+                cfg.video_sender.set_tight_pacing(bitrate_ctrl.is_delay_inflated());
                 let target_kbps = bitrate_ctrl.effective_picture_kbps();
                 let congested = bitrate_ctrl.is_congested();
                 cfg.video_sender
@@ -536,7 +545,7 @@ fn run_encode_loop(
                     if encoder.set_bitrate_kbps(target_kbps) {
                         encoder_open_kbps = target_kbps;
                         log::info!(
-                            "[encoder/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={})",
+                            "[encoder/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={} rtt={:?} qdelay={:.0}ms)",
                             encoder_name,
                             target_kbps,
                             bitrate_ctrl.configured_kbps(),
@@ -544,6 +553,8 @@ fn run_encode_loop(
                             loss.sent_packets,
                             loss.nack_packets,
                             loss.plis,
+                            rtt_ms,
+                            bitrate_ctrl.queuing_delay_ms(),
                         );
                     } else {
                         // AMF, Quick Sync, and SVT-AV1 read bit_rate only at open:
@@ -566,13 +577,15 @@ fn run_encode_loop(
                                     encoder_open_kbps = reopen_target;
                                     last_bitrate_reopen = Some(Instant::now());
                                     log::info!(
-                                        "[encoder/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
+                                        "[encoder/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={} rtt={:?} qdelay={:.0}ms)",
                                         encoder_name,
                                         reopen_target,
                                         bitrate_ctrl.configured_kbps(),
                                         loss.sent_packets,
                                         loss.nack_packets,
                                         loss.plis,
+                                        rtt_ms,
+                                        bitrate_ctrl.queuing_delay_ms(),
                                     );
                                 }
                                 Err(e) => {
@@ -592,6 +605,11 @@ fn run_encode_loop(
                     true,
                     congested,
                 );
+            } else if rtt_ms.is_some() {
+                // Manual bitrate keeps the encoder locked, but still tracks
+                // media RTT so keyframes switch to tight pacing under bloat.
+                let _ = bitrate_ctrl.on_window_with_rtt(loss, rtt_ms);
+                cfg.video_sender.set_tight_pacing(bitrate_ctrl.is_delay_inflated());
             }
             log::info!(
                 "[encoder] codec={} {}x{}@{} picture {} kbps (configured {}, mode={}) frames_sent={} dropped={} thumbs_sent={}",

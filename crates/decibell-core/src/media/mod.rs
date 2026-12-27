@@ -824,6 +824,11 @@ fn run_video_recv_thread(
     let mut media_ping_answered = false;
     let media_ping_interval = Duration::from_secs(3);
     const MEDIA_PING_INTERVAL_UNANSWERED: Duration = Duration::from_millis(500);
+    // While streaming, probe media RTT every 500 ms (45 B ≈ 0.7 kbps) so
+    // `BitrateController` can detect uplink router bufferbloat before packet
+    // loss occurs and protect concurrent game ping.
+    const MEDIA_PING_INTERVAL_STREAMING: Duration = Duration::from_millis(500);
+    const MAX_VALID_RTT_MS: u32 = 5_000;
 
     // The loop reads only once `wait` says a datagram is there; the read
     // timeout is a guard that never fires in normal operation (READ_GUARD).
@@ -846,20 +851,19 @@ fn run_video_recv_thread(
             break;
         }
 
-        let ping_every = if media_ping_answered {
-            media_ping_interval
-        } else {
+        let ping_every = if !media_ping_answered {
             MEDIA_PING_INTERVAL_UNANSWERED
+        } else if video_pipeline::has_active_sender() {
+            MEDIA_PING_INTERVAL_STREAMING
+        } else {
+            media_ping_interval
         };
         let media_ping_due = match last_media_ping {
             None => true,
             Some(t) => t.elapsed() >= ping_every,
         };
         if media_ping_due {
-            let ts_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
+            let ts_ns = ts_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             let ping = packet::UdpAudioPacket::new_ping(&sender_id, ts_ns);
             let _ = socket.send(&ping.to_bytes());
             last_media_ping = Some(Instant::now());
@@ -943,13 +947,24 @@ fn run_video_recv_thread(
                             video_pipeline::serve_nack(frame_id, &indices[..count as usize]);
                         }
                         // Our PING's echo: the relay only echoes to a bound
-                        // endpoint, so from here on the 3 s cadence will do.
+                        // endpoint, so from here on we're bound; feed the
+                        // measured media RTT into the active outgoing stream
+                        // for bufferbloat-aware congestion control.
                         // (Bind challenges are answered inside MediaSocket,
                         // which hands this loop an empty read for them.)
-                        video_recv::Control::PingEcho => {
+                        video_recv::Control::PingEcho { sent_ns } => {
                             if !media_ping_answered {
                                 media_ping_answered = true;
                                 bound.send_replace(true);
+                            }
+                            if let Some(sent_ns) = sent_ns {
+                                let now_ns = ts_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                if let Some(rtt_ns) = now_ns.checked_sub(sent_ns) {
+                                    let rtt_ms = (rtt_ns / 1_000_000) as u32;
+                                    if rtt_ms <= MAX_VALID_RTT_MS {
+                                        video_pipeline::note_media_rtt_ms(rtt_ms);
+                                    }
+                                }
                             }
                         }
                         video_recv::Control::RemoteInput {
@@ -1851,53 +1866,50 @@ impl Drop for AudioStreamEngine {
     }
 }
 
-/// Apply 4 MB send/recv buffers + DSCP EF (expedited forwarding)
-/// markings to the UDP socket so voice/media packets get priority
-/// queueing on a quality-of-service-aware network. Cross-platform:
-/// setsockopt on Unix, WSAIoctl + setsockopt on Windows.
-/// SIO_UDP_CONNRESET is also disabled on Windows so a bogus ICMP
-/// unreachable from one peer doesn't tear down the entire socket.
-/// Configure a voice UDP socket with 4 MB buffers, DSCP EF (`0xB8`, voice
-/// priority / WMM `AC_VO`), and Windows `SIO_UDP_CONNRESET` disabled.
+/// Configure a voice UDP socket with 4 MB recv / 512 KB send buffers,
+/// DSCP EF (`0xB8`, voice priority / WMM `AC_VO`), and Windows
+/// `SIO_UDP_CONNRESET` disabled.
 pub fn configure_udp_socket(socket: &UdpSocket) {
-    configure_udp_socket_with_tos(socket, 0xB8);
+    configure_udp_socket_opts(socket, 0xB8, 4 * 1024 * 1024, 512 * 1024);
 }
 
-/// Configure a video/media UDP socket with 4 MB buffers, DSCP AF41 (`0x88`,
-/// RFC 8837 interactive video / WMM `AC_VI` — prioritized over best-effort
-/// without contending with voice `AC_VO` or tripping EF policing), and Windows
-/// `SIO_UDP_CONNRESET` disabled.
+/// Configure a video/media UDP socket with 4 MB recv / 256 KB send buffers,
+/// best-effort DSCP (`0x00` / WMM `AC_BE` — so high-bitrate screen-share
+/// uploads never preempt unmarked best-effort game traffic on WMM Wi-Fi or
+/// QoS routers, and local kernel queueing stays bounded instead of holding
+/// seconds of buffered video), and Windows `SIO_UDP_CONNRESET` disabled.
 pub fn configure_media_udp_socket(socket: &UdpSocket) {
-    configure_udp_socket_with_tos(socket, 0x88);
+    configure_udp_socket_opts(socket, 0x00, 4 * 1024 * 1024, 256 * 1024);
 }
 
 /// Configure a bulk P2P transfer UDP socket with 4 MB buffers, standard
 /// best-effort DSCP (`0x00` — avoids router/ISP AF41 QoS policing on large
 /// file transfers), and Windows `SIO_UDP_CONNRESET` disabled.
 pub fn configure_bulk_udp_socket(socket: &UdpSocket) {
-    configure_udp_socket_with_tos(socket, 0x00);
+    configure_udp_socket_opts(socket, 0x00, 4 * 1024 * 1024, 4 * 1024 * 1024);
 }
 
-fn configure_udp_socket_with_tos(socket: &UdpSocket, dscp_tos: i32) {
+fn configure_udp_socket_opts(socket: &UdpSocket, dscp_tos: i32, rcvbuf: i32, sndbuf: i32) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let fd = socket.as_raw_fd();
-        let buf_size: libc::c_int = 4 * 1024 * 1024;
+        let rcv_size: libc::c_int = rcvbuf;
+        let snd_size: libc::c_int = sndbuf;
         let tos: libc::c_int = dscp_tos;
         unsafe {
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_RCVBUF,
-                &buf_size as *const _ as *const libc::c_void,
+                &rcv_size as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
-                &buf_size as *const _ as *const libc::c_void,
+                &snd_size as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
             libc::setsockopt(
@@ -1913,14 +1925,13 @@ fn configure_udp_socket_with_tos(socket: &UdpSocket, dscp_tos: i32) {
     {
         use std::os::windows::io::AsRawSocket;
         let sock = socket.as_raw_socket();
-        let buf_size: i32 = 4 * 1024 * 1024;
         unsafe {
             let _ = windows::Win32::Networking::WinSock::setsockopt(
                 windows::Win32::Networking::WinSock::SOCKET(sock as usize),
                 windows::Win32::Networking::WinSock::SOL_SOCKET as i32,
                 windows::Win32::Networking::WinSock::SO_RCVBUF as i32,
                 Some(std::slice::from_raw_parts(
-                    &buf_size as *const i32 as *const u8,
+                    &rcvbuf as *const i32 as *const u8,
                     std::mem::size_of::<i32>(),
                 )),
             );
@@ -1929,7 +1940,7 @@ fn configure_udp_socket_with_tos(socket: &UdpSocket, dscp_tos: i32) {
                 windows::Win32::Networking::WinSock::SOL_SOCKET as i32,
                 windows::Win32::Networking::WinSock::SO_SNDBUF as i32,
                 Some(std::slice::from_raw_parts(
-                    &buf_size as *const i32 as *const u8,
+                    &sndbuf as *const i32 as *const u8,
                     std::mem::size_of::<i32>(),
                 )),
             );
