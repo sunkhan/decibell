@@ -14,7 +14,7 @@
 //! when the pointer next moves, which is also what brings the overlays back.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,9 +77,6 @@ pub struct FocusView {
     rewind: Option<ActiveRewind>,
     /// Isolated scrubber bar entity (0 timers while Live & hidden).
     rewind_bar: Entity<RewindBar>,
-    /// Earliest time each currently live watched stream was observed in this session
-    /// (paired with `frame_crypto::earliest_clip_epoch` to bound late-joiner rewind depth).
-    stream_seen_since: HashMap<Uid, Instant>,
     /// `watching.fullscreen` at the last look (entering it arms the overlays' timer).
     fullscreen: bool,
     overlay: bool,
@@ -190,7 +187,6 @@ impl FocusView {
             shown: None,
             rewind: None,
             rewind_bar,
-            stream_seen_since: HashMap::new(),
             fullscreen: false,
             overlay: false,
             window_hovered: false,
@@ -268,11 +264,6 @@ impl FocusView {
         };
         let live: HashSet<Uid> =
             voice.streams.read(cx).session(connected.as_ref(), in_call).iter().map(|s| s.owner_uid).collect();
-        let now_seen = Instant::now();
-        self.stream_seen_since.retain(|u, _| live.contains(u));
-        for &u in &live {
-            self.stream_seen_since.entry(u).or_insert(now_seen);
-        }
         let focused = voice.watching.read(cx).focused.filter(|u| live.contains(u));
         self.nickname.follow(connected.as_ref().map(|k| k.0), focused.unwrap_or(0), cx);
         // Entering fullscreen: the overlays show for their 2.5 s and then go with the cursor,
@@ -308,8 +299,17 @@ impl FocusView {
             if self.shown.is_none() {
                 self.stats_timer = None;
                 self.hide_timer = None;
-            } else if self.stats && self.stats_timer.is_none() {
-                self.start_stats_timer(cx);
+                self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+            } else {
+                if self.stats && self.stats_timer.is_none() {
+                    self.start_stats_timer(cx);
+                }
+                if let Some(st) = self.current_rewind_bar_state(cx) {
+                    let want_timer = self.overlay && st.window_ms < st.max_ms;
+                    self.rewind_bar.update(cx, |bar, cx| bar.set_state(st, want_timer, cx));
+                } else {
+                    self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+                }
             }
             // Our own preview: the (global) stream-audio gain is muted while it shows, restored
             // when it goes (switching to someone else's, or leaving).
@@ -348,6 +348,9 @@ impl FocusView {
         self.hide_timer = None;
         if self.overlay {
             self.overlay = false;
+            if self.rewind.is_none() {
+                self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+            }
             cx.notify();
         }
     }
@@ -382,7 +385,7 @@ impl FocusView {
         let dvr_max_secs = clip_cfg.max_duration_secs.clamp(15, 60) as u32;
         let max_ms = (dvr_max_secs as u64) * 1000;
         let epoch_since = decibell_core::media::frame_crypto::earliest_clip_epoch().map(|(_, ts)| ts);
-        let seen_since = self.stream_seen_since.get(&uid).copied();
+        let seen_since = model.live.voice.streams.read(cx).seen_since(uid);
         let start = match (epoch_since, seen_since) {
             (Some(a), Some(b)) => a.max(b),
             (Some(a), None) => a,

@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use decibell_core::events::StreamInfoPayload;
 use gpui::{Context, EventEmitter, SharedString};
@@ -89,6 +90,10 @@ pub struct StreamsChanged {
 #[derive(Default)]
 pub struct StreamPresence {
     by_user: HashMap<Uid, StreamLocation>,
+    /// Earliest monotonic instant each currently live stream was observed with its current
+    /// `stream_id` and `clippable` window (survives focusing/unfocusing a stream so Live Rewind
+    /// knows the true buffered depth immediately when a viewer starts watching).
+    seen_since: HashMap<Uid, Instant>,
     /// Each channel's streams in the server's order (`activeStreams` keeps the list as it came).
     order: HashMap<VoiceKey, Vec<Uid>>,
     /// A DM call's streams (announced over central: STREAM_START / STREAM_STOP).
@@ -101,6 +106,11 @@ impl StreamPresence {
     /// Is `uid` live anywhere, and where (the profile popup's O(1) lookup).
     pub fn of_user(&self, uid: Uid) -> Option<&StreamLocation> {
         self.by_user.get(&uid)
+    }
+
+    /// Earliest monotonic instant `uid`'s current stream (and clippable DVR window) was observed.
+    pub fn seen_since(&self, uid: Uid) -> Option<Instant> {
+        self.seen_since.get(&uid).copied()
     }
 
     /// Whether `uid` is currently streaming in any voice channel or DM call.
@@ -141,22 +151,39 @@ impl StreamPresence {
     pub fn apply(&mut self, key: VoiceKey, streams: Vec<StreamInfo>, cx: &mut Context<Self>) -> HashSet<Uid> {
         let owners: HashSet<Uid> = streams.iter().map(|s| s.owner_uid).collect();
         let order: Vec<Uid> = streams.iter().map(|s| s.owner_uid).collect();
+        let now = Instant::now();
         let mut changed = self.order.get(&key) != Some(&order);
         let mut changed_uids: Vec<Uid> = Vec::new();
         self.order.insert(key.clone(), order);
         self.by_user.retain(|uid, l| {
             let remove = l.server == key.0 && l.channel == key.1 && !owners.contains(uid);
             if remove {
+                self.seen_since.remove(uid);
                 changed_uids.push(*uid);
                 changed = true;
             }
             !remove
         });
         for info in streams {
+            let uid = info.owner_uid;
             let location = StreamLocation { server: key.0, channel: key.1.clone(), info };
-            if self.by_user.get(&location.info.owner_uid) != Some(&location) {
-                changed_uids.push(location.info.owner_uid);
-                self.by_user.insert(location.info.owner_uid, location);
+            let reset_seen = match self.by_user.get(&uid) {
+                None => true,
+                Some(prev) => {
+                    prev.server != location.server
+                        || prev.channel != location.channel
+                        || prev.info.stream_id != location.info.stream_id
+                        || (!prev.info.clippable && location.info.clippable)
+                }
+            };
+            if reset_seen {
+                self.seen_since.insert(uid, now);
+            } else {
+                self.seen_since.entry(uid).or_insert(now);
+            }
+            if self.by_user.get(&uid) != Some(&location) {
+                changed_uids.push(uid);
+                self.by_user.insert(uid, location);
                 changed = true;
             }
         }
@@ -224,6 +251,7 @@ impl StreamPresence {
         self.by_user.retain(|uid, l| {
             let drop = l.server == server && !keep.is_some_and(|k| k.contains(&l.channel));
             if drop {
+                self.seen_since.remove(uid);
                 keys.push((l.server, l.channel.clone()));
                 uids.push(*uid);
             }
@@ -247,6 +275,7 @@ impl StreamPresence {
         uids.sort_unstable();
         uids.dedup();
         self.by_user.clear();
+        self.seen_since.clear();
         self.order.clear();
         self.call.clear();
         cx.emit(StreamsChanged { key: None, uids });
@@ -753,6 +782,38 @@ mod tests {
             let order: Vec<Uid> = p.session(Some(&lounge), false).iter().map(|s| s.owner_uid).collect();
             assert_eq!(order, [3, 2], "carol's (listed first) before bob's, not by stream id");
         });
+    }
+
+    #[gpui::test]
+    fn seen_since_persists_across_metadata_updates_and_resets_on_new_stream(cx: &mut TestAppContext) {
+        let p = cx.new(|_| StreamPresence::default());
+        let lounge: VoiceKey = (ServerId::from_central(1), "lounge".into());
+
+        // Stream starts clippable.
+        let mut s = info(7);
+        s.clippable = true;
+        p.update(cx, |p, cx| p.apply(lounge.clone(), vec![s.clone()], cx));
+        let first = p.read_with(cx, |p, _| p.seen_since(7)).expect("recorded on first sight");
+
+        // Watcher count updates for the same stream keep the original timestamp.
+        let mut s_watchers = s.clone();
+        s_watchers.watcher_count = 3;
+        p.update(cx, |p, cx| p.apply(lounge.clone(), vec![s_watchers], cx));
+        assert_eq!(p.read_with(cx, |p, _| p.seen_since(7)), Some(first));
+
+        // Stream stops -> cleared.
+        p.update(cx, |p, cx| p.apply(lounge.clone(), vec![], cx));
+        assert_eq!(p.read_with(cx, |p, _| p.seen_since(7)), None);
+
+        // Stream restarts non-clippable, then later turns clippable -> recorded cleanly.
+        let mut s2 = info(7);
+        s2.clippable = false;
+        p.update(cx, |p, cx| p.apply(lounge.clone(), vec![s2.clone()], cx));
+        let non_clip = p.read_with(cx, |p, _| p.seen_since(7)).expect("recorded");
+        s2.clippable = true;
+        p.update(cx, |p, cx| p.apply(lounge.clone(), vec![s2], cx));
+        let clip_on = p.read_with(cx, |p, _| p.seen_since(7)).expect("re-recorded when clippable turns on");
+        assert!(clip_on >= non_clip);
     }
 
     #[gpui::test]
