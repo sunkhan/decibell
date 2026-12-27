@@ -218,6 +218,7 @@ impl FocusView {
         // Dropped while our own preview has the gain at 0 (the watch list emptied: Stop watching,
         // Stop sharing, leaving): put the slider's value back, as the renderer's unmount cleanup
         // does, or every stream watched later is silent while its slider shows 100 %.
+        cx.set_global(ActiveFocusView(cx.entity().downgrade()));
         cx.on_release(|this, cx| {
             this.rewind = None;
             this.rewind_bar.update(cx, |b, _| b.stop_timer());
@@ -635,24 +636,91 @@ impl FocusView {
         }
     }
 
+    fn handle_rewind_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(uid) = self.focused() else {
+            return false;
+        };
+        let model = Model::global(cx);
+        if model.live.voice.takeover.read(cx).has_kb_mouse(uid)
+            || model.live.voice.annotations.read(cx).active
+        {
+            return false;
+        }
+        let available = self
+            .rewind_context(cx)
+            .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0)
+            || self.rewind.is_some();
+        if !available {
+            return false;
+        }
+        match key {
+            "left" => {
+                self.seek_relative_ms(-5_000, cx);
+                true
+            }
+            "right" => {
+                if self.rewind.is_some() {
+                    self.seek_relative_ms(5_000, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            "space" => {
+                self.handle_rewind_action(RewindAction::TogglePause, cx);
+                true
+            }
+            "end" => {
+                if self.rewind.is_some() {
+                    self.return_to_live(cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn seek_relative_ms(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
         let Some(ctx) = self.rewind_context(cx) else {
             return;
         };
-        let cur_behind = self
-            .rewind
-            .as_ref()
-            .filter(|rw| !rw.returning_to_live)
-            .map(|rw| rw.session.status().behind_live_ms())
-            .unwrap_or(0);
-        // delta_ms < 0 means jump further into the past (increase behind_live_ms).
-        let next_behind = (cur_behind as i64 - delta_ms).clamp(0, ctx.available_ms as i64) as u64;
-        if next_behind <= LIVE_SNAP_MS {
-            if self.rewind.is_some() {
+        let active_rw = self.rewind.as_ref().filter(|rw| !rw.returning_to_live);
+        let rewound = active_rw.is_some();
+        let (cur_behind, max_behind) = match active_rw {
+            Some(rw) => {
+                let st = rw.session.status();
+                let max_ms = if st.earliest_us > 0 && st.server_now_us > st.earliest_us {
+                    st.window_ms()
+                } else {
+                    ctx.available_ms
+                };
+                (st.behind_live_ms(), max_ms)
+            }
+            None => (0, ctx.available_ms),
+        };
+        match step_behind_live_ms(cur_behind, delta_ms, max_behind, rewound) {
+            StepOutcome::NoOp => {}
+            StepOutcome::ReturnToLive => {
                 self.return_to_live(cx);
             }
-        } else {
-            self.handle_rewind_action(RewindAction::ScrubCommit { offset_from_live_ms: next_behind }, cx);
+            StepOutcome::Seek { offset_from_live_ms } => {
+                if let Some(ref rw) = self.rewind {
+                    if rw.returning_to_live {
+                        self.exit_rewind_immediate(cx);
+                        self.start_rewind(offset_from_live_ms, false, cx);
+                    } else {
+                        let resume = rw.session.status().phase != RewindPhase::Paused;
+                        rw.session.seek_exact(offset_from_live_ms, resume);
+                        let st = rw.session.status();
+                        self.rewind_bar
+                            .update(cx, |bar, cx| bar.set_state(state_from_status(&st, false), true, cx));
+                    }
+                } else {
+                    self.start_rewind(offset_from_live_ms, false, cx);
+                }
+            }
         }
         self.poke(cx);
     }
@@ -700,6 +768,42 @@ impl FocusView {
             self.stage_size = size;
             cx.notify();
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOutcome {
+    NoOp,
+    ReturnToLive,
+    Seek { offset_from_live_ms: u64 },
+}
+
+/// Computes the target offset for a relative rewind/skip shortcut (`delta_ms < 0` rewinds
+/// further into the past; `delta_ms > 0` skips forward toward Live).
+/// Skipping forward when less than `delta_ms` behind Live (or landing within `LIVE_SNAP_MS`)
+/// returns to Live.
+fn step_behind_live_ms(cur_behind_ms: u64, delta_ms: i64, max_behind_ms: u64, rewound: bool) -> StepOutcome {
+    if delta_ms > 0 {
+        if !rewound {
+            return StepOutcome::NoOp;
+        }
+        let skip = delta_ms as u64;
+        if cur_behind_ms < skip || cur_behind_ms - skip <= LIVE_SNAP_MS {
+            StepOutcome::ReturnToLive
+        } else {
+            StepOutcome::Seek { offset_from_live_ms: cur_behind_ms - skip }
+        }
+    } else if delta_ms < 0 {
+        let next = cur_behind_ms
+            .saturating_add(delta_ms.unsigned_abs())
+            .min(max_behind_ms);
+        if next <= LIVE_SNAP_MS || (rewound && next == cur_behind_ms) {
+            StepOutcome::NoOp
+        } else {
+            StepOutcome::Seek { offset_from_live_ms: next }
+        }
+    } else {
+        StepOutcome::NoOp
     }
 }
 
@@ -833,6 +937,51 @@ pub use decibell_model::actions::voice::stream_gain_sent;
 /// after it (a rejoin, a channel switch, a DM call: audit 2, L-4).
 pub fn set_stream_volume(volume: f64, cx: &mut App) {
     decibell_model::actions::voice::set_stream_gain(volume, cx);
+}
+
+struct ActiveFocusView(gpui::WeakEntity<FocusView>);
+impl gpui::Global for ActiveFocusView {}
+
+/// Window-level keyboard shortcuts for a focused rewindable stream (`←` / `→` ±5 s,
+/// `Space` play/pause, `End` jump to Live). Called from the root element's bubble-phase
+/// `on_key_down` so shortcuts work even when `FocusView` itself doesn't hold keyboard focus
+/// (e.g. right after clicking a grid tile), without interfering with text inputs, modals,
+/// popovers, remote takeover, or live annotations.
+pub fn handle_window_key(event: &gpui::KeyDownEvent, window: &Window, cx: &mut App) -> bool {
+    let m = event.keystroke.modifiers;
+    if m.control || m.alt || m.shift || m.platform {
+        return false;
+    }
+    let key = event.keystroke.key.as_str();
+    if !matches!(key, "left" | "right" | "space" | "end") {
+        return false;
+    }
+    if decibell_text::input::text_field_focused(window)
+        || decibell_ui::topmost_modal(cx).is_some()
+        || decibell_ui::any_popover_open()
+    {
+        return false;
+    }
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        return false;
+    };
+    if model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
+        return false;
+    }
+    {
+        let overlays = model.overlays.read(cx);
+        if overlays.active_modal.is_some()
+            || overlays.profile_popup.is_some()
+            || overlays.context_menu.is_some()
+        {
+            return false;
+        }
+    }
+    let Some(weak) = cx.try_global::<ActiveFocusView>().map(|g| g.0.clone()) else {
+        return false;
+    };
+    weak.update(cx, |this, cx| this.handle_rewind_key(key, cx))
+        .unwrap_or(false)
 }
 
 /// Escape while the voice view is open steps back: fullscreen → windowed, then focused → grid.
@@ -1383,10 +1532,6 @@ impl Render for FocusView {
                 || rewind_ctx
                     .as_ref()
                     .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0));
-        let rewind_available = rewind_ctx
-            .as_ref()
-            .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0)
-            || self.rewind.is_some();
         let overlay_t = if growing {
             0.
         } else if rewind_bar_hovered || rewind_paused {
@@ -1584,32 +1729,11 @@ impl Render for FocusView {
                     crate::state::open_stream_menu(uid, bounds_for_key.get().center(), cx);
                     return;
                 }
-                if rewind_available && !takeover_kbm && !annotate_active {
-                    match e.keystroke.key.as_str() {
-                        "space" => {
-                            cx.stop_propagation();
-                            this.handle_rewind_action(RewindAction::TogglePause, cx);
-                            return;
-                        }
-                        "left" => {
-                            cx.stop_propagation();
-                            this.seek_relative_ms(-5_000, cx);
-                            return;
-                        }
-                        "right" => {
-                            cx.stop_propagation();
-                            this.seek_relative_ms(5_000, cx);
-                            return;
-                        }
-                        "end" => {
-                            if this.rewind.is_some() {
-                                cx.stop_propagation();
-                                this.return_to_live(cx);
-                                return;
-                            }
-                        }
-                        _ => {}
-                    }
+                let m = e.keystroke.modifiers;
+                if !m.control && !m.alt && !m.shift && !m.platform
+                    && this.handle_rewind_key(e.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
@@ -2111,5 +2235,42 @@ mod tests {
             }),
             Some(("10 Mbps (Manual)".into(), false))
         );
+    }
+
+    #[test]
+    fn relative_rewind_step_clamps_and_snaps_to_live_under_5s() {
+        use super::{StepOutcome, step_behind_live_ms};
+
+        // Live + Right arrow is a no-op.
+        assert_eq!(step_behind_live_ms(0, 5_000, 30_000, false), StepOutcome::NoOp);
+        // Live + Left arrow rewinds 5 s (or clamps to available window).
+        assert_eq!(
+            step_behind_live_ms(0, -5_000, 30_000, false),
+            StepOutcome::Seek { offset_from_live_ms: 5_000 }
+        );
+        assert_eq!(
+            step_behind_live_ms(0, -5_000, 3_200, false),
+            StepOutcome::Seek { offset_from_live_ms: 3_200 }
+        );
+        // Repeated Left arrows accumulate and stop at the oldest buffer edge without redundant seeks.
+        assert_eq!(
+            step_behind_live_ms(5_000, -5_000, 12_000, true),
+            StepOutcome::Seek { offset_from_live_ms: 10_000 }
+        );
+        assert_eq!(
+            step_behind_live_ms(10_000, -5_000, 12_000, true),
+            StepOutcome::Seek { offset_from_live_ms: 12_000 }
+        );
+        assert_eq!(step_behind_live_ms(12_000, -5_000, 12_000, true), StepOutcome::NoOp);
+
+        // Right arrow skips forward 5 s when >= 5 s + LIVE_SNAP_MS behind Live.
+        assert_eq!(
+            step_behind_live_ms(12_000, 5_000, 30_000, true),
+            StepOutcome::Seek { offset_from_live_ms: 7_000 }
+        );
+        // Less than 5 s in the past (or landing within LIVE_SNAP_MS) brings us Live.
+        assert_eq!(step_behind_live_ms(4_999, 5_000, 30_000, true), StepOutcome::ReturnToLive);
+        assert_eq!(step_behind_live_ms(2_000, 5_000, 30_000, true), StepOutcome::ReturnToLive);
+        assert_eq!(step_behind_live_ms(5_200, 5_000, 30_000, true), StepOutcome::ReturnToLive);
     }
 }

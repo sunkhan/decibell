@@ -157,6 +157,12 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
+                // Live Stream Rewind shortcuts (← / → ±5 s, Space pause/resume, End jump to Live)
+                // when a rewindable stream is focused and no text input/modal/popover took the key.
+                if decibell_voice::focus::handle_window_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if decibell_composer::type_to_focus(event, window, cx) {
                     cx.stop_propagation();
                     return;

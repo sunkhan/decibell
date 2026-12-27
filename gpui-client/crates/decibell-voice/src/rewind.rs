@@ -68,6 +68,9 @@ pub struct RewindStatus {
     pub earliest_us: i64,
     /// Current playback/scrub head in server monotonic microseconds.
     pub playhead_us: i64,
+    /// Requested offset behind live before the first `/dvr/meta` anchors `server_now_us`,
+    /// so rapid `←` / `→` presses accumulate accurately from frame 0.
+    pub pending_offset_ms: u64,
     /// True once the rewind decoder has presented at least one picture.
     pub has_picture: bool,
     /// Cached segment spans `[start_us, end_us]` for scrubber track tinting.
@@ -81,6 +84,9 @@ pub struct RewindStatus {
 impl RewindStatus {
     /// Current distance behind the estimated live edge, in milliseconds.
     pub fn behind_live_ms(&self) -> u64 {
+        if self.server_now_us <= 0 || self.playhead_us <= 0 {
+            return self.pending_offset_ms;
+        }
         let now_us = self.estimated_live_us();
         now_us.saturating_sub(self.playhead_us).max(0) as u64 / 1000
     }
@@ -156,6 +162,7 @@ impl RewindSession {
             server_now_us: 0,
             earliest_us: 0,
             playhead_us: 0,
+            pending_offset_ms: open.initial_offset_ms,
             has_picture: false,
             cached_ranges_us: Vec::new(),
             edge_nudged: false,
@@ -217,11 +224,21 @@ impl RewindSession {
     }
 
     pub fn seek_preview(&self, offset_from_live_ms: u64) {
+        if let Ok(mut s) = self.status.lock() {
+            s.pending_offset_ms = offset_from_live_ms;
+        }
         let _ = self.cmd_tx.send(Cmd::SeekPreview { offset_from_live_ms });
         self.unpark();
     }
 
     pub fn seek_exact(&self, offset_from_live_ms: u64, resume: bool) {
+        if let Ok(mut s) = self.status.lock() {
+            s.pending_offset_ms = offset_from_live_ms;
+            if s.server_now_us > 0 {
+                let live_us = s.estimated_live_us();
+                s.playhead_us = live_us.saturating_sub((offset_from_live_ms as i64) * 1000);
+            }
+        }
         let _ = self.cmd_tx.send(Cmd::SeekExact { offset_from_live_ms, resume });
         self.unpark();
     }
@@ -1610,5 +1627,27 @@ mod tests {
         let t1 = t0 + Duration::from_millis(50);
         let pts = RewindTiming::clock_pts_locked(&mut st, t1).expect("clock pts");
         assert!(pts >= 1_049_000, "clock must advance via wall_anchor when audio is silent, got {pts}");
+    }
+
+    #[test]
+    fn behind_live_uses_pending_offset_before_meta_arrives() {
+        let now = Instant::now();
+        let mut st = RewindStatus {
+            phase: RewindPhase::Loading,
+            dvr_max_secs: 30,
+            server_now_us: 0,
+            earliest_us: 0,
+            playhead_us: 0,
+            pending_offset_ms: 5_000,
+            has_picture: false,
+            cached_ranges_us: Vec::new(),
+            edge_nudged: false,
+            updated_at: now,
+        };
+        assert_eq!(st.behind_live_ms(), 5_000);
+        st.server_now_us = 20_000_000;
+        st.earliest_us = 1_000_000;
+        st.playhead_us = 10_000_000;
+        assert!(st.behind_live_ms() >= 10_000);
     }
 }
