@@ -31,14 +31,22 @@ pub struct SoundboardPlayingChanged {
     pub playing: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhisperingChanged {
+    pub uid: Uid,
+    pub whispering: bool,
+}
+
 #[derive(Default)]
 pub struct Speaking {
     speaking: HashSet<Uid>,
     soundboard: HashSet<Uid>,
+    whispering: HashSet<Uid>,
 }
 
 impl EventEmitter<SpeakingChanged> for Speaking {}
 impl EventEmitter<SoundboardPlayingChanged> for Speaking {}
+impl EventEmitter<WhisperingChanged> for Speaking {}
 
 impl Speaking {
     pub fn is_speaking(&self, uid: Uid) -> bool {
@@ -49,8 +57,12 @@ impl Speaking {
         self.soundboard.contains(&uid)
     }
 
+    pub fn is_whispering(&self, uid: Uid) -> bool {
+        self.whispering.contains(&uid)
+    }
+
     pub fn is_active(&self, uid: Uid) -> bool {
-        self.speaking.contains(&uid) || self.soundboard.contains(&uid)
+        self.speaking.contains(&uid) || self.soundboard.contains(&uid) || self.whispering.contains(&uid)
     }
 
     pub fn speakers(&self) -> impl Iterator<Item = Uid> + '_ {
@@ -76,6 +88,15 @@ impl Speaking {
         }
     }
 
+    /// Active whisper transition for `uid` (drives the purple glow ring).
+    pub fn set_whispering(&mut self, uid: Uid, whispering: bool, cx: &mut Context<Self>) {
+        let changed = if whispering { self.whispering.insert(uid) } else { self.whispering.remove(&uid) };
+        if changed {
+            cx.emit(WhisperingChanged { uid, whispering });
+            cx.notify();
+        }
+    }
+
     /// A new session starts silent; one that carries on through a moderator's move keeps
     /// `keep` (ourselves, talking: the engine doesn't announce us again).
     pub fn reset(&mut self, keep: Option<Uid>, cx: &mut Context<Self>) {
@@ -88,6 +109,12 @@ impl Speaking {
         let sb_gone: Vec<Uid> = self.soundboard.drain().collect();
         for uid in sb_gone {
             cx.emit(SoundboardPlayingChanged { uid, playing: false });
+        }
+        let kept_w = keep.filter(|uid| self.whispering.contains(uid));
+        let w_gone: Vec<Uid> = self.whispering.iter().copied().filter(|u| Some(*u) != kept_w).collect();
+        for uid in w_gone {
+            self.whispering.remove(&uid);
+            cx.emit(WhisperingChanged { uid, whispering: false });
         }
         cx.notify();
     }

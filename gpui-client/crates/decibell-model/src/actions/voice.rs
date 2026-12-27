@@ -150,6 +150,9 @@ pub fn enter_channel(model: &Model, key: VoiceKey, optimistic: bool, suppressed:
         // on through a move doesn't announce us again while we talk.
         let keep = (!optimistic && me > 0).then_some(me);
         voice.speaking.update(cx, |s, cx| s.reset(keep, cx));
+        if optimistic {
+            voice.whisper_list.update(cx, |w, cx| w.clear(cx));
+        }
         voice.thumbnails.update(cx, |t, _| t.requested.clear());
     }
     let roster: HashSet<Uid> = voice.rosters.read(cx).roster(&key).iter().copied().collect();
@@ -199,6 +202,7 @@ pub fn disconnect(model: &Model, cx: &mut App) {
     voice.session.update(cx, |s, cx| s.disconnect(cx));
     voice.participants.update(cx, |p, cx| p.clear(cx));
     voice.speaking.update(cx, |s, cx| s.reset(None, cx));
+    voice.whisper_list.update(cx, |w, cx| w.clear(cx));
     voice.watching.update(cx, |w, cx| w.reset(cx));
     voice.annotations.update(cx, |a, cx| a.clear_all(cx));
     voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
@@ -962,6 +966,39 @@ pub fn toggle_local_mute(uid: Uid, cx: &mut App) {
         }, cx)
     });
     push_user_gain(&model, uid, cx);
+}
+
+/// Toggle `uid` in our in-session whisper list (middle-click or right-click menu).
+/// Only applies while connected to a community voice channel and never targets ourselves.
+pub fn toggle_whisper_target(uid: Uid, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let me = model.auth.read(cx).uid;
+    if uid <= 0 || uid == me {
+        return;
+    }
+    if model.live.voice.session.read(cx).channel.is_none() {
+        return;
+    }
+    let targets = model.live.voice.whisper_list.update(cx, |w, cx| {
+        w.toggle(uid, cx);
+        w.targets()
+    });
+    fire(
+        "set_whisper_targets",
+        api::voice::set_whisper_targets(api::voice::SetWhisperTargetsArgs { target_uids: targets }),
+        cx,
+    );
+}
+
+/// Wipe our in-session whisper list and sync the empty list to the community server.
+pub fn clear_whisper_targets(cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    model.live.voice.whisper_list.update(cx, |w, cx| w.clear(cx));
+    fire(
+        "set_whisper_targets",
+        api::voice::set_whisper_targets(api::voice::SetWhisperTargetsArgs { target_uids: Vec::new() }),
+        cx,
+    );
 }
 
 // ── Audio settings (Settings → Audio) ───────────────────────────────────────

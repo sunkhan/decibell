@@ -19,8 +19,9 @@ use decibell_core::api;
 use decibell_model::live::presence::UserActivity;
 use decibell_model::live::voice::gain;
 use decibell_model::live::voice::rosters::{VoiceRosterEvent, VoiceUserState};
-use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged, WhisperingChanged};
 use decibell_model::live::voice::streams::StreamsChanged;
+use decibell_model::live::voice::whisper::WhisperTargetChanged;
 use decibell_model::stores::community::{Channel, ChannelKind, Community};
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::notifications::{NotificationKey, NotificationLevel, NotificationSettingsEvent, unix_now_secs};
@@ -194,6 +195,8 @@ impl ChannelSidebar {
             })
             .event(&voice.speaking, cx, |this, e: &SpeakingChanged| this.speakers.contains(&e.uid))
             .event(&voice.speaking, cx, |this, e: &SoundboardPlayingChanged| this.speakers.contains(&e.uid))
+            .event(&voice.speaking, cx, |this, e: &WhisperingChanged| this.speakers.contains(&e.uid))
+            .event(&voice.whisper_list, cx, |this, e: &WhisperTargetChanged| this.speakers.contains(&e.uid))
             .event(&model.read_state, cx, |this, e: &ReadStateEvent| match e {
                 ReadStateEvent::ChannelChanged(s, _) | ReadStateEvent::ServerChanged(s) => Some(*s) == this.nav.1,
                 ReadStateEvent::Reset => true,
@@ -549,6 +552,7 @@ struct DragGhost {
     name: SharedString,
     is_speaking: bool,
     is_soundboard: bool,
+    is_whispering: bool,
     live: bool,
     local_mute: bool,
     state: VoiceUserState,
@@ -561,7 +565,9 @@ impl Render for DragGhost {
         let t = crate::ink::base(cx);
         let text_member = cx.theme().scaled.text_member;
         let border = decibell_ui::motion::mix(t.color_border, t.color_text_bright, 0.14);
-        let ghost_ring = if self.is_soundboard {
+        let ghost_ring = if self.is_whispering {
+            Some(t.color_whisper)
+        } else if self.is_soundboard {
             Some(t.color_soundboard)
         } else if self.is_speaking {
             Some(t.color_success)
@@ -893,11 +899,16 @@ impl Render for ChannelSidebar {
             let movable = can_move_in(&c.id);
             let only_leaving = list.is_empty();
             let mut items = Vec::with_capacity(list.len() + leaving_here.len());
+            let whisper_list = voice.whisper_list.read(cx);
             for (index, (uid, fallback, state)) in list.into_iter().enumerate() {
                 people.insert(uid);
                 let is_speaking = is_connected && speaking.is_speaking(uid);
                 let is_soundboard = is_connected && speaking.is_soundboard(uid);
-                let member_ring = if is_soundboard {
+                let is_whispering = is_connected && speaking.is_whispering(uid);
+                let is_whisper_target = is_connected && uid != me && whisper_list.contains(uid);
+                let member_ring = if is_whispering {
+                    Some(t.color_whisper)
+                } else if is_soundboard {
                     Some(t.color_soundboard)
                 } else if is_speaking {
                     Some(t.color_success)
@@ -985,6 +996,36 @@ impl Render for ChannelSidebar {
                             open_user_menu(uid, e.position, Some(server), cx);
                         }
                     })
+                    .when(is_connected && uid != me, |this| {
+                        this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                            cx.stop_propagation();
+                            actions::voice::toggle_whisper_target(uid, cx);
+                        })
+                    })
+                    .when(is_whisper_target, |this| {
+                        let whisper_col = t.color_whisper;
+                        this.child(
+                            div()
+                                .id(("voice-whisper-marker", uid as u64))
+                                .absolute()
+                                .left(px(-5.))
+                                .top_0()
+                                .bottom_0()
+                                .my_auto()
+                                .w(px(3.))
+                                .h(px(14.))
+                                .rounded_full()
+                                .bg(whisper_col)
+                                .shadow(vec![gpui::BoxShadow {
+                                    color: whisper_col.opacity(0.6),
+                                    offset: point(px(0.), px(0.)),
+                                    blur_radius: px(4.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .tooltip(title_tooltip("In whisper list (middle-click to remove)")),
+                        )
+                    })
                     .when(can_move_member(me, owner, uid, movable, &hierarchy), |this| {
                         let sidebar = sidebar.clone();
                         let bounds = bounds.clone();
@@ -1006,6 +1047,7 @@ impl Render for ChannelSidebar {
                                 name: drag.name.clone(),
                                 is_speaking,
                                 is_soundboard,
+                                is_whispering,
                                 live,
                                 local_mute,
                                 state,

@@ -13,11 +13,24 @@ use std::time::Instant;
 pub enum Gate {
     /// Voice-activity mode, nothing held: the VAD threshold decides.
     Vad,
-    /// Push-to-talk held (or inside its release delay): transmit,
-    /// threshold ignored.
+    /// Push-to-talk (or push-to-whisper with targets) held (or inside its release delay):
+    /// transmit, threshold ignored.
     Open,
-    /// Push-to-talk mode with the key up, or push-to-mute held.
+    /// Push-to-talk mode with the key up, push-to-mute held, or push-to-whisper held
+    /// with an empty whisper list.
     Closed,
+}
+
+/// What Push-to-Whisper says for the current frame in a community voice channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhisperRoute {
+    /// Not whispering — route normally to the voice channel.
+    Normal,
+    /// Whispering to at least one target — force gate open and send whisper packets.
+    Whisper,
+    /// Push-to-Whisper held (or in release tail) with an empty whisper list — stay silent
+    /// and never leak to the channel.
+    SuppressedEmpty,
 }
 
 pub const DEFAULT_RELEASE_DELAY_MS: u32 = 100;
@@ -31,6 +44,12 @@ pub struct GateState {
     /// 0 can mean "never released".
     released_at: AtomicU64,
     ptm_held: AtomicBool,
+    whisper_held: AtomicBool,
+    /// Clock reading (ms) at the last push-to-whisper release, +1 so that
+    /// 0 can mean "never released".
+    whisper_released_at: AtomicU64,
+    /// True while our in-session whisper list has at least one target uid.
+    whisper_has_targets: AtomicBool,
 }
 
 impl GateState {
@@ -41,6 +60,9 @@ impl GateState {
             release_delay_ms: AtomicU32::new(DEFAULT_RELEASE_DELAY_MS),
             released_at: AtomicU64::new(0),
             ptm_held: AtomicBool::new(false),
+            whisper_held: AtomicBool::new(false),
+            whisper_released_at: AtomicU64::new(0),
+            whisper_has_targets: AtomicBool::new(false),
         }
     }
 
@@ -61,6 +83,30 @@ impl GateState {
         self.ptm_held.store(held, Ordering::Relaxed);
     }
 
+    pub fn set_whisper_held(&self, held: bool, now_ms: u64) {
+        let was = self.whisper_held.swap(held, Ordering::AcqRel);
+        if was && !held {
+            self.whisper_released_at.store(now_ms + 1, Ordering::Release);
+        }
+    }
+
+    pub fn set_whisper_has_targets(&self, has_targets: bool) {
+        self.whisper_has_targets.store(has_targets, Ordering::Release);
+    }
+
+    pub fn whisper_has_targets(&self) -> bool {
+        self.whisper_has_targets.load(Ordering::Acquire)
+    }
+
+    fn whisper_active_at(&self, now_ms: u64) -> bool {
+        if self.whisper_held.load(Ordering::Acquire) {
+            return true;
+        }
+        let released = self.whisper_released_at.load(Ordering::Acquire);
+        let delay = self.release_delay_ms.load(Ordering::Relaxed) as u64;
+        released != 0 && now_ms + 1 < released + delay
+    }
+
     pub fn gate_at(&self, now_ms: u64) -> Gate {
         if self.ptm_held.load(Ordering::Relaxed) {
             return Gate::Closed;
@@ -78,6 +124,22 @@ impl GateState {
         } else {
             Gate::Closed
         }
+    }
+
+    /// Resolve both the effective microphone gate and whisper routing for one frame.
+    /// `in_community_voice`: whispers only apply inside a community voice channel (never a DM call).
+    pub fn resolve_at(&self, now_ms: u64, in_community_voice: bool) -> (Gate, WhisperRoute) {
+        if self.ptm_held.load(Ordering::Relaxed) {
+            return (Gate::Closed, WhisperRoute::Normal);
+        }
+        if in_community_voice && self.whisper_active_at(now_ms) {
+            if self.whisper_has_targets.load(Ordering::Acquire) {
+                return (Gate::Open, WhisperRoute::Whisper);
+            } else {
+                return (Gate::Closed, WhisperRoute::SuppressedEmpty);
+            }
+        }
+        (self.gate_at(now_ms), WhisperRoute::Normal)
     }
 }
 
@@ -100,8 +162,24 @@ pub fn set_ptm_held(held: bool) {
     STATE.set_ptm_held(held);
 }
 
+pub fn set_whisper_held(held: bool) {
+    STATE.set_whisper_held(held, now_ms());
+}
+
+pub fn set_whisper_has_targets(has_targets: bool) {
+    STATE.set_whisper_has_targets(has_targets);
+}
+
+pub fn whisper_has_targets() -> bool {
+    STATE.whisper_has_targets()
+}
+
 pub fn gate() -> Gate {
     STATE.gate_at(now_ms())
+}
+
+pub fn resolve(in_community_voice: bool) -> (Gate, WhisperRoute) {
+    STATE.resolve_at(now_ms(), in_community_voice)
 }
 
 #[cfg(test)]
@@ -157,8 +235,29 @@ mod tests {
         s.set_mode(true, 100);
         s.set_ptt_held(true, 0);
         assert_eq!(s.gate_at(0), Gate::Closed);
+        s.set_whisper_has_targets(true);
+        s.set_whisper_held(true, 0);
+        assert_eq!(s.resolve_at(0, true), (Gate::Closed, WhisperRoute::Normal));
         s.set_ptm_held(false);
-        assert_eq!(s.gate_at(0), Gate::Open);
+        assert_eq!(s.resolve_at(0, true), (Gate::Open, WhisperRoute::Whisper));
+    }
+
+    #[test]
+    fn push_to_whisper_forces_open_with_targets_and_silences_when_empty() {
+        let s = GateState::new();
+        // Empty whisper list in VAD mode: holding whisper suppresses channel broadcast.
+        s.set_whisper_held(true, 100);
+        assert_eq!(s.resolve_at(100, true), (Gate::Closed, WhisperRoute::SuppressedEmpty));
+        // Outside community voice (DM call): whisper is a no-op.
+        assert_eq!(s.resolve_at(100, false), (Gate::Vad, WhisperRoute::Normal));
+        // Add targets: opens gate and routes as Whisper (even in PTT mode without PTT held).
+        s.set_mode(true, 100);
+        s.set_whisper_has_targets(true);
+        assert_eq!(s.resolve_at(150, true), (Gate::Open, WhisperRoute::Whisper));
+        // Release delay keeps whisper route active for 100ms, then closes cleanly.
+        s.set_whisper_held(false, 200);
+        assert_eq!(s.resolve_at(299, true), (Gate::Open, WhisperRoute::Whisper));
+        assert_eq!(s.resolve_at(300, true), (Gate::Closed, WhisperRoute::Normal));
     }
 
     #[test]

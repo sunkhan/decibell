@@ -36,6 +36,8 @@ pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
 pub const PACKET_TYPE_ANNOTATION: u8 = 14;
 /// Lightweight ACK for reliable P2P DM call `PACKET_TYPE_ANNOTATION` datagrams.
 pub const PACKET_TYPE_ANNOTATION_ACK: u8 = 15;
+/// Voice whisper audio (plain, same header as AUDIO).
+pub const PACKET_TYPE_WHISPER_AUDIO: u8 = 16;
 pub const ANN_FLAG_RELIABLE: u8 = 1 << 0;
 pub const ANN_FLAG_POLICY_UPDATE: u8 = 1 << 1;
 pub const ANN_FLAG_POLICY_ENABLED: u8 = 1 << 2;

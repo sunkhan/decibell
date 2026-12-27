@@ -53,7 +53,13 @@ enum UdpPacketType : uint8_t {
     // REMOTE_INPUT rides inside P2P DM MediaSocket::Sealed; REMOTE_INPUT_SEALED
     // carries an MLS-sealed payload over the community media UDP relay.
     REMOTE_INPUT = 12,
-    REMOTE_INPUT_SEALED = 13
+    REMOTE_INPUT_SEALED = 13,
+    // 14 = ANNOTATION, 15 = ANNOTATION_ACK (P2P DM call MediaSocket::Sealed only)
+    // Voice whispers: same header as AUDIO / AUDIO_SEALED, relayed strictly to
+    // sessions whose uid is in the sender's whisper_targets_ list and never
+    // recorded into the shared channel DVR ring.
+    WHISPER_AUDIO = 16,
+    WHISPER_AUDIO_SEALED = 17
 };
 
 // Random cookie: 8 bytes, as QUIC's PATH_CHALLENGE. An off-path guesser

@@ -2698,6 +2698,71 @@ def test_mls_delivery_service():
     for c in (ann, bob, cid, owner): c.close()
 
 
+def test_voice_whispers():
+    print("[Whispers] relay isolation, target leave/rejoin persistence, sender leave wipe")
+    owner = Client("alice"); assert auth_ok(owner)[0]
+    ann = join("w_ann", owner); bob = join("w_bob", owner); cid = join("w_cid", owner)
+    for c in (ann, bob, cid):
+        c.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id="voice-lounge"))
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE,
+               pred=lambda p: {"w_ann", "w_bob", "w_cid"} <= set(p.voice_presence_update.active_users))
+    ua = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); ua.bind((HOST, 0)); ua.settimeout(0.5)
+    ub = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); ub.bind((HOST, 0)); ub.settimeout(0.5)
+    uc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); uc.bind((HOST, 0)); uc.settimeout(0.5)
+    udp_bind(ua, ann.jwt, 8083); udp_bind(ub, bob.jwt, 8083); udp_bind(uc, cid.jwt, 8083)
+
+    def whisper_pkt(jwt_token, seq, payload, ptype=17):
+        return bytes([ptype]) + udp_key(jwt_token) + struct.pack("<HH", seq, len(payload)) + payload
+
+    def try_recv(sk):
+        try:
+            return sk.recv(2048)
+        except socket.timeout:
+            return b""
+
+    # Empty whisper list: dropped, nobody hears anything
+    ua.sendto(whisper_pkt(ann.jwt, 1, b"secret-0"), (HOST, 8083))
+    check("empty whisper list drops whisper for bob", try_recv(ub) == b"")
+    check("empty whisper list drops whisper for cid", try_recv(uc) == b"")
+
+    # Whisper list [bob]: only bob receives WHISPER_AUDIO_SEALED (17), cid gets zero bytes
+    ann.send(pb.Packet.WHISPER_LIST_UPDATE, whisper_list_update=pb.WhisperListUpdate(target_uids=[uid_for("w_bob")]))
+    time.sleep(0.1)
+    ua.sendto(whisper_pkt(ann.jwt, 2, b"secret-1"), (HOST, 8083))
+    got_b = try_recv(ub)
+    got_c = try_recv(uc)
+    check("listed target receives WHISPER_AUDIO_SEALED", got_b[:1] == b"\x11"
+          and got_b[1:33].rstrip(b"\0") == str(uid_for("w_ann")).encode() and got_b[-8:] == b"secret-1")
+    check("non-listed peer receives zero bytes while whispering", got_c == b"")
+
+    # Target bob leaves and rejoins voice: stays in ann's whisper list
+    bob.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, pred=lambda p: "w_bob" not in p.voice_presence_update.active_users)
+    bob.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id="voice-lounge"))
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, pred=lambda p: "w_bob" in p.voice_presence_update.active_users)
+    udp_bind(ub, bob.jwt, 8083)
+    ua.sendto(whisper_pkt(ann.jwt, 3, b"secret-2"), (HOST, 8083))
+    got_b = try_recv(ub)
+    got_c = try_recv(uc)
+    check("target still whispered after target leave+rejoin", got_b[:1] == b"\x11" and got_b[-8:] == b"secret-2")
+    check("non-listed peer still gets nothing after target rejoin", got_c == b"")
+
+    # Sender ann leaves and rejoins voice: ann's whisper list is wiped
+    ann.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, pred=lambda p: "w_ann" not in p.voice_presence_update.active_users)
+    ann.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id="voice-lounge"))
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, pred=lambda p: "w_ann" in p.voice_presence_update.active_users)
+    udp_bind(ua, ann.jwt, 8083)
+    ua.sendto(whisper_pkt(ann.jwt, 4, b"secret-3"), (HOST, 8083))
+    check("sender leave+rejoin wipes whisper list", try_recv(ub) == b"")
+
+    for c in (ann, bob, cid):
+        c.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, pred=lambda p: len(p.voice_presence_update.active_users) == 0)
+    for sk in (ua, ub, uc): sk.close()
+    for c in (ann, bob, cid, owner): c.close()
+
+
 def attachment_http(user, method, path, extra_headers="", body=b""):
     """One request against the attachment HTTP endpoint as `user`."""
     sk = raw_tls(8085)
@@ -5511,6 +5576,7 @@ if __name__ == "__main__":
         test_udp_relay()
         test_udp_return_routability()
         test_mls_delivery_service()
+        test_voice_whispers()
         test_v3_invites_and_nicknames()
         test_v3_peer_management()
         test_v3_voice_split_and_passes()

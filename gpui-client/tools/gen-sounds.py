@@ -362,6 +362,14 @@ def build_velvet_rhodes() -> list[tuple[str, float, float | None, np.ndarray]]:
         ("ptt_deactivate", -22.5, None, place([
             (0.000, synth_soft_switch(bright=False, pitch_hz=440.0, duration=0.042, seed=28)),
         ], pad_tail_ms=8)),
+        ("whisper_activate", -21.5, None, wet(place([
+            (0.000, synth_soft_switch(bright=True, pitch_hz=860.0, duration=0.042, seed=57) * 0.65),
+            (0.000, synth_rhodes(note("A5"), 0.085, tau_ms=22, bark=0.16, tine=0.42, seed=58) * 0.55),
+        ]), 0.08, 22)),
+        ("whisper_deactivate", -22.5, None, wet(place([
+            (0.000, synth_soft_switch(bright=False, pitch_hz=560.0, duration=0.042, seed=59) * 0.65),
+            (0.000, synth_rhodes(note("E5"), 0.075, tau_ms=18, bark=0.14, tine=0.28, seed=60) * 0.50),
+        ]), 0.06, 18)),
 
         # Streams
         ("stream_start", -16.0, None, wet(place([
@@ -404,7 +412,7 @@ def main() -> None:
         sz = dest.stat().st_size
         total_bytes += sz
         print(f"  {dest.name:20s}  {len(mastered) / SR * 1000:5.0f} ms  ({sz // 1024:3d} KB)")
-    print(f"\nGenerated 17 Velvet Rhodes WAVs in {out_dir} ({total_bytes / 1024:.0f} KB total)")
+    print(f"\nGenerated {len(list(out_dir.glob('*.wav')))} Velvet Rhodes WAVs in {out_dir} ({total_bytes / 1024:.0f} KB total)")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,8 @@ pub const PACKET_TYPE_AUDIO_SEALED: u8 = 7;
 pub const PACKET_TYPE_STREAM_AUDIO_SEALED: u8 = 8;
 pub const PACKET_TYPE_VIDEO_SEALED: u8 = 9;
 pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
+/// Sealed voice whisper audio (same header as AUDIO_SEALED; relayed strictly to whisper targets).
+pub const PACKET_TYPE_WHISPER_AUDIO_SEALED: u8 = 17;
 /// Community `.dcdvr` clip record type carrying an MLS-sealed `STREAM_ANNOTATION`.
 pub const PACKET_TYPE_ANNOTATION_SEALED: u8 = 22;
 
@@ -90,6 +92,7 @@ pub enum Kind {
     RemoteInput,
     PluginData,
     Annotation,
+    Whisper,
 }
 
 impl Kind {
@@ -101,6 +104,7 @@ impl Kind {
             Kind::RemoteInput => b"remote-input",
             Kind::PluginData => b"plugin-data",
             Kind::Annotation => b"annotation",
+            Kind::Whisper => b"whisper",
         }
     }
     pub fn packet_type(self) -> u8 {
@@ -109,6 +113,7 @@ impl Kind {
             Kind::StreamAudio => PACKET_TYPE_STREAM_AUDIO_SEALED,
             Kind::Video => PACKET_TYPE_VIDEO_SEALED,
             Kind::RemoteInput => PACKET_TYPE_REMOTE_INPUT_SEALED,
+            Kind::Whisper => PACKET_TYPE_WHISPER_AUDIO_SEALED,
             // TCP-only (`STREAM_PLUGIN_DATA` / `STREAM_ANNOTATION`): no UDP packet type byte.
             Kind::PluginData | Kind::Annotation => 0,
         }
@@ -121,6 +126,7 @@ impl Kind {
             Kind::RemoteInput => 3,
             Kind::PluginData => 4,
             Kind::Annotation => 5,
+            Kind::Whisper => 6,
         }
     }
 }
@@ -257,8 +263,8 @@ pub struct MemberKeys {
     /// Pre-expanded AES-256-GCM ciphers indexed by `Kind::index()` so media
     /// hot paths (120 fps video, 50 Hz audio, remote input, annotations)
     /// never re-run AES-256 key schedule expansion per frame or packet.
-    ciphers: Arc<[Aes256Gcm; 6]>,
-    replays: Arc<[Mutex<ReplayWindow>; 6]>,
+    ciphers: Arc<[Aes256Gcm; 7]>,
+    replays: Arc<[Mutex<ReplayWindow>; 7]>,
 }
 
 impl MemberKeys {
@@ -283,6 +289,7 @@ impl MemberKeys {
         let remote_input = one_raw(Kind::RemoteInput);
         let plugin_data = one_raw(Kind::PluginData);
         let annotation = one_raw(Kind::Annotation);
+        let whisper = one_raw(Kind::Whisper);
         let expand = |k: &[u8; 32]| Aes256Gcm::new_from_slice(k).expect("32-byte AES-256-GCM key");
         let ciphers = Arc::new([
             expand(&voice),
@@ -291,6 +298,7 @@ impl MemberKeys {
             expand(&remote_input),
             expand(&plugin_data),
             expand(&annotation),
+            expand(&whisper),
         ]);
         MemberKeys {
             #[cfg(test)]
@@ -301,6 +309,7 @@ impl MemberKeys {
             video,
             ciphers,
             replays: Arc::new([
+                Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),

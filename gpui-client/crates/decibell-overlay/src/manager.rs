@@ -11,7 +11,7 @@ use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::hotkeys::bindings as hotkey_bindings;
-use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged, WhisperingChanged};
 use decibell_model::live::{DesktopNotification, OverlayCommand};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
@@ -140,8 +140,8 @@ impl OverlayManager {
                             .voice
                             .speaking_hold_ms;
                         rt.update(cx, |rt, cx| {
-                            let active = ev.speaking
-                                || Model::global(cx).live.voice.speaking.read(cx).is_soundboard(ev.uid);
+                            let sp = Model::global(cx).live.voice.speaking.read(cx);
+                            let active = ev.speaking || sp.is_soundboard(ev.uid) || sp.is_whispering(ev.uid);
                             rt.on_speaking_changed(ev.uid, active, hold_ms, cx);
                         });
                     },
@@ -161,8 +161,29 @@ impl OverlayManager {
                             .voice
                             .speaking_hold_ms;
                         rt.update(cx, |rt, cx| {
-                            let active = ev.playing
-                                || Model::global(cx).live.voice.speaking.read(cx).is_speaking(ev.uid);
+                            let sp = Model::global(cx).live.voice.speaking.read(cx);
+                            let active = ev.playing || sp.is_speaking(ev.uid) || sp.is_whispering(ev.uid);
+                            rt.on_speaking_changed(ev.uid, active, hold_ms, cx);
+                        });
+                    },
+                ));
+            }
+            {
+                let rt = runtime.clone();
+                subs.push(cx.subscribe(
+                    &model.live.voice.speaking,
+                    move |_, _, ev: &WhisperingChanged, cx| {
+                        let hold_ms = Model::global(cx)
+                            .settings
+                            .read(cx)
+                            .get()
+                            .overlay
+                            .clamped()
+                            .voice
+                            .speaking_hold_ms;
+                        rt.update(cx, |rt, cx| {
+                            let sp = Model::global(cx).live.voice.speaking.read(cx);
+                            let active = ev.whispering || sp.is_speaking(ev.uid) || sp.is_soundboard(ev.uid);
                             rt.on_speaking_changed(ev.uid, active, hold_ms, cx);
                         });
                     },

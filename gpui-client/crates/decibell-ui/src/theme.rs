@@ -112,6 +112,8 @@ pub struct Theme {
     pub color_info: Hsla,
     /// Blue glow ring & active indicator while a member plays a community soundboard.
     pub color_soundboard: Hsla,
+    /// Purple glow ring & whisper-list marker while whispering or targeted for whispers.
+    pub color_whisper: Hsla,
     /// The type scale at the user's text size and list density.
     pub scaled: Scaled,
     pub radius_sm: Pixels,
@@ -145,6 +147,7 @@ impl Theme {
             color_track: hsla(palette.color_bg_lighter),
             color_info: hsla(palette.color_accent_bright),
             color_soundboard: hsla(Color::from_rgb(0x3B82F6)),
+            color_whisper: hsla(Color::from_rgb(0xA855F7)),
             scaled: scaled(palette, text_size, row_scale),
             radius_sm: px(palette.radius_sm),
             radius_md: px(palette.radius_md),

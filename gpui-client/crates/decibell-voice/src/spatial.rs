@@ -97,6 +97,7 @@ struct PeerNode {
     pos: [f32; 2],
     speaking: bool,
     soundboard: bool,
+    whispering: bool,
     has_saved: bool,
 }
 
@@ -187,6 +188,7 @@ impl SpatialStage {
             .store(&voice.participants, cx)
             .event(&voice.speaking, cx, |_, _: &decibell_model::live::voice::speaking::SpeakingChanged| true)
             .event(&voice.speaking, cx, |_, _: &decibell_model::live::voice::speaking::SoundboardPlayingChanged| true)
+            .event(&voice.speaking, cx, |_, _: &decibell_model::live::voice::speaking::WhisperingChanged| true)
             .people(cx, |_, _| true);
         // The nodes carry server nicknames, as the tiles do (audit2-themes T-3): a nickname that
         // arrives or changes for someone in the channel redraws the stage, nothing else the
@@ -318,6 +320,7 @@ impl SpatialStage {
                     pos,
                     speaking: speaking.is_speaking(uid),
                     soundboard: speaking.is_soundboard(uid),
+                    whispering: speaking.is_whispering(uid),
                     has_saved,
                 }
             })
@@ -385,6 +388,7 @@ impl Render for SpatialStage {
         let accent_bright = theme.color_accent_bright;
         let success = theme.color_success;
         let soundboard_color = theme.color_soundboard;
+        let whisper_color = theme.color_whisper;
         let divider = theme.color_border_divider;
         let muted = theme.color_text_muted;
         let primary = theme.color_text_primary;
@@ -395,7 +399,7 @@ impl Render for SpatialStage {
         let radius_sm = theme.radius_sm;
 
         // Snapshot data for the radar grid & radial tether lines painted beneath the avatars.
-        let tethers: Vec<([f32; 2], bool, bool, bool)> = peers
+        let tethers: Vec<([f32; 2], bool, bool, bool, bool)> = peers
             .iter()
             .map(|p| {
                 (
@@ -403,6 +407,7 @@ impl Render for SpatialStage {
                     dragging == Some(p.uid) || self.hovered == Some(p.uid) || keyboard == Some(p.uid),
                     p.speaking,
                     p.soundboard,
+                    p.whispering,
                 )
             })
             .collect();
@@ -449,7 +454,7 @@ impl Render for SpatialStage {
                 }
 
                 // Radial tether lines from listener center to each peer node.
-                for (pos, active, speaking, sb_playing) in &tethers {
+                for (pos, active, speaking, sb_playing, whispering) in &tethers {
                     let mut line = PathBuilder::stroke(px(if *active { 1.5 } else { 1.0 }));
                     line.move_to(point(cx_mid, cy_mid));
                     line.line_to(point(
@@ -458,6 +463,8 @@ impl Render for SpatialStage {
                     ));
                     let color = if *active {
                         accent_bright.opacity(0.65)
+                    } else if *whispering {
+                        whisper_color.opacity(0.60)
                     } else if *sb_playing {
                         soundboard_color.opacity(0.55)
                     } else if *speaking {
@@ -512,7 +519,9 @@ impl Render for SpatialStage {
             let is_hovered = self.hovered == Some(uid);
             let px_x = STAGE_CENTER + peer.pos[0] * STAGE_RADIUS;
             let px_y = STAGE_CENTER - peer.pos[1] * STAGE_RADIUS;
-            let ring_color = if peer.soundboard {
+            let ring_color = if peer.whispering {
+                whisper_color
+            } else if peer.soundboard {
                 soundboard_color
             } else if peer.speaking {
                 success
@@ -521,7 +530,7 @@ impl Render for SpatialStage {
             } else {
                 divider
             };
-            let ring_spread = if peer.soundboard || peer.speaking || is_dragging { px(2.5) } else { px(1.5) };
+            let ring_spread = if peer.whispering || peer.soundboard || peer.speaking || is_dragging { px(2.5) } else { px(1.5) };
             let ring = vec![gpui::BoxShadow {
                 color: ring_color,
                 offset: point(px(0.), px(0.)),
@@ -857,7 +866,7 @@ mod tests {
     /// nothing; a person gone from the session mid-drag cancels it; a drawn one keeps the press.
     #[test]
     fn a_press_on_a_person_no_longer_drawn() {
-        let node = |uid| PeerNode { uid, name: SharedString::default(), pos: [0., 0.], speaking: false, soundboard: false, has_saved: false };
+        let node = |uid| PeerNode { uid, name: SharedString::default(), pos: [0., 0.], speaking: false, soundboard: false, whispering: false, has_saved: false };
         let pointer = px_of([0.3, 0.4]);
         let press = NodeDrag::press(5, pointer, at(pointer), [0.3, 0.4]);
         let mut dragged = press;

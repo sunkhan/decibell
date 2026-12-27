@@ -9,7 +9,7 @@ use decibell_core::events::{
     VoiceEngineStatePayload, VoiceInputLevelPayload, VoiceMutedSpeakingPayload, VoiceStudioModePayload, VoiceUserStudioModePayload,
     VoicePingUpdatedPayload, VoicePresenceUpdatedPayload,
     VoiceStateChangedPayload,
-    VoiceUserSpeakingPayload, VoiceUserStateChangedPayload,
+    VoiceUserSpeakingPayload, VoiceUserStateChangedPayload, VoiceUserWhisperingPayload,
 };
 use gpui::{App, SharedString};
 
@@ -70,6 +70,14 @@ pub fn voice_user_speaking(model: &Model, p: &VoiceUserSpeakingPayload, cx: &mut
     let uid = if p.uid == 0 { model.auth.read(cx).uid } else { p.uid };
     if uid > 0 {
         model.live.voice.speaking.update(cx, |s, cx| s.set(uid, p.speaking, cx));
+    }
+}
+
+/// The media plane reports whisper state per uid (0 = ourselves); drives the purple ring.
+pub fn voice_user_whispering(model: &Model, p: &VoiceUserWhisperingPayload, cx: &mut App) {
+    let uid = if p.uid == 0 { model.auth.read(cx).uid } else { p.uid };
+    if uid > 0 {
+        model.live.voice.speaking.update(cx, |s, cx| s.set_whispering(uid, p.whispering, cx));
     }
 }
 

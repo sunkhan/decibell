@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use decibell_common::{BoundsCell, NicknameWatch, UserAvatar, Watch, display_name, open_profile_beside, open_user_menu, user_name, want_member};
-use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged, WhisperingChanged};
 use decibell_model::live::voice::streams::{StreamInfo, ThumbnailChanged};
+use decibell_model::live::voice::whisper::WhisperTargetChanged;
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
 use decibell_ui::motion::mix;
@@ -93,6 +94,8 @@ impl ParticipantTile {
         watch
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SpeakingChanged| e.uid == this.data.uid)
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SoundboardPlayingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &WhisperingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.whisper_list, cx, |this: &mut Self, e: &WhisperTargetChanged| e.uid == this.data.uid)
             .people(cx, |this: &Self, uid| uid == this.data.uid);
         let mut nickname = NicknameWatch::default();
         nickname.follow(data.server, data.uid, cx);
@@ -138,6 +141,10 @@ impl Render for ParticipantTile {
         let speaking_store = model.live.voice.speaking.read(cx);
         let speaking = speaking_store.is_speaking(d.uid);
         let soundboard = speaking_store.is_soundboard(d.uid);
+        let whispering = speaking_store.is_whispering(d.uid);
+        let me = model.auth.read(cx).uid;
+        let in_voice_channel = model.live.voice.session.read(cx).channel.is_some();
+        let is_whisper_target = in_voice_channel && d.uid != me && model.live.voice.whisper_list.read(cx).contains(d.uid);
         let username = user_name(d.uid, &d.name, cx);
         let shown = display_name(d.server, d.uid, &username, cx);
         if decibell_shell::probes::enabled() {
@@ -152,8 +159,17 @@ impl Render for ParticipantTile {
         let tint = mix(theme.color_bg_light, avatar_color(theme, person_slot(d.uid, &username)), theme.palette.tile_tint);
         let avatar = avatar_for(height);
         let lift = if height < 140. { 20. } else { 0. };
-        let (success, sb_blue, error, accent, on_error) = (theme.color_success, theme.color_soundboard, theme.color_error, theme.color_accent, theme.color_on_error);
-        let active_ring = if soundboard {
+        let (success, sb_blue, whisper_purple, error, accent, on_error) = (
+            theme.color_success,
+            theme.color_soundboard,
+            theme.color_whisper,
+            theme.color_error,
+            theme.color_accent,
+            theme.color_on_error,
+        );
+        let active_ring = if whispering {
+            Some(whisper_purple)
+        } else if soundboard {
             Some(sb_blue)
         } else if speaking {
             Some(success)
@@ -260,6 +276,12 @@ impl Render for ParticipantTile {
             .cursor_pointer()
             .on_click(move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), server, cx))
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, server, cx))
+            .when(in_voice_channel && uid != me, |this| {
+                this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                    cx.stop_propagation();
+                    actions::voice::toggle_whisper_target(uid, cx);
+                })
+            })
             .child(self.bounds.probe())
             .children(decibell_shell::probes::probe(format!("participant-tile:{uid}")))
             // The hover wash (`group-hover:bg-surface-hover` on an inset layer).
@@ -279,6 +301,26 @@ impl Render for ParticipantTile {
                     .child(UserAvatar::new(uid, username, avatar)),
             )
             .when(d.streaming, |this| this.child(div().absolute().left_2().top_2().child(scrim::live_pill(LiveSize::Md, cx))))
+            .when(is_whisper_target, |this| {
+                this.child(
+                    div()
+                        .id(("tile-whisper-marker", uid as u64))
+                        .absolute()
+                        .right_2()
+                        .top_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(whisper_purple.opacity(0.20))
+                        .border_1()
+                        .border_color(whisper_purple.opacity(0.65))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .tooltip(title_tooltip("In whisper list (middle-click to remove)"))
+                        .child(div().size(px(6.)).rounded_full().bg(whisper_purple)),
+                )
+            })
             .child(chip)
             .when_some(active_ring, |this, ring_col| this.child(inset_outline(ring_col, radius)));
 
@@ -898,6 +940,8 @@ impl OverflowTile {
         watch
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SpeakingChanged| this.hidden.contains(&e.uid))
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SoundboardPlayingChanged| this.hidden.contains(&e.uid))
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &WhisperingChanged| this.hidden.contains(&e.uid))
+            .event(&model.live.voice.whisper_list, cx, |this: &mut Self, e: &WhisperTargetChanged| this.hidden.contains(&e.uid))
             .people(cx, |this: &Self, uid| this.hidden.contains(&uid))
             // The open list shows each one's flags.
             .store_if(&model.live.voice.participants, cx, |this: &mut Self, _, _| this.open);
@@ -949,6 +993,7 @@ impl Render for OverflowTile {
         let d = self.data.clone();
         let model = Model::global(cx).clone();
         let speaking = model.live.voice.speaking.read(cx);
+        let any_whispering = d.hidden.iter().any(|u| speaking.is_whispering(*u));
         let any_soundboard = d.hidden.iter().any(|u| speaking.is_soundboard(*u));
         let any_speaking = d.hidden.iter().any(|u| speaking.is_speaking(*u));
         let names: Vec<SharedString> =
@@ -973,6 +1018,8 @@ impl Render for OverflowTile {
         let radius = theme.radius_lg;
         let outline = if self.open {
             Some(theme.color_accent)
+        } else if any_whispering {
+            Some(theme.color_whisper)
         } else if any_soundboard {
             Some(theme.color_soundboard)
         } else if any_speaking {
@@ -1069,6 +1116,9 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
     );
     let participants = model.live.voice.participants.read(cx);
     let speaking = model.live.voice.speaking.read(cx);
+    let whisper_list = model.live.voice.whisper_list.read(cx);
+    let me = model.auth.read(cx).uid;
+    let in_voice_channel = model.live.voice.session.read(cx).channel.is_some();
     let settings = model.settings.read(cx).get();
     let rows: Vec<AnyElement> = d
         .hidden
@@ -1079,8 +1129,19 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
             let fallback: SharedString = p.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Unknown user".into());
             let username = user_name(uid, &fallback, cx);
             let shown = display_name(d.server, uid, &username, cx);
+            let whispering = speaking.is_whispering(uid);
             let sb_playing = speaking.is_soundboard(uid);
             let talking = speaking.is_speaking(uid);
+            let is_whisper_target = in_voice_channel && uid != me && whisper_list.contains(uid);
+            let row_ring = if whispering {
+                Some(theme.color_whisper)
+            } else if sb_playing {
+                Some(theme.color_soundboard)
+            } else if talking {
+                Some(theme.color_success)
+            } else {
+                None
+            };
             let local_mute = decibell_model::live::voice::gain::locally_muted(settings, uid);
             let state = p.map(|p| p.state).unwrap_or_default();
             let server = d.server;
@@ -1104,15 +1165,28 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                     this.set_open(false, cx);
                 }))
                 .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, server, cx))
+                .when(in_voice_channel && uid != me, |this| {
+                    this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                        cx.stop_propagation();
+                        actions::voice::toggle_whisper_target(uid, cx);
+                    })
+                })
+                .when(is_whisper_target, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .w(px(3.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(theme.color_whisper),
+                    )
+                })
                 .child(probe)
                 .child(
                     div()
                         .flex_none()
                         .rounded(theme.avatar_radius(px(24.)))
-                        .when(sb_playing || talking, |this| {
-                            let c = if sb_playing { theme.color_soundboard } else { theme.color_success };
-                            this.shadow(ring(c, 2.))
-                        })
+                        .when_some(row_ring, |this, c| this.shadow(ring(c, 2.)))
                         .child(UserAvatar::new(uid, username, 24.)),
                 )
                 .child(
@@ -1120,13 +1194,7 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                         Label::new(shown)
                             .font(FontRole::Channel)
                             .size(theme.scaled.text_member)
-                            .color(if sb_playing {
-                                theme.color_soundboard
-                            } else if talking {
-                                theme.color_success
-                            } else {
-                                theme.color_text_secondary
-                            })
+                            .color(row_ring.unwrap_or(theme.color_text_secondary))
                             .truncate(),
                     ),
                 )

@@ -834,6 +834,7 @@ public:
     // live UIs drop stale messages/attachments without a reload.
     void run_retention_sweep();
     void broadcast_to_voice_channel(const char* data, size_t length, const std::string& channel_id, std::shared_ptr<Session> sender, boost::asio::ip::udp::socket& udp_socket);
+    void relay_whisper_to_voice_channel(const char* data, size_t length, const std::string& channel_id, std::shared_ptr<Session> sender, boost::asio::ip::udp::socket& udp_socket);
     void broadcast_to_voice_channel_tcp(const chatproj::Packet& packet, const std::string& channel_id);
     // Same, minus one session (the committer of an MLS commit already
     // holds it as its pending commit).
@@ -1510,6 +1511,23 @@ public:
     void set_muted(bool m) { is_muted_ = m; }
     void set_deafened(bool d) { is_deafened_ = d; }
     void set_clip_opt_out(bool v) { clip_opt_out_ = v; }
+    static constexpr size_t kMaxWhisperTargets = 128;
+    void set_whisper_targets(const google::protobuf::RepeatedField<int64_t>& uids) {
+        whisper_targets_.clear();
+        whisper_targets_.reserve(std::min(static_cast<size_t>(uids.size()), kMaxWhisperTargets));
+        for (int64_t u : uids) {
+            if (u <= 0 || u == uid_) continue;
+            if (whisper_targets_.size() >= kMaxWhisperTargets) break;
+            whisper_targets_.push_back(u);
+        }
+        std::sort(whisper_targets_.begin(), whisper_targets_.end());
+        whisper_targets_.erase(std::unique(whisper_targets_.begin(), whisper_targets_.end()), whisper_targets_.end());
+    }
+    void clear_whisper_targets() { whisper_targets_.clear(); }
+    bool has_whisper_targets() const { return !whisper_targets_.empty(); }
+    bool is_whisper_target(int64_t uid) const {
+        return std::binary_search(whisper_targets_.begin(), whisper_targets_.end(), uid);
+    }
 
 private:
     void do_write() {
@@ -1990,6 +2008,9 @@ private:
             // thumbnails can still be pushed into it.
             if (!current_voice_channel_.empty() && current_voice_channel_ != target_channel) {
                 manager_.stop_stream(shared_from_this(), current_voice_channel_);
+                clear_whisper_targets();
+            } else if (current_voice_channel_.empty()) {
+                clear_whisper_targets();
             }
             clip_opt_out_ = jvr.clip_opt_out();
             manager_.dvr_set_user_opt_out(uid_, clip_opt_out_);
@@ -2034,6 +2055,7 @@ private:
             current_voice_channel_ = "";
             is_muted_ = false;
             is_deafened_ = false;
+            clear_whisper_targets();
         }
 
         // --- MLS delivery service (encrypted voice channels) ---
@@ -2600,6 +2622,13 @@ private:
             manager_.dvr_set_user_opt_out(uid_, clip_opt_out_);
             if (!current_voice_channel_.empty()) {
                 manager_.broadcast_voice_presence(current_voice_channel_);
+            }
+        }
+
+        // --- WHISPER LIST UPDATE (in-session whisper routing targets) ---
+        else if (packet.type() == chatproj::Packet::WHISPER_LIST_UPDATE) {
+            if (!current_voice_channel_.empty()) {
+                set_whisper_targets(packet.whisper_list_update().target_uids());
             }
         }
 
@@ -6424,6 +6453,7 @@ private:
             // a leave must never wait behind a join or a mute toggle.
             case T::JOIN_VOICE_REQ:
             case T::VOICE_STATE_NOTIFY:
+            case T::WHISPER_LIST_UPDATE:
             case T::UPDATE_CAPABILITIES_REQ:
             case T::START_STREAM_REQ:
             case T::WATCH_STREAM_REQ:
@@ -6846,6 +6876,7 @@ private:
     bool server_muted_ = false;
     bool can_speak_ = true;
     bool server_deafened_ = false;
+    std::vector<int64_t> whisper_targets_;
     std::deque<std::shared_ptr<std::vector<uint8_t>>> write_queue_;
     // Under write_mutex_: bytes in write_queue_; the backlog overflowed
     // (its disconnect is posted, once); the connection was dropped.
@@ -7305,6 +7336,7 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
 }
 
 void SessionManager::leave_voice_channel(std::shared_ptr<Session> session, const std::string& current_channel) {
+    session->clear_whisper_targets();
     // Plan C: collect (channel, streamer) pairs we need to notify AFTER
     // releasing the lock — notify_streamer_of_watcher takes its own lock.
     std::vector<int64_t> streamers_to_notify;
@@ -8671,6 +8703,30 @@ void SessionManager::broadcast_to_voice_channel(const char* data, size_t length,
     send_udp_to_targets(data, length, udp_socket);
 }
 
+void SessionManager::relay_whisper_to_voice_channel(const char* data, size_t length, const std::string& channel_id, std::shared_ptr<Session> sender, boost::asio::ip::udp::socket& udp_socket) {
+    if (!sender->has_whisper_targets()) return;
+    auto& targets = udp_targets_;
+    targets.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = voice_channels_.find(channel_id);
+        if (it == voice_channels_.end()) return;
+        targets.reserve(it->second.size());
+        for (auto& session : it->second) {
+            if (session != sender
+                && session->get_udp_endpoint().port() != 0
+                && !session->is_deafened()
+                && !session->is_server_deafened()
+                && sender->is_whisper_target(session->get_uid())) {
+                targets.push_back(session->get_udp_endpoint());
+            }
+        }
+    }
+    if (!targets.empty()) {
+        send_udp_to_targets(data, length, udp_socket);
+    }
+}
+
 void SessionManager::relay_keyframe_request(int64_t target, boost::asio::ip::udp::socket& udp_socket) {
     if (target <= 0) return;
     // Build a minimal KEYFRAME_REQUEST packet to send to the streamer
@@ -9937,6 +9993,8 @@ private:
                     // plain types — same header, opaque payload.
                     const bool is_audio = packet_type == chatproj::UdpPacketType::AUDIO ||
                                           packet_type == chatproj::UdpPacketType::AUDIO_SEALED;
+                    const bool is_whisper = packet_type == chatproj::UdpPacketType::WHISPER_AUDIO ||
+                                            packet_type == chatproj::UdpPacketType::WHISPER_AUDIO_SEALED;
                     const bool is_stream_audio = packet_type == chatproj::UdpPacketType::STREAM_AUDIO ||
                                                  packet_type == chatproj::UdpPacketType::STREAM_AUDIO_SEALED;
                     // Never bigger than the audio struct (review A2): the
@@ -9945,7 +10003,7 @@ private:
                     // reads into an audio-sized buffer — on Windows a
                     // larger datagram is a receive error, which stopped
                     // incoming voice for everyone in the channel.
-                    if ((is_audio || is_stream_audio) && bytes_recvd >= 1 + SID + 4 &&
+                    if ((is_audio || is_whisper || is_stream_audio) && bytes_recvd >= 1 + SID + 4 &&
                         bytes_recvd <= sizeof(chatproj::UdpAudioPacket)) {
 
                         std::string token_str;
@@ -9994,6 +10052,14 @@ private:
                                                 manager_.dvr_record_voice_audio(
                                                     channel, session->get_uid(), packet_type, udp_buffer_, bytes_recvd);
                                             }
+                                        }
+                                    } else if (is_whisper) {
+                                        // Whisper audio: enforced strictly at the relay to the sender's
+                                        // whisper_targets_ only, and never recorded into the shared
+                                        // channel DVR ring (so non-whispered peers cannot clip it).
+                                        if (!session->is_server_muted() && session->can_speak()) {
+                                            manager_.relay_whisper_to_voice_channel(
+                                                udp_buffer_, bytes_recvd, channel, session, udp_socket_);
                                         }
                                     } else if (is_stream_audio) {
                                         // Stream audio stays on voice path (small, latency-sensitive).

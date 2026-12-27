@@ -101,6 +101,10 @@ pub struct PeerAudio {
     /// Last (muted, deafened) forwarded to the UI — used to emit the state
     /// event only when it changes rather than on every audio packet.
     pub last_reported_state: Option<(bool, bool)>,
+    /// True when the most recently decoded voice frame from this peer was a whisper.
+    pub last_frame_whisper: bool,
+    /// Last whispering state emitted to the UI (drives the purple glow ring).
+    pub reported_whispering: bool,
 
     // Stream audio (screen-share audio) — unchanged location for now.
     pub stream_audio_decoder: Option<StereoOpusDecoder>,
@@ -200,6 +204,8 @@ impl PeerAudio {
             voice_cut_held: false,
             played_gain: None,
             last_reported_state: None,
+            last_frame_whisper: false,
+            reported_whispering: false,
             stream_audio_decoder: None,
             stream_jitter: JitterBuffer::new(),
             stream_tick_drained: 0,

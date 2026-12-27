@@ -1058,7 +1058,9 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // 128: +2 stream annotations (`stream_annotation`, `stream_annotation_policy`).
     // 131: +3 direct P2P file transfers (`p2p_transfer_update`, `p2p_transfer_removed`,
     // `p2p_transfer_settings_updated`).
-    assert_eq!(CoreEvent::NAMES.len(), 131);
+    // 139: +8 community server-side clipping & gallery events.
+    // 140: +1 voice whispers (`voice_user_whispering`).
+    assert_eq!(CoreEvent::NAMES.len(), 140);
 }
 
 #[gpui::test]
@@ -1129,6 +1131,65 @@ fn soundboard_events_update_store_and_blue_ring(cx: &mut TestAppContext) {
         let comm = model.community(server, cx).unwrap();
         assert!(comm.soundboard.read(cx).sounds.is_empty());
         assert!(!model.live.voice.speaking.read(cx).is_soundboard(1001));
+    });
+}
+
+#[gpui::test]
+fn whisper_events_drive_purple_ring_and_whisper_list_lifecycle(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    let me = cx.read(|cx| model.auth.read(cx).uid);
+    let peer: crate::Uid = 1002;
+    let key = (ServerId::from_wire("7"), crate::ChannelId::from("v1"));
+
+    // Enter a voice channel and add `peer` to our whisper list.
+    cx.update(|cx| {
+        crate::actions::voice::enter_channel(&model, key.clone(), true, false, cx);
+        crate::actions::voice::toggle_whisper_target(peer, cx);
+        // Self can never be added to the whisper list.
+        crate::actions::voice::toggle_whisper_target(me, cx);
+    });
+    cx.read(|cx| {
+        let wl = model.live.voice.whisper_list.read(cx);
+        assert!(wl.contains(peer));
+        assert!(!wl.contains(me));
+    });
+
+    // Whisper events light the purple ring for both self (uid 0) and peer.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::VoiceUserWhispering(VoiceUserWhisperingPayload { uid: 0, whispering: true }),
+            CoreEvent::VoiceUserWhispering(VoiceUserWhisperingPayload { uid: peer, whispering: true }),
+        ],
+    );
+    cx.read(|cx| {
+        let sp = model.live.voice.speaking.read(cx);
+        assert!(sp.is_whispering(me));
+        assert!(sp.is_whispering(peer));
+    });
+
+    // If `peer` leaves the voice channel, they stay in our whisper list.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::VoicePresenceUpdated(VoicePresenceUpdatedPayload {
+            server_id: "7".into(),
+            channel_id: "v1".into(),
+            participants: vec!["me".into()],
+            participant_uids: vec![me],
+            user_states: vec![],
+            user_capabilities: vec![],
+        })],
+    );
+    cx.read(|cx| assert!(model.live.voice.whisper_list.read(cx).contains(peer)));
+
+    // When we leave voice, our whisper list and purple rings are wiped.
+    cx.update(|cx| crate::actions::voice::disconnect(&model, cx));
+    cx.read(|cx| {
+        assert!(model.live.voice.whisper_list.read(cx).is_empty());
+        assert!(!model.live.voice.speaking.read(cx).is_whispering(me));
+        assert!(!model.live.voice.speaking.read(cx).is_whispering(peer));
     });
 }
 

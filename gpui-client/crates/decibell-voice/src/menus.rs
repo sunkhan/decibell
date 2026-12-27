@@ -83,6 +83,8 @@ pub fn watch_user_menu<T: 'static>(cx: &mut Context<T>) -> Vec<Subscription> {
         // mute / deafen (rosters); the moderation gate (channels, roles, roster, ownership).
         cx.observe(&model.settings, |_, _, cx| cx.notify()),
         cx.observe(&model.live.voice.rosters, |_, _, cx| cx.notify()),
+        cx.observe(&model.live.voice.session, |_, _, cx| cx.notify()),
+        cx.observe(&model.live.voice.whisper_list, |_, _, cx| cx.notify()),
         cx.observe(&state, |_, _, cx| cx.notify()),
     ];
     if let Some(open) = model.overlays.read(cx).context_menu.clone()
@@ -125,6 +127,54 @@ pub fn user_menu_mute(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
                 .color(if locally_muted { theme.color_error } else { theme.color_text_muted }),
         )
         .child(Label::new(if locally_muted { "Unmute" } else { "Mute" }).size(13.).weight(500.));
+    Some(div().px(px(5.)).py_1().child(row).into_any_element())
+}
+
+/// Toggle adding/removing a peer from our in-session whisper list: shown only while
+/// connected to a community voice channel and never for ourselves.
+pub fn user_menu_whisper(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
+    if own {
+        return None;
+    }
+    let model = Model::global(cx);
+    if model.live.voice.session.read(cx).channel.is_none() {
+        return None;
+    }
+    let listed = model.live.voice.whisper_list.read(cx).contains(uid);
+    let theme = cx.theme();
+    let whisper_col = theme.color_whisper;
+    let (fg, bg) = if listed {
+        (whisper_col, whisper_col.opacity(0.12))
+    } else {
+        (theme.color_text_secondary, gpui::transparent_black())
+    };
+    let (hover_bg, hover_fg) = (theme.color_surface_hover, theme.color_text_primary);
+    let row = div()
+        .id("user-menu-whisper")
+        .relative()
+        .children(decibell_shell::probes::probe("user-menu:user-menu-whisper"))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .bg(bg)
+        .px_2p5()
+        .py_2()
+        .when(!listed, |this| this.hover(move |s| s.bg(hover_bg).text_color(hover_fg)))
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| actions::voice::toggle_whisper_target(uid, cx))
+        .child(
+            Icon::new(IconName::StageMic)
+                .size(px(16.))
+                .color(if listed { whisper_col } else { theme.color_text_muted }),
+        )
+        .child(
+            Label::new(if listed { "Remove from whisper list" } else { "Add to whisper list" })
+                .size(13.)
+                .weight(500.),
+        );
     Some(div().px(px(5.)).py_1().child(row).into_any_element())
 }
 

@@ -211,6 +211,8 @@ core_events! {
     HotkeysStatus(crate::hotkeys::Status) => HOTKEYS_STATUS;
     /// A voice participant started or stopped speaking.
     VoiceUserSpeaking(VoiceUserSpeakingPayload) => VOICE_USER_SPEAKING;
+    /// A voice participant started or stopped whispering (us, or a peer whispering to us).
+    VoiceUserWhispering(VoiceUserWhisperingPayload) => VOICE_USER_WHISPERING;
     /// Local speech detected while the mic is muted (drives the "You're muted" indicator).
     VoiceMutedSpeaking(VoiceMutedSpeakingPayload) => VOICE_MUTED_SPEAKING;
     /// Music / Studio Mode as the voice engine runs it (on at a session's start or a switch;

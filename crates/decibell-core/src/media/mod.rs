@@ -230,6 +230,11 @@ fn run_event_bridge(engine: u64, event_rx: mpsc::Receiver<VoiceEvent>) {
                     events::emit_voice_user_speaking(uid, speaking);
                 }
             }
+            VoiceEvent::WhisperingChanged(key, whispering) => {
+                if let Some(uid) = media_uid(&key) {
+                    events::emit_voice_user_whispering(uid, whispering);
+                }
+            }
             VoiceEvent::MutedSpeaking(speaking) => {
                 events::emit_voice_muted_speaking(speaking);
             }

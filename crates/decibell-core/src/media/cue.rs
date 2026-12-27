@@ -734,7 +734,7 @@ pub(crate) mod tests {
     pub(crate) static ROUTER_TESTS: Mutex<()> = Mutex::new(());
 
     /// The native client's interface sound files (`gpui-client/assets/sounds`).
-    pub(crate) const FILES: [(&str, &[u8]); 12] = [
+    pub(crate) const FILES: [(&str, &[u8]); 14] = [
         ("mute", include_bytes!("../../../../gpui-client/assets/sounds/mute.wav")),
         ("unmute", include_bytes!("../../../../gpui-client/assets/sounds/unmute.wav")),
         ("deafen", include_bytes!("../../../../gpui-client/assets/sounds/deafen.wav")),
@@ -747,6 +747,8 @@ pub(crate) mod tests {
         ("disconnect", include_bytes!("../../../../gpui-client/assets/sounds/disconnect.wav")),
         ("call_ring", include_bytes!("../../../../gpui-client/assets/sounds/call_ring.wav")),
         ("call_end", include_bytes!("../../../../gpui-client/assets/sounds/call_end.wav")),
+        ("whisper_activate", include_bytes!("../../../../gpui-client/assets/sounds/whisper_activate.wav")),
+        ("whisper_deactivate", include_bytes!("../../../../gpui-client/assets/sounds/whisper_deactivate.wav")),
     ];
 
     pub(crate) fn file(name: &str) -> Sound {

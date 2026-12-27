@@ -40,6 +40,7 @@ pub enum Action {
     ToggleDeafen,
     PushToTalk,
     PushToMute,
+    PushToWhisper,
     LeaveVoice,
     AnswerCall,
     DeclineCall,
@@ -59,7 +60,10 @@ impl Action {
     pub fn is_hold(self) -> bool {
         matches!(
             self,
-            Action::PushToTalk | Action::PushToMute | Action::HoldOverlayInteract
+            Action::PushToTalk
+                | Action::PushToMute
+                | Action::PushToWhisper
+                | Action::HoldOverlayInteract
         )
     }
 
@@ -70,6 +74,7 @@ impl Action {
             Action::ToggleDeafen => "Toggle deafen",
             Action::PushToTalk => "Push to talk",
             Action::PushToMute => "Push to mute",
+            Action::PushToWhisper => "Push to whisper",
             Action::LeaveVoice => "Leave voice / hang up",
             Action::AnswerCall => "Answer call",
             Action::DeclineCall => "Decline call",
@@ -203,6 +208,7 @@ pub fn dispatch(source: &str, action: Action, pressed: bool) {
             match action {
                 Action::PushToTalk => voice_gate::set_ptt_held(after),
                 Action::PushToMute => voice_gate::set_ptm_held(after),
+                Action::PushToWhisper => voice_gate::set_whisper_held(after),
                 _ => {}
             }
             (action, after)
@@ -517,6 +523,7 @@ mod tests {
             Action::ToggleDeafen,
             Action::PushToTalk,
             Action::PushToMute,
+            Action::PushToWhisper,
             Action::LeaveVoice,
             Action::AnswerCall,
             Action::DeclineCall,

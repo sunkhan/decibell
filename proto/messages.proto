@@ -413,6 +413,9 @@ message Packet {
     CLIP_DELETED                  = 254;  // community→gallery viewers / owner
     CLIP_GALLERY_UPSERT           = 255;  // community→gallery viewers: clip published to gallery
     STREAM_CLIP_LIMIT_NOTIFY      = 256;  // community→streamer: max clippable streams limit hit
+    // Voice whispers: client updates its in-session whisper target list on the community server.
+    // Whisper audio datagrams (WHISPER_AUDIO / WHISPER_AUDIO_SEALED) are relayed strictly to these uids.
+    WHISPER_LIST_UPDATE           = 257;  // client→community (in voice)
   }
 
   Type type = 1;
@@ -710,6 +713,7 @@ message Packet {
     ClipDeleted                   clip_deleted                  = 254;
     CommunityClipInfo             clip_gallery_upsert           = 255;
     StreamClipLimitNotify         stream_clip_limit_notify      = 256;
+    WhisperListUpdate             whisper_list_update           = 257;
   }
 }
 
@@ -1694,6 +1698,13 @@ message VoiceStateNotify {
   // When flipped to true mid-session, the server immediately purges this user's
   // buffered voice packets from active DVR rings.
   bool clip_opt_out = 3;
+}
+
+// Replaces the sender's in-session whisper target list on the community server.
+// Cleared automatically when the sender leaves voice or disconnects; targets
+// persist across a target peer leaving and rejoining the voice channel.
+message WhisperListUpdate {
+  repeated int64 target_uids = 1;
 }
 
 message VideoStreamInfo {

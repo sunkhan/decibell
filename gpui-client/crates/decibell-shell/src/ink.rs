@@ -14,6 +14,7 @@ macro_rules! ink {
         pub struct Ink {
             $(pub $field: Hsla,)*
             pub color_soundboard: Hsla,
+            pub color_whisper: Hsla,
             pub radius_sm: Pixels,
             pub radius_md: Pixels,
             pub radius_lg: Pixels,
@@ -25,6 +26,7 @@ macro_rules! ink {
                 Ink {
                     $($field: tokens.$field,)*
                     color_soundboard: theme.color_soundboard,
+                    color_whisper: theme.color_whisper,
                     radius_sm: theme.radius_sm,
                     radius_md: theme.radius_md,
                     radius_lg: theme.radius_lg,

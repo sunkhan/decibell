@@ -75,6 +75,8 @@ pub enum Sound {
     Undeafen,
     PttActivate,
     PttDeactivate,
+    WhisperActivate,
+    WhisperDeactivate,
     StreamStart,
     StreamStop,
     CallRing,
@@ -82,7 +84,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 19;
 
     pub const ALL: [Sound; Self::COUNT] = [
         Sound::Message,
@@ -98,6 +100,8 @@ impl Sound {
         Sound::Undeafen,
         Sound::PttActivate,
         Sound::PttDeactivate,
+        Sound::WhisperActivate,
+        Sound::WhisperDeactivate,
         Sound::StreamStart,
         Sound::StreamStop,
         Sound::CallRing,
@@ -120,6 +124,8 @@ impl Sound {
             Sound::Undeafen => "undeafen",
             Sound::PttActivate => "ptt_activate",
             Sound::PttDeactivate => "ptt_deactivate",
+            Sound::WhisperActivate => "whisper_activate",
+            Sound::WhisperDeactivate => "whisper_deactivate",
             Sound::StreamStart => "stream_start",
             Sound::StreamStop => "stream_stop",
             Sound::CallRing => "call_ring",
@@ -142,6 +148,8 @@ impl Sound {
             Sound::Undeafen => "Undeafen",
             Sound::PttActivate => "Push-to-Talk Press",
             Sound::PttDeactivate => "Push-to-Talk Release",
+            Sound::WhisperActivate => "Push-to-Whisper Press",
+            Sound::WhisperDeactivate => "Push-to-Whisper Release",
             Sound::StreamStart => "Stream Start",
             Sound::StreamStop => "Stream Stop",
             Sound::CallRing => "Call Ring",
@@ -164,6 +172,8 @@ impl Sound {
             Sound::Undeafen => "Audio undeafened",
             Sound::PttActivate => "Push-to-talk or push-to-mute key pressed",
             Sound::PttDeactivate => "Push-to-talk or push-to-mute key released",
+            Sound::WhisperActivate => "Push-to-whisper key pressed",
+            Sound::WhisperDeactivate => "Push-to-whisper key released",
             Sound::StreamStart => "Started screen sharing",
             Sound::StreamStop => "Stopped screen sharing",
             Sound::CallRing => "Incoming or outgoing call ringtone",
@@ -175,7 +185,14 @@ impl Sound {
         match self {
             Sound::Message | Sound::Mention | Sound::Dm => SoundCategory::Notifications,
             Sound::Connect | Sound::Disconnect | Sound::UserJoin | Sound::UserLeave => SoundCategory::Voice,
-            Sound::Mute | Sound::Unmute | Sound::Deafen | Sound::Undeafen | Sound::PttActivate | Sound::PttDeactivate => {
+            Sound::Mute
+            | Sound::Unmute
+            | Sound::Deafen
+            | Sound::Undeafen
+            | Sound::PttActivate
+            | Sound::PttDeactivate
+            | Sound::WhisperActivate
+            | Sound::WhisperDeactivate => {
                 SoundCategory::Toggles
             }
             Sound::StreamStart | Sound::StreamStop => SoundCategory::Streams,
@@ -198,6 +215,8 @@ impl Sound {
             Sound::Undeafen => "sounds/undeafen.wav",
             Sound::PttActivate => "sounds/ptt_activate.wav",
             Sound::PttDeactivate => "sounds/ptt_deactivate.wav",
+            Sound::WhisperActivate => "sounds/whisper_activate.wav",
+            Sound::WhisperDeactivate => "sounds/whisper_deactivate.wav",
             Sound::StreamStart => "sounds/stream_start.wav",
             Sound::StreamStop => "sounds/stream_stop.wav",
             Sound::CallRing => "sounds/call_ring.wav",

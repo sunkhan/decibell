@@ -1139,6 +1139,13 @@
     }
   },
   {
+    "name": "voice_user_whispering",
+    "payload": {
+      "uid": 0,
+      "whispering": true
+    }
+  },
+  {
     "name": "voice_muted_speaking",
     "payload": {
       "speaking": true

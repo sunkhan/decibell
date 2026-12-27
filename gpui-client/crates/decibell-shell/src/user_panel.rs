@@ -104,6 +104,7 @@ impl UserPanel {
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SoundboardPlayingChanged| e.uid == me)
+            .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::WhisperingChanged| e.uid == me || e.uid == 0)
             // Us, and the DM call's peer (named, never a uid: "Call · <name>").
             .people(cx, move |this: &Self, uid| uid == me || this.call_peer == Some(uid))
             // The connected channel's name and our SPEAK there.
@@ -362,6 +363,7 @@ impl Render for UserPanel {
         let speaking_store = voice.speaking.read(cx);
         let speaking = speaking_store.is_speaking(me);
         let soundboard_playing = speaking_store.is_soundboard(me);
+        let whispering = speaking_store.is_whispering(me);
 
         let voice_block = channel_name.map(|name| {
             use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
@@ -782,7 +784,9 @@ impl Render for UserPanel {
 
         // Our avatar, name and status line; a button opening the status menu where central
         // understands statuses.
-        let own_ring_color = if soundboard_playing {
+        let own_ring_color = if whispering {
+            Some(t.color_whisper)
+        } else if soundboard_playing {
             Some(t.color_soundboard)
         } else if speaking {
             Some(t.color_success)

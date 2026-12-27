@@ -170,6 +170,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::HotkeyAction(p) => todo::m3::hotkey_action(model, &p, cx),
         E::HotkeysStatus(p) => todo::m3::hotkeys_status(model, &p, cx),
         E::VoiceUserSpeaking(p) => todo::m3::voice_user_speaking(model, &p, cx),
+        E::VoiceUserWhispering(p) => voice::voice_user_whispering(model, &p, cx),
         E::VoiceMutedSpeaking(p) => voice::voice_muted_speaking(model, &p, cx),
         E::VoiceStudioMode(p) => voice::voice_studio_mode(model, &p, cx),
         E::VoiceUserStudioMode(p) => voice::voice_user_studio_mode(model, &p, cx),

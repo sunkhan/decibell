@@ -659,6 +659,7 @@ fn emit_samples() {
     emit_hotkey_action(Action::PushToTalk, true);
     emit_hotkeys_status(&hotkeys_status());
     emit_voice_user_speaking(0, true);
+    emit_voice_user_whispering(0, true);
     emit_voice_muted_speaking(true);
     emit_voice_studio_mode(true);
     emit_voice_engine_state(7, true);
@@ -1383,6 +1384,8 @@ const NOT_LISTENED: &[&str] = &[
     "clip_deleted",
     "clip_gallery_upserted",
     "stream_clip_limit_reached",
+    // Native client only: Voice whispers.
+    "voice_user_whispering",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

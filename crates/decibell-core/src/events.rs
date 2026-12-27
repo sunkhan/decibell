@@ -300,6 +300,7 @@ pub const VOICE_STATE_CHANGED: &str = "voice_state_changed";
 pub const HOTKEY_ACTION: &str = "hotkey_action";
 pub const HOTKEYS_STATUS: &str = "hotkeys_status";
 pub const VOICE_USER_SPEAKING: &str = "voice_user_speaking";
+pub const VOICE_USER_WHISPERING: &str = "voice_user_whispering";
 pub const VOICE_MUTED_SPEAKING: &str = "voice_muted_speaking";
 pub const VOICE_STUDIO_MODE: &str = "voice_studio_mode";
 pub const VOICE_USER_STUDIO_MODE: &str = "voice_user_studio_mode";
@@ -1738,6 +1739,14 @@ pub struct VoiceUserSpeakingPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VoiceUserWhisperingPayload {
+    /// The whisperer's uid (the media identity); 0 = ourselves.
+    pub uid: i64,
+    pub whispering: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VoiceUserStateChangedPayload {
     pub uid: i64,
     pub is_muted: bool,
@@ -1833,6 +1842,12 @@ pub fn emit_hotkeys_status(status: &crate::hotkeys::Status) {
 pub fn emit_voice_user_speaking(uid: i64, speaking: bool) {
     emit(CoreEvent::VoiceUserSpeaking(
         VoiceUserSpeakingPayload { uid, speaking },
+    ));
+}
+
+pub fn emit_voice_user_whispering(uid: i64, whispering: bool) {
+    emit(CoreEvent::VoiceUserWhispering(
+        VoiceUserWhisperingPayload { uid, whispering },
     ));
 }
 

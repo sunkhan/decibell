@@ -23,7 +23,7 @@ use super::peer::{LayoutStep, PeerAudio, PeerOutput};
 use arc_swap::ArcSwap;
 use super::packet::{
     UdpAudioPacket, AUDIO_HEADER_SIZE, MAX_PAYLOAD_SIZE, PACKET_TYPE_AUDIO, PACKET_TYPE_PING,
-    PACKET_TYPE_STREAM_AUDIO, SENDER_ID_SIZE,
+    PACKET_TYPE_STREAM_AUDIO, PACKET_TYPE_WHISPER_AUDIO, SENDER_ID_SIZE,
 };
 #[cfg(not(unix))]
 use super::udp_recv::{self, Ready};
@@ -31,7 +31,7 @@ use super::udp_recv::{self, Ready};
 use super::udp_recv::READ_GUARD;
 use super::udp_recv::{is_oversized, RecvErrors, Waker, RECV_BUF_SIZE};
 use super::speaking::SpeakingDetector;
-use super::voice_gate::Gate as VoiceGate;
+use super::voice_gate::{Gate as VoiceGate, WhisperRoute};
 use super::capture_chain::{
     self, CaptureChain, ClipDetector, MutedSpeechDetector, StereoCaptureChain, StereoTxGate, TxGate,
 };
@@ -95,6 +95,8 @@ pub enum ControlMessage {
 
 pub enum VoiceEvent {
     SpeakingChanged(String, bool),
+    /// Participant started or stopped whispering (us, or a peer whispering to us).
+    WhisperingChanged(String, bool),
     /// Speech detected locally while mic is muted (and not deafened).
     MutedSpeaking(bool),
     UserStateChanged(String, bool, bool), // username, muted, deafened
@@ -219,6 +221,10 @@ pub const FLAG_STEREO: u8 = 0x08;
 /// Sender opted out of having their voice included in other people's clips.
 /// Receivers skip buffering and retroactively purge this speaker from their clip buffer.
 pub const FLAG_NO_CLIP: u8 = 0x10;
+/// Internal playout flag stamped by the receiver from the authenticated packet type
+/// (`WHISPER_AUDIO` / `WHISPER_AUDIO_SEALED`) so the jitter buffer drain drives the
+/// purple whisper ring in lockstep with audio playout. Never trusted from the wire flags byte.
+pub const FLAG_WHISPER: u8 = 0x20;
 
 #[inline]
 fn no_clip_flag() -> u8 {
@@ -474,12 +480,15 @@ pub fn run_audio_pipeline(
     event_tx: std::sync::mpsc::Sender<VoiceEvent>,
     ring: Option<crate::media::frame_crypto::SharedKeyRing>,
 ) {
-    use crate::media::frame_crypto::{self, Kind, PACKET_TYPE_AUDIO_SEALED};
+    use crate::media::frame_crypto::{
+        self, Kind, PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_WHISPER_AUDIO_SEALED,
+    };
     // Community channel (ring present): every voice frame is sealed under
     // the MLS epoch keys and plaintext audio from others is ignored. Until
     // the group's first epoch is ready nothing is sent at all — the sealer
     // returns None and the frame is skipped.
     let voice_sealer = frame_crypto::AudioSealer::new(Kind::Voice);
+    let whisper_sealer = frame_crypto::AudioSealer::new(Kind::Whisper);
     let make_audio_packet = |sequence: u16, flagged: &[u8]| -> Option<UdpAudioPacket> {
         match &ring {
             Some(r) => {
@@ -487,6 +496,15 @@ pub fn run_audio_pipeline(
                 UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, &sender_id, sequence, &sealed)
             }
             None => UdpAudioPacket::new_audio(&sender_id, sequence, flagged),
+        }
+    };
+    let make_whisper_packet = |sequence: u16, flagged: &[u8]| -> Option<UdpAudioPacket> {
+        match &ring {
+            Some(r) => {
+                let sealed = whisper_sealer.seal(&r.load(), sequence, flagged)?;
+                UdpAudioPacket::new_typed(PACKET_TYPE_WHISPER_AUDIO_SEALED, &sender_id, sequence, &sealed)
+            }
+            None => UdpAudioPacket::new_typed(PACKET_TYPE_WHISPER_AUDIO, &sender_id, sequence, flagged),
         }
     };
     // Socket timeout is set by the dedicated recv thread — not needed here.
@@ -696,6 +714,7 @@ pub fn run_audio_pipeline(
     let mut last_voice_send = Instant::now();
     const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
     let mut local_speaking = SpeakingDetector::new();
+    let mut local_whispering = false;
     let mut input_level_counter: u32 = 0; // throttle InputLevel events (~every 3 frames = 60ms)
     // Keyed by the 32-byte sender id off the wire (no String per packet);
     // each PeerAudio carries its id as text (`name`) for events and volumes.
@@ -1366,7 +1385,7 @@ pub fn run_audio_pipeline(
                 // bypasses HPF, AEC, NS, AGC, and neural auto sensitivity).
                 stereo_chain.process_raw(&mut frame);
                 let rms_db = capture_chain::rms_db(&frame);
-                let hotkey_gate = crate::media::voice_gate::gate();
+                let (hotkey_gate, whisper_route) = crate::media::voice_gate::resolve(ring.is_some());
                 let tx = stereo_tx_gate.step(
                     &mut frame,
                     rms_db,
@@ -1419,8 +1438,14 @@ pub fn run_audio_pipeline(
                 if let Some(state) = speaking_change {
                     let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
+                let now_whispering = local_speaking.is_speaking() && whisper_route == WhisperRoute::Whisper;
+                if now_whispering != local_whispering {
+                    local_whispering = now_whispering;
+                    let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), now_whispering));
+                }
                 let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                 let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
+                let send_as_whisper = whisper_route == WhisperRoute::Whisper && (net_transmit || net_tail.is_some());
 
                 let should_send = if net_transmit || net_tail.is_some() {
                     last_voice_send = loop_start;
@@ -1452,7 +1477,7 @@ pub fn run_audio_pipeline(
                             };
                             match encode_result {
                                 Ok(len) => {
-                                    if carries_audio {
+                                    if carries_audio && !send_as_whisper {
                                         super::clip::recorder().record_own_voice(sequence, &opus_out[..len], true);
                                     }
                                     let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
@@ -1460,8 +1485,15 @@ pub fn run_audio_pipeline(
                                     flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
                                     if frame_oversize(1 + len, ring.is_some()) {
                                         oversize.note(1 + len, ring.is_some(), loop_start);
-                                    } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                                        let _ = socket.send(&packet.to_bytes());
+                                    } else {
+                                        let pkt = if send_as_whisper {
+                                            make_whisper_packet(sequence, &flagged[..1 + len])
+                                        } else {
+                                            make_audio_packet(sequence, &flagged[..1 + len])
+                                        };
+                                        if let Some(packet) = pkt {
+                                            let _ = socket.send(&packet.to_bytes());
+                                        }
                                     }
                                     sequence = sequence.wrapping_add(1);
                                 }
@@ -1475,7 +1507,7 @@ pub fn run_audio_pipeline(
             } else if input_stream_opt.is_none() {
                 let testing = mic_loopback.is_some();
                 let gate_muted = muted && !testing;
-                let hotkey_gate = crate::media::voice_gate::gate();
+                let (hotkey_gate, whisper_route) = crate::media::voice_gate::resolve(ring.is_some());
                 if let Some((frame, sec_tx)) = secondary_input.step_stereo_standalone(gate_muted, hotkey_gate) {
                     let transmit_voice = sec_tx.is_active();
                     let tail_index = sec_tx.tail_index();
@@ -1505,7 +1537,13 @@ pub fn run_audio_pipeline(
                     if let Some(state) = speaking_change {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                     }
+                    let now_whispering = local_speaking.is_speaking() && whisper_route == WhisperRoute::Whisper;
+                    if now_whispering != local_whispering {
+                        local_whispering = now_whispering;
+                        let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), now_whispering));
+                    }
                     let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                    let send_as_whisper = whisper_route == WhisperRoute::Whisper && (net_transmit || net_tail.is_some());
                     let should_send = if net_transmit || net_tail.is_some() {
                         last_voice_send = loop_start;
                         true
@@ -1530,7 +1568,7 @@ pub fn run_audio_pipeline(
                                 se.encode_silence(&mut opus_out)
                             };
                             if let Ok(len) = encode_result {
-                                if carries_audio {
+                                if carries_audio && !send_as_whisper {
                                     super::clip::recorder().record_own_voice(sequence, &opus_out[..len], true);
                                 }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
@@ -1538,8 +1576,15 @@ pub fn run_audio_pipeline(
                                 flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
                                 if frame_oversize(1 + len, ring.is_some()) {
                                     oversize.note(1 + len, ring.is_some(), loop_start);
-                                } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                                    let _ = socket.send(&packet.to_bytes());
+                                } else {
+                                    let pkt = if send_as_whisper {
+                                        make_whisper_packet(sequence, &flagged[..1 + len])
+                                    } else {
+                                        make_audio_packet(sequence, &flagged[..1 + len])
+                                    };
+                                    if let Some(packet) = pkt {
+                                        let _ = socket.send(&packet.to_bytes());
+                                    }
                                 }
                                 sequence = sequence.wrapping_add(1);
                             }
@@ -1548,6 +1593,10 @@ pub fn run_audio_pipeline(
                 } else if !secondary_input.has_stream() {
                     if let Some(state) = local_speaking.clear_immediate() {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
+                    if local_whispering {
+                        local_whispering = false;
+                        let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), false));
                     }
                     if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
                         last_voice_send = loop_start;
@@ -1607,9 +1656,9 @@ pub fn run_audio_pipeline(
                 // RMS in dB on the PROCESSED frame (post-NS/AGC)
                 let rms_db = capture_chain::rms_db(&frame);
                 let vad_prob = chain.last_vad_prob();
-                // Push-to-talk / push-to-mute (global hotkeys) force the gate
-                // either way (capture_chain.rs `TxGate`, with the edge shaping).
-                let hotkey_gate = crate::media::voice_gate::gate();
+                // Push-to-talk / push-to-mute / push-to-whisper (global hotkeys) force
+                // the gate either way (capture_chain.rs `TxGate`, with the edge shaping).
+                let (hotkey_gate, whisper_route) = crate::media::voice_gate::resolve(ring.is_some());
                 let tx = tx_gate.step_with_vad(
                     &mut frame,
                     rms_db,
@@ -1667,8 +1716,14 @@ pub fn run_audio_pipeline(
                     let _ =
                         event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
+                let now_whispering = local_speaking.is_speaking() && whisper_route == WhisperRoute::Whisper;
+                if now_whispering != local_whispering {
+                    local_whispering = now_whispering;
+                    let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), now_whispering));
+                }
                 let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                 let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
+                let send_as_whisper = whisper_route == WhisperRoute::Whisper && (net_transmit || net_tail.is_some());
 
                 // ── Silence-transmission gating ──────────────────────────
                 // When actively transmitting voice, send every 20ms frame.
@@ -1721,7 +1776,7 @@ pub fn run_audio_pipeline(
                         };
                         match encode_result {
                             Ok(len) => {
-                                if carries_audio {
+                                if carries_audio && !send_as_whisper {
                                     super::clip::recorder().record_own_voice(sequence, &opus_out[..len], false);
                                 }
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
@@ -1732,8 +1787,15 @@ pub fn run_audio_pipeline(
                                     // (kept as the explicit no-truncation guard). Sealed path:
                                     // 1,172 to 1,199 bytes can't take the seal.
                                     oversize.note(1 + len, ring.is_some(), loop_start);
-                                } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                                    let _ = socket.send(&packet.to_bytes());
+                                } else {
+                                    let pkt = if send_as_whisper {
+                                        make_whisper_packet(sequence, &flagged[..1 + len])
+                                    } else {
+                                        make_audio_packet(sequence, &flagged[..1 + len])
+                                    };
+                                    if let Some(packet) = pkt {
+                                        let _ = socket.send(&packet.to_bytes());
+                                    }
                                 }
                                 // (None: no epoch keys yet / quarantined — the frame is skipped.)
                                 sequence = sequence.wrapping_add(1);
@@ -1747,7 +1809,7 @@ pub fn run_audio_pipeline(
             } else if input_stream_opt.is_none() {
                 let testing = mic_loopback.is_some();
                 let gate_muted = muted && !testing;
-                let hotkey_gate = crate::media::voice_gate::gate();
+                let (hotkey_gate, whisper_route) = crate::media::voice_gate::resolve(ring.is_some());
                 if let Some((frame, sec_tx)) = secondary_input.step_mono_standalone(gate_muted, hotkey_gate) {
                     let transmit_voice = sec_tx.is_active();
                     let tail_index = sec_tx.tail_index();
@@ -1773,7 +1835,13 @@ pub fn run_audio_pipeline(
                     if let Some(state) = speaking_change {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                     }
+                    let now_whispering = local_speaking.is_speaking() && whisper_route == WhisperRoute::Whisper;
+                    if now_whispering != local_whispering {
+                        local_whispering = now_whispering;
+                        let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), now_whispering));
+                    }
                     let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                    let send_as_whisper = whisper_route == WhisperRoute::Whisper && (net_transmit || net_tail.is_some());
                     let should_send = if net_transmit || net_tail.is_some() {
                         last_voice_send = loop_start;
                         true
@@ -1796,7 +1864,7 @@ pub fn run_audio_pipeline(
                             encoder.encode_silence(&mut opus_out)
                         };
                         if let Ok(len) = encode_result {
-                            if carries_audio {
+                            if carries_audio && !send_as_whisper {
                                 super::clip::recorder().record_own_voice(sequence, &opus_out[..len], false);
                             }
                             let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
@@ -1804,8 +1872,15 @@ pub fn run_audio_pipeline(
                             flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
                             if frame_oversize(1 + len, ring.is_some()) {
                                 oversize.note(1 + len, ring.is_some(), loop_start);
-                            } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                                let _ = socket.send(&packet.to_bytes());
+                            } else {
+                                let pkt = if send_as_whisper {
+                                    make_whisper_packet(sequence, &flagged[..1 + len])
+                                } else {
+                                    make_audio_packet(sequence, &flagged[..1 + len])
+                                };
+                                if let Some(packet) = pkt {
+                                    let _ = socket.send(&packet.to_bytes());
+                                }
                             }
                             sequence = sequence.wrapping_add(1);
                         }
@@ -1813,6 +1888,10 @@ pub fn run_audio_pipeline(
                 } else if !secondary_input.has_stream() {
                     if let Some(state) = local_speaking.clear_immediate() {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
+                    if local_whispering {
+                        local_whispering = false;
+                        let _ = event_tx.send(VoiceEvent::WhisperingChanged("__local__".to_string(), false));
                     }
                     // No mic — send a keepalive at KEEPALIVE_INTERVAL (NOT every
                     // ~5ms loop iteration) so the server keeps our endpoint mapping
@@ -2236,7 +2315,10 @@ pub(crate) fn on_voice_datagram(
     remote_peers: &mut HashMap<PeerKey, PeerAudio>,
     clock: &dyn Fn() -> Instant,
 ) -> Datagram {
-    use crate::media::frame_crypto::{self, Kind, PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_STREAM_AUDIO_SEALED};
+    use crate::media::frame_crypto::{
+        self, Kind, PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_STREAM_AUDIO_SEALED,
+        PACKET_TYPE_WHISPER_AUDIO_SEALED,
+    };
     // Header as `UdpAudioPacket::from_bytes` reads it, payload left in place.
     if dgram.len() < AUDIO_HEADER_SIZE {
         return Datagram::Other;
@@ -2268,13 +2350,29 @@ pub(crate) fn on_voice_datagram(
         // Ignore our own reflected audio packets
         return Datagram::Other;
     }
-    let is_voice = packet_type == PACKET_TYPE_AUDIO || packet_type == PACKET_TYPE_AUDIO_SEALED;
+    let is_whisper = packet_type == PACKET_TYPE_WHISPER_AUDIO
+        || packet_type == PACKET_TYPE_WHISPER_AUDIO_SEALED;
+    let is_voice = packet_type == PACKET_TYPE_AUDIO
+        || packet_type == PACKET_TYPE_AUDIO_SEALED
+        || is_whisper;
     let is_stream = packet_type == PACKET_TYPE_STREAM_AUDIO || packet_type == PACKET_TYPE_STREAM_AUDIO_SEALED;
     if !is_voice && !is_stream {
         return Datagram::Other;
     }
-    let kind = if is_voice { Kind::Voice } else { Kind::StreamAudio };
-    let sealed_type = if is_voice { PACKET_TYPE_AUDIO_SEALED } else { PACKET_TYPE_STREAM_AUDIO_SEALED };
+    let kind = if is_whisper {
+        Kind::Whisper
+    } else if is_voice {
+        Kind::Voice
+    } else {
+        Kind::StreamAudio
+    };
+    let sealed_type = if is_whisper {
+        PACKET_TYPE_WHISPER_AUDIO_SEALED
+    } else if is_voice {
+        PACKET_TYPE_AUDIO_SEALED
+    } else {
+        PACKET_TYPE_STREAM_AUDIO_SEALED
+    };
     let opened: Option<std::ops::Range<usize>> = match (rx.ring, packet_type == sealed_type) {
         (Some(r), true) => key_str(&key)
             .and_then(|name| frame_crypto::open_audio_in_place(&r.load(), kind, name, sequence, payload)),
@@ -2282,7 +2380,7 @@ pub(crate) fn on_voice_datagram(
         _ => None,
     };
     let Some(opened) = opened else { return Datagram::Other };
-    let opened = &payload[opened];
+    let opened = &mut payload[opened];
 
     if is_stream {
         // Only for streams we're watching. The community relay fans
@@ -2309,10 +2407,19 @@ pub(crate) fn on_voice_datagram(
     peer.last_packet_time = now;
 
     if is_voice {
+        if opened.len() > 1 {
+            // Stamp FLAG_WHISPER strictly from the authenticated packet type so a peer
+            // can never spoof the purple whisper ring on normal AUDIO packets.
+            if is_whisper {
+                opened[0] |= FLAG_WHISPER;
+            } else {
+                opened[0] &= !FLAG_WHISPER;
+            }
+        }
         let (flags, opus_data) = if opened.len() > 1 {
             (opened[0], &opened[1..])
         } else {
-            (0u8, opened)
+            (if is_whisper { FLAG_WHISPER } else { 0u8 }, &opened[..])
         };
         // Emit mute/deafen only on an actual change — these flags ride every
         // audio packet (~50/s per talking peer) but almost never change, so
@@ -2327,15 +2434,17 @@ pub(crate) fn on_voice_datagram(
         let is_silence = flags & FLAG_SILENCE != 0;
         let peer_stereo = flags & FLAG_STEREO != 0;
         let peer_no_clip = flags & FLAG_NO_CLIP != 0;
-        if let Ok(peer_uid) = peer.name.parse::<i64>() {
-            super::clip::recorder().record_peer_voice(
-                peer_uid,
-                sequence,
-                opus_data,
-                peer_stereo,
-                is_silence,
-                peer_no_clip,
-            );
+        if !is_whisper {
+            if let Ok(peer_uid) = peer.name.parse::<i64>() {
+                super::clip::recorder().record_peer_voice(
+                    peer_uid,
+                    sequence,
+                    opus_data,
+                    peer_stereo,
+                    is_silence,
+                    peer_no_clip,
+                );
+            }
         }
         if peer.set_wire_stereo(peer_stereo) {
             let _ = rx.event_tx.send(VoiceEvent::PeerStudioMode(peer.name.clone(), peer_stereo));
@@ -2347,6 +2456,7 @@ pub(crate) fn on_voice_datagram(
             peer.voice_jitter.push_slice_at(sequence, opened, clock(), is_silence);
         } else {
             let mut flagged = [0u8; 2];
+            flagged[0] = if is_whisper { FLAG_WHISPER } else { 0 };
             flagged[1..1 + opus_data.len()].copy_from_slice(opus_data);
             peer.voice_jitter.push_slice_at(sequence, &flagged[..1 + opus_data.len()], clock(), is_silence);
         }
@@ -2394,6 +2504,10 @@ pub(crate) fn remove_stale_peers(
             if peer.speaking.is_speaking() {
                 peer.speaking.reset();
                 let _ = event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), false));
+            }
+            if peer.reported_whispering {
+                peer.reported_whispering = false;
+                let _ = event_tx.send(VoiceEvent::WhisperingChanged(peer.name.clone(), false));
             }
             if peer.is_wire_stereo() {
                 let _ = event_tx.send(VoiceEvent::PeerStudioMode(peer.name, false));
@@ -2502,6 +2616,10 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 if let Some(state) = peer.speaking.process_threshold(false) {
                     let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
                 }
+                if !peer.speaking.is_speaking() && peer.reported_whispering {
+                    peer.reported_whispering = false;
+                    let _ = cx.event_tx.send(VoiceEvent::WhisperingChanged(peer.name.clone(), false));
+                }
             }
             if !voice_ring_paced { peer.voice_drain_time = drain_now; }
             break;
@@ -2530,6 +2648,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             let was_packet = matches!(frame, Frame::Packet(_));
             let was_expand = frame == Frame::Expand && !conceal_out;
             if let Frame::Packet(data) = frame {
+                peer.last_frame_whisper = data.first().is_some_and(|f| f & FLAG_WHISPER != 0);
                 peer.voice_jitter.recycle(data);
             }
             if !decode_ok {
@@ -2589,6 +2708,11 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             let peer_transmitting = !peer.voice_jitter.last_was_silence();
             if let Some(state) = peer.speaking.process_transmitted(peer_transmitting, effective_db) {
                 let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
+            }
+            let now_whisper = peer.speaking.is_speaking() && peer.last_frame_whisper;
+            if now_whisper != peer.reported_whispering {
+                peer.reported_whispering = now_whisper;
+                let _ = cx.event_tx.send(VoiceEvent::WhisperingChanged(peer.name.clone(), now_whisper));
             }
             if !fade_this && peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
                 if !peer.voice_cut_held {
@@ -2668,6 +2792,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
         let was_packet = matches!(frame, Frame::Packet(_));
         let was_expand = frame == Frame::Expand && !conceal_out;
         if let Frame::Packet(data) = frame {
+            peer.last_frame_whisper = data.first().is_some_and(|f| f & FLAG_WHISPER != 0);
             peer.voice_jitter.recycle(data);
         }
         if !decode_ok { continue; }
@@ -2753,6 +2878,11 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
         let peer_transmitting = !peer.voice_jitter.last_was_silence();
         if let Some(state) = peer.speaking.process_transmitted(peer_transmitting, effective_db) {
             let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
+        }
+        let now_whisper = peer.speaking.is_speaking() && peer.last_frame_whisper;
+        if now_whisper != peer.reported_whispering {
+            peer.reported_whispering = now_whisper;
+            let _ = cx.event_tx.send(VoiceEvent::WhisperingChanged(peer.name.clone(), now_whisper));
         }
         // Latency trim: over target, drop quiet frames (decoded, so
         // the decoder state stays continuous) instead of playing them.
@@ -4352,5 +4482,125 @@ mod rx_tests {
         let mut out = [0u8; MAX_OPUS_FRAME_SIZE];
         let n = enc.encode(&[0i16; FRAME_SIZE], &mut out).unwrap();
         assert!(n > 0);
+    }
+
+    #[test]
+    fn whisper_sealed_roundtrip_emits_whisper_events_and_rejects_spoofing() {
+        use crate::media::frame_crypto::{
+            self, AudioSealer, EpochKeys, Kind, PACKET_TYPE_AUDIO_SEALED,
+            PACKET_TYPE_WHISPER_AUDIO_SEALED,
+        };
+
+        let sender = "101";
+        let receiver = "202";
+        let exporter = [0x42u8; 32];
+        let members = vec![sender.to_string(), receiver.to_string()];
+        let sender_ring = frame_crypto::new_shared(sender);
+        sender_ring.store(Arc::new(sender_ring.load().rotated(EpochKeys::derive(1, &exporter, &members))));
+        let recv_ring = frame_crypto::new_shared(receiver);
+        recv_ring.store(Arc::new(recv_ring.load().rotated(EpochKeys::derive(1, &exporter, &members))));
+
+        let voice_sealer = AudioSealer::new(Kind::Voice);
+        let whisper_sealer = AudioSealer::new(Kind::Whisper);
+
+        // Encode a 440 Hz tone so SpeakingDetector crosses AUDIBLE_OPEN_DB.
+        let enc = OpusEncoder::new(64_000).unwrap();
+        let mut tone = [0i16; FRAME_SIZE];
+        for (i, s) in tone.iter_mut().enumerate() {
+            *s = (f32::sin(2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0) * 12_000.0) as i16;
+        }
+        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+        let opus_len = enc.encode(&tone, &mut opus_out).unwrap();
+
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let self_key = peer_key(receiver);
+        let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
+        let user_volumes = HashMap::new();
+        let t0 = Instant::now();
+        let mut seq = 1u16;
+
+        let drain_step = |step: u64, peers: &mut HashMap<PeerKey, PeerAudio>| {
+            let now = t0 + Duration::from_millis(step * 20);
+            for peer in peers.values_mut() {
+                drain_peer_voice(
+                    peer,
+                    &mut VoiceDrain {
+                        now,
+                        ring_paced: false,
+                        low_water: 2,
+                        prime: 1,
+                        deafened: false,
+                        output_volume: 1.0,
+                        user_volumes: &user_volumes,
+                        spatial_enabled: false,
+                        spatial_ignore_studio: true,
+                        spatial_positions: None,
+                        event_tx: &event_tx,
+                        dump: None,
+                    },
+                );
+            }
+        };
+
+        // 1. A normal AUDIO_SEALED packet carrying a spoofed FLAG_WHISPER bit must NOT trigger WhisperingChanged.
+        let mut spoofed = Vec::with_capacity(1 + opus_len);
+        spoofed.push(FLAG_WHISPER);
+        spoofed.extend_from_slice(&opus_out[..opus_len]);
+        let sealed_voice = voice_sealer.seal(&sender_ring.load(), seq, &spoofed).unwrap();
+        // Verify packet_type downgrade/upgrade fails AAD authentication.
+        let mut tampered_type = UdpAudioPacket::new_typed(PACKET_TYPE_WHISPER_AUDIO_SEALED, sender, seq, &sealed_voice)
+            .unwrap()
+            .to_bytes();
+        let rx = VoiceRx { ring: Some(&recv_ring), self_key: &self_key, output_rate: 48_000, event_tx: &event_tx };
+        on_voice_datagram_at(&mut tampered_type, &rx, &mut peers, t0);
+        assert!(peers.is_empty(), "VOICE ciphertext re-tagged as WHISPER must fail AAD");
+
+        for step in 0..4u64 {
+            let sealed = voice_sealer.seal(&sender_ring.load(), seq, &spoofed).unwrap();
+            let mut raw = UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, sender, seq, &sealed).unwrap().to_bytes();
+            on_voice_datagram_at(&mut raw, &rx, &mut peers, t0 + Duration::from_millis(step * 20));
+            seq = seq.wrapping_add(1);
+            drain_step(step + 1, &mut peers);
+        }
+        let events: Vec<VoiceEvent> = event_rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, VoiceEvent::SpeakingChanged(p, true) if p == sender)),
+            "normal speaking should light green ring"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, VoiceEvent::WhisperingChanged(_, true))),
+            "spoofed FLAG_WHISPER on AUDIO_SEALED must never light purple ring"
+        );
+
+        // 2. Real WHISPER_AUDIO_SEALED frames switch the peer into whispering (purple ring).
+        let mut clean = Vec::with_capacity(1 + opus_len);
+        clean.push(0);
+        clean.extend_from_slice(&opus_out[..opus_len]);
+        for step in 4..8u64 {
+            let sealed = whisper_sealer.seal(&sender_ring.load(), seq, &clean).unwrap();
+            let mut raw = UdpAudioPacket::new_typed(PACKET_TYPE_WHISPER_AUDIO_SEALED, sender, seq, &sealed).unwrap().to_bytes();
+            on_voice_datagram_at(&mut raw, &rx, &mut peers, t0 + Duration::from_millis(step * 20));
+            seq = seq.wrapping_add(1);
+            drain_step(step + 1, &mut peers);
+        }
+        let events: Vec<VoiceEvent> = event_rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, VoiceEvent::WhisperingChanged(p, true) if p == sender)),
+            "WHISPER_AUDIO_SEALED must light purple whisper ring"
+        );
+
+        // 3. Returning to normal AUDIO_SEALED clears the purple whisper ring while keeping speaking lit.
+        for step in 8..12u64 {
+            let sealed = voice_sealer.seal(&sender_ring.load(), seq, &clean).unwrap();
+            let mut raw = UdpAudioPacket::new_typed(PACKET_TYPE_AUDIO_SEALED, sender, seq, &sealed).unwrap().to_bytes();
+            on_voice_datagram_at(&mut raw, &rx, &mut peers, t0 + Duration::from_millis(step * 20));
+            seq = seq.wrapping_add(1);
+            drain_step(step + 1, &mut peers);
+        }
+        let events: Vec<VoiceEvent> = event_rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, VoiceEvent::WhisperingChanged(p, false) if p == sender)),
+            "returning to normal audio must clear purple whisper ring"
+        );
     }
 }

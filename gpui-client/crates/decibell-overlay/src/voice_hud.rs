@@ -11,7 +11,7 @@ use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::ids::Uid;
 use decibell_model::live::hotkeys::{bindings as hotkey_bindings, combo_label};
-use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged, WhisperingChanged};
 use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
 use decibell_ui::motion::{self, EASE_OUT, POP, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label};
@@ -227,8 +227,10 @@ struct VoiceRowView {
     right_aligned: bool,
     scale: f32,
     soundboard: bool,
+    whispering: bool,
     _speaking_sub: Subscription,
     _soundboard_sub: Subscription,
+    _whispering_sub: Subscription,
 }
 
 impl VoiceRowView {
@@ -239,7 +241,10 @@ impl VoiceRowView {
     ) -> Self {
         let uid = data.uid;
         let speaking = Model::global(cx).live.voice.speaking.clone();
-        let initial_sb = speaking.read(cx).is_soundboard(uid);
+        let (initial_sb, initial_whisper) = {
+            let s = speaking.read(cx);
+            (s.is_soundboard(uid), s.is_whispering(uid))
+        };
         let _speaking_sub = cx.subscribe(&speaking, move |this, _, ev: &SpeakingChanged, cx| {
             if ev.uid == uid {
                 this.data.speaking = ev.speaking;
@@ -258,6 +263,15 @@ impl VoiceRowView {
                 cx.notify();
             }
         });
+        let _whispering_sub = cx.subscribe(&speaking, move |this, _, ev: &WhisperingChanged, cx| {
+            if ev.uid == uid {
+                this.whispering = ev.whispering;
+                if ev.whispering {
+                    this.data.held_visible = true;
+                }
+                cx.notify();
+            }
+        });
         Self {
             uid,
             data,
@@ -269,8 +283,10 @@ impl VoiceRowView {
             right_aligned: is_right_aligned(settings.voice.placement.anchor),
             scale: settings.style.scale,
             soundboard: initial_sb,
+            whispering: initial_whisper,
             _speaking_sub,
             _soundboard_sub,
+            _whispering_sub,
         }
     }
 
@@ -306,7 +322,7 @@ impl VoiceRowView {
 
 impl Render for VoiceRowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_lit = self.data.speaking || self.soundboard;
+        let is_lit = self.data.speaking || self.soundboard || self.whispering;
         let speak_t = motion::transition(
             window,
             cx,
@@ -331,7 +347,13 @@ impl Render for VoiceRowView {
         let dim_idle = should_dim_idle(self.display_mode);
         let activity_opacity = idle_participant_opacity(self.display_mode, speak_t);
         let veil_alpha = idle_avatar_veil_alpha(self.display_mode, speak_t);
-        let active_hue = if self.soundboard { theme.color_soundboard } else { theme.color_success };
+        let active_hue = if self.whispering {
+            theme.color_whisper
+        } else if self.soundboard {
+            theme.color_soundboard
+        } else {
+            theme.color_success
+        };
         let ring_color = active_hue.opacity(speak_t);
         let muted = self.data.state.muted || self.data.state.server_muted;
         let deafened = self.data.state.deafened || self.data.state.server_deafened;

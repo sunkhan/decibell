@@ -69,24 +69,31 @@ pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
     }
     if action.is_hold() {
         let settings = model.settings.read(cx).get();
-        if !settings.ptt_sounds_enabled {
-            return;
-        }
         let ptt_mode = settings.input_mode.as_deref() == Some("push_to_talk");
+        let ptt_sounds = settings.ptt_sounds_enabled;
         let session = model.live.voice.session.read(cx);
-        if !session.media_session_active() || session.muted || session.deafened {
+        let in_voice_channel = session.channel.is_some();
+        let active_media = session.media_session_active();
+        let muted_or_deafened = session.muted || session.deafened;
+        if !active_media || muted_or_deafened {
             return;
         }
+        let has_whisper_targets = !model.live.voice.whisper_list.read(cx).is_empty();
         let sound = match action {
-            Action::PushToTalk if ptt_mode => Some(if pressed {
+            Action::PushToTalk if ptt_mode && ptt_sounds => Some(if pressed {
                 crate::live::Sound::PttActivate
             } else {
                 crate::live::Sound::PttDeactivate
             }),
-            Action::PushToMute => Some(if pressed {
+            Action::PushToMute if ptt_sounds => Some(if pressed {
                 crate::live::Sound::PttDeactivate
             } else {
                 crate::live::Sound::PttActivate
+            }),
+            Action::PushToWhisper if in_voice_channel && has_whisper_targets => Some(if pressed {
+                crate::live::Sound::WhisperActivate
+            } else {
+                crate::live::Sound::WhisperDeactivate
             }),
             _ => None,
         };

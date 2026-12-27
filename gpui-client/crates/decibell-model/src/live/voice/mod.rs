@@ -33,6 +33,7 @@ pub mod speaking;
 pub mod stats;
 pub mod streams;
 pub mod takeover;
+pub mod whisper;
 
 use std::rc::Rc;
 
@@ -49,6 +50,7 @@ pub use speaking::{InputLevel, Speaking};
 pub use stats::VoiceStats;
 pub use streams::{OwnStream, StreamPresence, StreamViews, Thumbnails, Watching};
 pub use takeover::Takeover;
+pub use whisper::{WhisperList, WhisperTargetChanged};
 
 /// The voice entities (handles; cheap to clone).
 #[derive(Clone)]
@@ -69,6 +71,7 @@ pub struct Voice {
     pub codecs: Entity<CodecCaps>,
     pub takeover: Entity<Takeover>,
     pub annotations: Entity<Annotations>,
+    pub whisper_list: Entity<WhisperList>,
 }
 
 impl Voice {
@@ -93,6 +96,7 @@ impl Voice {
             codecs: cx.new(|_| CodecCaps::default()),
             takeover: cx.new(|_| Takeover::default()),
             annotations: cx.new(|_| Annotations::default()),
+            whisper_list: cx.new(|_| WhisperList::default()),
         }
     }
 }

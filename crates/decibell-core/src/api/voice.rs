@@ -208,6 +208,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         s.voice_mls = None;
         s.connected_voice_server = None;
         s.connected_voice_channel = None;
+        crate::media::voice_gate::set_whisper_has_targets(false);
         crate::api::annotations::set_p2p_udp_transport(None);
         crate::api::annotations::set_community_transport(None);
 
@@ -321,6 +322,7 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
             let is_deafened = s.voice_mic.deafened();
 
             crate::media::watched_streams_clear();
+            crate::media::voice_gate::set_whisper_has_targets(false);
             crate::media::clip::recorder().clear_session();
             crate::media::frame_crypto::clear_clip_epoch_archive();
             crate::remote_input::set_udp_transport(None);
@@ -339,6 +341,50 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
         }
 
         events::emit_voice_state_changed(is_muted, is_deafened);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetWhisperTargetsArgs {
+    pub target_uids: Vec<i64>,
+}
+
+/// Update the in-session whisper target list on the connected community server
+/// and mirror its non-empty state into `voice_gate` for zero-latency UDP routing.
+pub async fn set_whisper_targets(args: SetWhisperTargetsArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let send_pair = {
+            let s = state_arc.lock().await;
+            let self_uid = s.uid;
+            let mut targets: Vec<i64> = args
+                .target_uids
+                .into_iter()
+                .filter(|&u| u > 0 && u != self_uid)
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            targets.truncate(128);
+            let in_community_voice = s.connected_voice_server.is_some() && s.connected_voice_channel.is_some();
+            crate::media::voice_gate::set_whisper_has_targets(in_community_voice && !targets.is_empty());
+            s.connected_voice_server
+                .as_ref()
+                .and_then(|sid| s.communities.get(sid))
+                .and_then(|c| c.connection_write_tx())
+                .map(|tx| {
+                    let data = build_packet(
+                        packet::Type::WhisperListUpdate,
+                        packet::Payload::WhisperListUpdate(WhisperListUpdate { target_uids: targets }),
+                        None,
+                    );
+                    (tx, data)
+                })
+        };
+        if let Some((tx, data)) = send_pair {
+            let _ = send_raw(&tx, data).await;
+        }
         Ok(())
     })
     .await
