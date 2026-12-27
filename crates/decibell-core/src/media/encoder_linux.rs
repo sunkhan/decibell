@@ -266,12 +266,19 @@ fn annexb_h264_parameter_sets(annexb_data: &[u8]) -> Option<Vec<u8>> {
 
 /// Persistent scaler context for pixel format conversion / scaling.
 /// Reused across frames to avoid re-creating the FFmpeg SwsContext each time.
+/// Scales with `SWS_BICUBIC` into `aspect_fit_rect(src, dst)` so non-16:9
+/// monitors/windows (16:10, ultrawide, portrait) are letterboxed/pillarboxed
+/// instead of stretched.
 struct SwsScaler {
     ctx: *mut ffmpeg_next::sys::SwsContext,
     src_w: u32,
     src_h: u32,
     src_fmt: ffmpeg_next::format::Pixel,
-    dst_fmt: ffmpeg_next::format::Pixel,
+    dst_w: u32,
+    dst_h: u32,
+    offset_x: usize,
+    offset_y: usize,
+    bars_cleared: bool,
 }
 
 impl Drop for SwsScaler {
@@ -291,7 +298,13 @@ impl SwsScaler {
     ) -> Result<Self, String> {
         use ffmpeg_next::sys::*;
         use std::ffi::c_void;
-        const SWS_FAST_BILINEAR: i64 = 1;
+        // libswscale/swscale.h: SWS_BICUBIC (1 << 2). Much sharper on
+        // 1440p/4K → 1080p text and thin UI lines than SWS_FAST_BILINEAR.
+        const SWS_BICUBIC: i64 = 4;
+        let (left, top, right, bottom) =
+            super::encode_util::aspect_fit_rect(src_w, src_h, dst_w, dst_h);
+        let fit_w = (right - left).max(2) as u32;
+        let fit_h = (bottom - top).max(2) as u32;
         let threads = sws_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
         unsafe {
             let ctx = sws_alloc_context();
@@ -302,10 +315,10 @@ impl SwsScaler {
                 (c"srcw", src_w as i64),
                 (c"srch", src_h as i64),
                 (c"src_format", AVPixelFormat::from(src_fmt) as i64),
-                (c"dstw", dst_w as i64),
-                (c"dsth", dst_h as i64),
+                (c"dstw", fit_w as i64),
+                (c"dsth", fit_h as i64),
                 (c"dst_format", AVPixelFormat::from(dst_fmt) as i64),
-                (c"sws_flags", SWS_FAST_BILINEAR),
+                (c"sws_flags", SWS_BICUBIC),
                 (c"threads", threads),
             ];
             for (name, value) in opts {
@@ -320,7 +333,17 @@ impl SwsScaler {
                 sws_freeContext(ctx);
                 return Err(format!("sws_init_context: {}", ffmpeg_next::Error::from(rc)));
             }
-            Ok(Self { ctx, src_w, src_h, src_fmt, dst_fmt })
+            Ok(Self {
+                ctx,
+                src_w,
+                src_h,
+                src_fmt,
+                dst_w,
+                dst_h,
+                offset_x: left.max(0) as usize,
+                offset_y: top.max(0) as usize,
+                bars_cleared: left == 0 && top == 0 && fit_w == dst_w && fit_h == dst_h,
+            })
         }
     }
 
@@ -329,12 +352,23 @@ impl SwsScaler {
     }
 
     /// Scale directly from the caller's BGRA/RGBA capture slice into `dst`
-    /// (zero intermediate copy, multi-threaded slice scaling).
+    /// (zero intermediate copy, multi-threaded bicubic aspect-fit scaling).
     fn scale_direct(&mut self, data: &[u8], stride: usize, dst: &mut ffmpeg_next::frame::Video) -> Result<(), String> {
+        if !self.bars_cleared {
+            let dst_stride = dst.stride(0);
+            let plane = dst.data_mut(0);
+            let clear_len = (self.dst_h as usize * dst_stride).min(plane.len());
+            plane[..clear_len].fill(0);
+            self.bars_cleared = true;
+        }
         let src_ptrs: [*const u8; 4] = [data.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()];
         let src_strides: [i32; 4] = [stride as i32, 0, 0, 0];
-        let dst_ptr = unsafe { (*dst.as_mut_ptr()).data };
+        let mut dst_ptr = unsafe { (*dst.as_mut_ptr()).data };
         let dst_linesize = unsafe { (*dst.as_ptr()).linesize };
+        if self.offset_x > 0 || self.offset_y > 0 {
+            let byte_off = self.offset_y * dst_linesize[0].max(0) as usize + self.offset_x * 4;
+            dst_ptr[0] = unsafe { dst_ptr[0].add(byte_off) };
+        }
         let rc = unsafe {
             ffmpeg_next::sys::sws_scale(
                 self.ctx,
@@ -354,14 +388,8 @@ impl SwsScaler {
 }
 
 /// swscale for the CPU-converted paths (software: BGRA → I420; VAAPI's CPU
-/// tier: BGRA → NV12), converting and scaling in one pass on a few threads.
-///
-/// Measured on an i7-12700K (docs/superpowers/specs/2026-11-26-encoders-
-/// every-vendor-design.md §6): single-threaded, this conversion costs 6 ms
-/// a 1080p frame and 10 ms a 1440p one, more than SVT-AV1's fastest presets
-/// spend encoding it; swscale's slice threading (the `threads` option, used
-/// through `sws_scale_frame`) divides that by the thread count. Its worker
-/// threads live as long as the context: nothing is allocated per frame.
+/// tier: BGRA → NV12), converting and aspect-fit scaling in one pass on a few
+/// threads.
 struct YuvScaler {
     ctx: *mut ffmpeg_next::sys::SwsContext,
     /// The capture's pixels, copied in row by row (its stride is its own).
@@ -369,6 +397,13 @@ struct YuvScaler {
     src_w: u32,
     src_h: u32,
     src_fmt: ffmpeg_next::format::Pixel,
+    dst_w: u32,
+    dst_h: u32,
+    dst_fmt: ffmpeg_next::format::Pixel,
+    offset_x: usize,
+    offset_y: usize,
+    full_frame: bool,
+    bars_cleared: bool,
 }
 
 impl Drop for YuvScaler {
@@ -394,9 +429,20 @@ impl YuvScaler {
     ) -> Result<Self, String> {
         use ffmpeg_next::sys::*;
         use std::ffi::c_void;
-        // libswscale/swscale.h: SWS_BILINEAR (1 << 1). ffmpeg-sys binds the
-        // flags as a macro in 8.0 and as an enum in 8.1.
+        // libswscale/swscale.h: SWS_BILINEAR (2) for 1:1 color conversion,
+        // SWS_BICUBIC (4) when scaling for crisper downscaled text/UI.
         const SWS_BILINEAR: i64 = 2;
+        const SWS_BICUBIC: i64 = 4;
+        let (left, top, right, bottom) =
+            super::encode_util::aspect_fit_rect(src_w, src_h, dst_w, dst_h);
+        let fit_w = (right - left).max(2) as u32;
+        let fit_h = (bottom - top).max(2) as u32;
+        let full_frame = left == 0 && top == 0 && fit_w == dst_w && fit_h == dst_h;
+        let sws_flags = if src_w == fit_w && src_h == fit_h {
+            SWS_BILINEAR
+        } else {
+            SWS_BICUBIC
+        };
         let threads = sws_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
         unsafe {
             let ctx = sws_alloc_context();
@@ -407,13 +453,10 @@ impl YuvScaler {
                 (c"srcw", src_w as i64),
                 (c"srch", src_h as i64),
                 (c"src_format", AVPixelFormat::from(src_fmt) as i64),
-                (c"dstw", dst_w as i64),
-                (c"dsth", dst_h as i64),
+                (c"dstw", fit_w as i64),
+                (c"dsth", fit_h as i64),
                 (c"dst_format", AVPixelFormat::from(dst_fmt) as i64),
-                // Bilinear: the same size converts without filtering, and a
-                // downscale (a 1440p screen shared at 1080p) keeps text
-                // readable without the cost of a wider filter.
-                (c"sws_flags", SWS_BILINEAR),
+                (c"sws_flags", sws_flags),
                 (c"threads", threads),
             ];
             for (name, value) in opts {
@@ -435,7 +478,20 @@ impl YuvScaler {
             let bt709 = sws_getCoefficients(SWS_CS_ITU709);
             sws_setColorspaceDetails(ctx, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
             let src_frame = ffmpeg_next::frame::Video::new(src_fmt, src_w, src_h);
-            Ok(Self { ctx, src_frame, src_w, src_h, src_fmt })
+            Ok(Self {
+                ctx,
+                src_frame,
+                src_w,
+                src_h,
+                src_fmt,
+                dst_w,
+                dst_h,
+                dst_fmt,
+                offset_x: left.max(0) as usize,
+                offset_y: top.max(0) as usize,
+                full_frame,
+                bars_cleared: full_frame,
+            })
         }
     }
 
@@ -443,14 +499,73 @@ impl YuvScaler {
         self.src_w == src_w && self.src_h == src_h && self.src_fmt == src_fmt
     }
 
-    /// Convert (and scale) one captured frame into `dst`. `data` was
-    /// validated by the caller for `stride` and this scaler's source size.
+    /// Convert (and aspect-fit scale) one captured frame into `dst`. `data`
+    /// was validated by the caller for `stride` and this scaler's source size.
     fn convert(&mut self, data: &[u8], stride: usize, dst: &mut ffmpeg_next::frame::Video) -> Result<(), String> {
-        let src_stride = self.src_frame.stride(0);
-        copy_rows(data, stride, self.src_frame.data_mut(0), src_stride, self.src_w as usize * 4, self.src_h as usize);
-        let rc = unsafe { ffmpeg_next::sys::sws_scale_frame(self.ctx, dst.as_mut_ptr(), self.src_frame.as_ptr()) };
-        if rc < 0 {
-            return Err(format!("sws_scale_frame: {}", ffmpeg_next::Error::from(rc)));
+        if self.full_frame {
+            let src_stride = self.src_frame.stride(0);
+            copy_rows(
+                data,
+                stride,
+                self.src_frame.data_mut(0),
+                src_stride,
+                self.src_w as usize * 4,
+                self.src_h as usize,
+            );
+            let rc = unsafe {
+                ffmpeg_next::sys::sws_scale_frame(self.ctx, dst.as_mut_ptr(), self.src_frame.as_ptr())
+            };
+            if rc < 0 {
+                return Err(format!("sws_scale_frame: {}", ffmpeg_next::Error::from(rc)));
+            }
+            return Ok(());
+        }
+        if !self.bars_cleared {
+            // Studio-range BT.709 black: Y = 16, Cb/Cr = 128.
+            let y_stride = dst.stride(0);
+            let y_len = (self.dst_h as usize * y_stride).min(dst.data(0).len());
+            dst.data_mut(0)[..y_len].fill(16);
+            let chroma_rows = (self.dst_h as usize).div_ceil(2);
+            let c_stride = dst.stride(1);
+            let c_len = (chroma_rows * c_stride).min(dst.data(1).len());
+            dst.data_mut(1)[..c_len].fill(128);
+            if self.dst_fmt == ffmpeg_next::format::Pixel::YUV420P {
+                let v_stride = dst.stride(2);
+                let v_len = (chroma_rows * v_stride).min(dst.data(2).len());
+                dst.data_mut(2)[..v_len].fill(128);
+            }
+            self.bars_cleared = true;
+        }
+        let src_ptrs: [*const u8; 4] = [data.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()];
+        let src_strides: [i32; 4] = [stride as i32, 0, 0, 0];
+        let mut dst_ptr = unsafe { (*dst.as_mut_ptr()).data };
+        let dst_linesize = unsafe { (*dst.as_ptr()).linesize };
+        // `aspect_fit_rect` guarantees `offset_x` and `offset_y` are even.
+        let ox = self.offset_x;
+        let oy = self.offset_y;
+        unsafe {
+            dst_ptr[0] = dst_ptr[0].add(oy * dst_linesize[0].max(0) as usize + ox);
+            if self.dst_fmt == ffmpeg_next::format::Pixel::YUV420P {
+                dst_ptr[1] = dst_ptr[1].add((oy / 2) * dst_linesize[1].max(0) as usize + (ox / 2));
+                dst_ptr[2] = dst_ptr[2].add((oy / 2) * dst_linesize[2].max(0) as usize + (ox / 2));
+            } else {
+                // NV12 interleaved UV: 2 bytes per 2 luma pixels → horizontal offset is `ox` bytes.
+                dst_ptr[1] = dst_ptr[1].add((oy / 2) * dst_linesize[1].max(0) as usize + ox);
+            }
+        }
+        let rc = unsafe {
+            ffmpeg_next::sys::sws_scale(
+                self.ctx,
+                src_ptrs.as_ptr(),
+                src_strides.as_ptr(),
+                0,
+                self.src_h as i32,
+                dst_ptr.as_ptr(),
+                dst_linesize.as_ptr(),
+            )
+        };
+        if rc <= 0 {
+            return Err(format!("sws_scale yuv returned {rc}"));
         }
         Ok(())
     }
@@ -873,9 +988,9 @@ impl H264Encoder {
                     if let Some(mode) = rc_mode {
                         opts.set("rc_mode", mode);
                     }
-                    // The HRD buffer (VAEncMiscParameterHRD): four frames,
-                    // at most 400 ms.
-                    let vbv_bits = super::encode_util::vbv_bits(config.bitrate_kbps, fps);
+                    // The HRD buffer (VAEncMiscParameterHRD): 133 ms floor for
+                    // H.264 / HEVC at 60+ fps, four frames for AV1.
+                    let vbv_bits = super::bitrate_preset::rate_buffer_bits(codec_name, config.bitrate_kbps, fps);
                     unsafe { (*context.as_mut_ptr()).rc_buffer_size = vbv_bits; }
                 }
                 // Software was opened above; AMF / Quick Sync are Windows'.
@@ -1317,14 +1432,14 @@ impl H264Encoder {
             (*raw).extended_data = (*raw).data.as_mut_ptr();
             (*raw).linesize[0] = stride as i32;
             (*raw).buf[0] = frame_buf;
+            let want_key =
+                self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe;
             (*raw).pts = self.frame_count as i64;
-            if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
+            if want_key {
                 (*raw).pict_type = AVPictureType::AV_PICTURE_TYPE_I;
-                self.force_next_keyframe = false;
             } else {
                 (*raw).pict_type = AVPictureType::AV_PICTURE_TYPE_NONE;
             }
-            self.frame_count += 1;
 
             let ctx = self.encoder.as_mut_ptr();
             let mut rc = avcodec_send_frame(ctx, raw);
@@ -1343,6 +1458,10 @@ impl H264Encoder {
                 av_buffer_unref(&mut guard_buf);
                 return Err(format!("Send frame: {}", ffmpeg_next::Error::from(rc)));
             }
+            if want_key {
+                self.force_next_keyframe = false;
+            }
+            self.frame_count += 1;
 
             while av_buffer_get_ref_count(guard_buf) > 1 {
                 match self.receive_raw_packet() {
@@ -1368,29 +1487,38 @@ impl H264Encoder {
 
     /// Set PTS, keyframe flags, and send the BGRA frame to the NVENC encoder.
     fn prepare_and_encode_bgra(&mut self) -> Result<Option<EncodedFrame>, String> {
+        let want_key = self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe;
         let frame = self.bgra_frame.as_mut().unwrap();
         frame.set_pts(Some(self.frame_count as i64));
 
-        if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
+        if want_key {
             frame.set_kind(ffmpeg_next::picture::Type::I);
-            self.force_next_keyframe = false;
         } else {
             frame.set_kind(ffmpeg_next::picture::Type::None);
         }
 
-        self.frame_count += 1;
-
         match self.encoder.send_frame(self.bgra_frame.as_ref().unwrap()) {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::error::EAGAIN }) => {
-                let _ = self.receive_one_packet();
-                self.encoder.send_frame(self.bgra_frame.as_ref().unwrap())
+                if let Some(pkt) = self.receive_raw_packet() {
+                    self.pending_packets.push_back(pkt);
+                }
+                self.encoder
+                    .send_frame(self.bgra_frame.as_ref().unwrap())
                     .map_err(|e| format!("Send frame (retry): {}", e))?;
             }
             Err(e) => return Err(format!("Send frame: {}", e)),
         }
 
-        Ok(self.receive_one_packet())
+        if want_key {
+            self.force_next_keyframe = false;
+        }
+        self.frame_count += 1;
+
+        if let Some(pkt) = self.receive_raw_packet() {
+            self.pending_packets.push_back(pkt);
+        }
+        Ok(self.pending_packets.pop_front())
     }
 
     /// Set PTS and keyframe flags on a hardware (VAAPI) surface and send it.
@@ -1400,33 +1528,38 @@ impl H264Encoder {
         use ffmpeg_next::sys::{avcodec_send_frame, AVPictureType};
         // AVERROR(EAGAIN): the negative errno.
         const AGAIN: i32 = -ffmpeg_next::error::EAGAIN;
+        let want_key = self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe;
         unsafe {
             (*hw).pts = self.frame_count as i64;
             // vaapi_encode (hw_base_encode.c) turns pict_type I on an input
             // frame into a forced IDR.
-            if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
+            if want_key {
                 (*hw).pict_type = AVPictureType::AV_PICTURE_TYPE_I;
-                self.force_next_keyframe = false;
             } else {
                 (*hw).pict_type = AVPictureType::AV_PICTURE_TYPE_NONE;
             }
-            self.frame_count += 1;
             let ctx = self.encoder.as_mut_ptr();
             let mut rc = avcodec_send_frame(ctx, hw);
             if rc == AGAIN {
-                let pending = self.receive_one_packet();
+                if let Some(pkt) = self.receive_raw_packet() {
+                    self.pending_packets.push_back(pkt);
+                }
                 rc = avcodec_send_frame(ctx, hw);
                 if rc < 0 {
                     return Err(format!("Send frame (retry): {}", ffmpeg_next::Error::from(rc)));
                 }
-                // The packet drained to make room is this call's output.
-                return Ok(pending.or_else(|| self.receive_one_packet()));
-            }
-            if rc < 0 {
+            } else if rc < 0 {
                 return Err(format!("Send frame: {}", ffmpeg_next::Error::from(rc)));
             }
         }
-        Ok(self.receive_one_packet())
+        if want_key {
+            self.force_next_keyframe = false;
+        }
+        self.frame_count += 1;
+        if let Some(pkt) = self.receive_raw_packet() {
+            self.pending_packets.push_back(pkt);
+        }
+        Ok(self.pending_packets.pop_front())
     }
 
     /// A packet the encoder finished since the last call, if any. Software
@@ -1449,6 +1582,7 @@ impl H264Encoder {
             let hw = v.upload_nv12(unsafe { nv12.as_ptr() })?;
             return self.send_hw_frame(hw);
         }
+        let want_key = self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe;
         let nv12_frame = self
             .nv12_frame
             .as_mut()
@@ -1456,17 +1590,15 @@ impl H264Encoder {
         nv12_frame.set_pts(Some(self.frame_count as i64));
 
         // Force keyframe at interval or on demand (PLI)
-        if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
+        if want_key {
             nv12_frame.set_kind(ffmpeg_next::picture::Type::I);
-            self.force_next_keyframe = false;
         } else {
             nv12_frame.set_kind(ffmpeg_next::picture::Type::None);
         }
 
-        self.frame_count += 1;
-
         // Standard FFmpeg encode pattern: send frame, then try to receive output.
-        // If send returns EAGAIN, receive one packet first to free a buffer, then retry.
+        // If send returns EAGAIN, drain one packet into pending_packets to free
+        // a buffer without losing it, then retry.
         let nv12_ref = self
             .nv12_frame
             .as_ref()
@@ -1474,7 +1606,9 @@ impl H264Encoder {
         match self.encoder.send_frame(nv12_ref) {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::error::EAGAIN }) => {
-                let _ = self.receive_one_packet();
+                if let Some(pkt) = self.receive_raw_packet() {
+                    self.pending_packets.push_back(pkt);
+                }
                 let nv12_ref = self
                     .nv12_frame
                     .as_ref()
@@ -1486,7 +1620,15 @@ impl H264Encoder {
             Err(e) => return Err(format!("Send frame: {}", e)),
         }
 
-        Ok(self.receive_one_packet())
+        if want_key {
+            self.force_next_keyframe = false;
+        }
+        self.frame_count += 1;
+
+        if let Some(pkt) = self.receive_raw_packet() {
+            self.pending_packets.push_back(pkt);
+        }
+        Ok(self.pending_packets.pop_front())
     }
 
     /// Request the encoder to produce a keyframe on the next encode call.

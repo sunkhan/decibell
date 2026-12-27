@@ -35,6 +35,10 @@ use super::encode_util::aspect_fit_rect;
 /// recycles 6 pre-allocated textures. Keeping the cap at 6 avoids pinning
 /// hundreds of MB of 4K AYUV VRAM when QSV uses a dynamic D3D11 pool.
 const MAX_CACHED_OUTPUT_VIEWS: usize = 6;
+/// Input views are cached per capture ring texture (WGC uses 5 slots, DXGI
+/// uses 4), eliminating 120×/s COM view creation/destruction on the encoder
+/// thread. Cleared whenever the input size changes.
+const MAX_CACHED_INPUT_VIEWS: usize = 8;
 
 pub struct VideoProcessor {
     video_device: ID3D11VideoDevice,
@@ -60,6 +64,9 @@ struct ProcessorState {
     in_h: u32,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    /// (capture ring texture, its input view). Views are tied to the
+    /// enumerator, so the cache lives and dies with it on input resize.
+    input_views: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     /// (pool texture, its output view). Holding the texture keeps its
     /// pointer from being reused by another texture while cached. Views are
     /// tied to the enumerator, so the cache lives and dies with it.
@@ -273,6 +280,7 @@ impl VideoProcessor {
                 in_h,
                 enumerator,
                 processor,
+                input_views: Vec::new(),
                 output_views: Vec::new(),
             });
         }
@@ -344,30 +352,7 @@ impl VideoProcessor {
 
         unsafe {
             let output_view = output_view_for(&self.video_device, state, nv12_dst)?;
-
-            // Per-frame input view — the captured texture changes each
-            // iteration.
-            let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    bgra_texture,
-                    &state.enumerator,
-                    &input_view_desc,
-                    Some(&mut input_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorInputView: {}", e))?;
-            let input_view =
-                input_view.ok_or("CreateVideoProcessorInputView returned None")?;
+            let input_view = input_view_for(&self.video_device, state, bgra_texture)?;
 
             // pInputSurface is ManuallyDrop<Option<T>> in windows-rs 0.61
             // (the C struct doesn't own COM refs); it is released below on
@@ -439,4 +424,48 @@ fn output_view_for(
     }
     state.output_views.push((dst.clone(), output_view.clone()));
     Ok(output_view)
+}
+
+/// Cached (or newly created + cached) input view for a capture ring texture.
+fn input_view_for(
+    video_device: &ID3D11VideoDevice,
+    state: &mut ProcessorState,
+    src: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorInputView, String> {
+    if let Some((_, view)) = state
+        .input_views
+        .iter()
+        .find(|(tex, _)| tex.as_raw() == src.as_raw())
+    {
+        return Ok(view.clone());
+    }
+
+    let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: 0,
+            },
+        },
+    };
+    let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+    unsafe {
+        video_device
+            .CreateVideoProcessorInputView(
+                src,
+                &state.enumerator,
+                &input_view_desc,
+                Some(&mut input_view),
+            )
+            .map_err(|e| format!("CreateVideoProcessorInputView: {}", e))?;
+    }
+    let input_view = input_view.ok_or("CreateVideoProcessorInputView returned None")?;
+
+    if state.input_views.len() >= MAX_CACHED_INPUT_VIEWS {
+        state.input_views.clear();
+    }
+    state.input_views.push((src.clone(), input_view.clone()));
+    Ok(input_view)
 }

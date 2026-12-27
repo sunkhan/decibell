@@ -713,7 +713,8 @@ fn run_encode_loop<E: FrameEncoder>(
             let loss = cfg.video_sender.take_loss_window();
             if cfg.adaptive_bitrate {
                 let _ = bitrate_ctrl.on_window(loss);
-                let target_kbps = bitrate_ctrl.current_kbps();
+                cfg.video_sender.set_delta_fec(bitrate_ctrl.delta_fec_active());
+                let target_kbps = bitrate_ctrl.effective_picture_kbps();
                 let congested = bitrate_ctrl.is_congested();
                 cfg.video_sender
                     .set_effective_picture_bitrate(target_kbps, congested);
@@ -721,31 +722,33 @@ fn run_encode_loop<E: FrameEncoder>(
                     if encoder.set_bitrate_kbps(target_kbps) {
                         encoder_open_kbps = target_kbps;
                         log::info!(
-                            "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
+                            "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={})",
                             current.label,
                             target_kbps,
                             bitrate_ctrl.configured_kbps(),
+                            bitrate_ctrl.delta_fec_active(),
                             loss.sent_packets,
                             loss.nack_packets,
                             loss.plis,
                         );
                     } else {
+                        let reopen_target = bitrate_ctrl.current_kbps();
                         let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
                         if cooled
                             && BitrateController::should_reopen_encoder(
-                                target_kbps,
+                                reopen_target,
                                 encoder_open_kbps,
                                 bitrate_ctrl.configured_kbps(),
                             )
                         {
-                            match encoder.reopen_at_bitrate(current, target_kbps) {
+                            match encoder.reopen_at_bitrate(current, reopen_target) {
                                 Ok(()) => {
-                                    encoder_open_kbps = target_kbps;
+                                    encoder_open_kbps = reopen_target;
                                     last_bitrate_reopen = Some(Instant::now());
                                     log::info!(
                                         "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
                                         current.label,
-                                        target_kbps,
+                                        reopen_target,
                                         bitrate_ctrl.configured_kbps(),
                                         loss.sent_packets,
                                         loss.nack_packets,
@@ -756,7 +759,7 @@ fn run_encode_loop<E: FrameEncoder>(
                                     log::warn!(
                                         "[encoder-linux/{}] adaptive reopen at {} kbps failed: {e}",
                                         current.label,
-                                        target_kbps,
+                                        reopen_target,
                                     );
                                 }
                             }
@@ -765,7 +768,7 @@ fn run_encode_loop<E: FrameEncoder>(
                 }
                 super::stream_counters::set_outgoing_bitrate(
                     encoder_open_kbps,
-                    bitrate_ctrl.configured_kbps(),
+                    bitrate_ctrl.configured_kbps().max(encoder_open_kbps),
                     true,
                     congested,
                 );

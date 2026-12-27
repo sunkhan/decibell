@@ -1,0 +1,109 @@
+diff --git a/crates/gpui_windows/src/vsync.rs b/crates/gpui_windows/src/vsync.rs
+index af29a7e..a2f7ce4 100644
+--- a/crates/gpui_windows/src/vsync.rs
++++ b/crates/gpui_windows/src/vsync.rs
+@@ -1,4 +1,5 @@
+ use std::{
++    cell::Cell,
+     sync::{
+         LazyLock,
+         atomic::{AtomicBool, Ordering},
+@@ -75,6 +76,11 @@ const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+ pub(crate) struct VSyncProvider {
+     interval: Duration,
+     f: Box<dyn Fn() -> bool>,
++    /// Counts consecutive fast (< 1 ms) compositor waits. A single fast return
++    /// happens normally when the parked vsync thread wakes just before a vblank
++    /// (especially at 120–240 Hz when video frames arrive near vblank); only
++    /// repeated fast returns indicate an asleep/occluded monitor spin.
++    consecutive_fast: Cell<u32>,
+ }
+ 
+ impl VSyncProvider {
+@@ -84,25 +90,41 @@ impl VSyncProvider {
+             .log_err()
+             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
+         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
+-        Self { interval, f }
++        Self {
++            interval,
++            f,
++            consecutive_fast: Cell::new(0),
++        }
+     }
+ 
+     pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
+         let vsync_start = Instant::now();
+         let wait_succeeded = (self.f)();
+         let elapsed = vsync_start.elapsed();
+-        // DwmFlush and DCompositionWaitForCompositorClock returns very early
+-        // instead of waiting until vblank when the monitor goes to sleep or is
+-        // unplugged (nothing to present due to desktop occlusion). We use 1ms as
+-        // a threshold for the duration of the wait functions and fallback to
+-        // Sleep() if it returns before that. This could happen during normal
+-        // operation for the first call after the vsync thread becomes non-idle,
+-        // but it shouldn't happen often.
+-        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
+-            log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
++        // DwmFlush returns very early instead of waiting until vblank when the
++        // monitor goes to sleep or is unplugged (desktop occlusion). However,
++        // when the vsync thread parks between frames (0021) and wakes right
++        // before vblank, a single wait naturally completes in < 1 ms. Falling
++        // back to std::thread::sleep(self.interval) on that first fast return
++        // sleeps ~15.625 ms (default Windows timer tick), cutting 120+ Hz
++        // playback in half. Only sleep on failure or consecutive fast returns.
++        if !wait_succeeded {
++            self.consecutive_fast.set(0);
++            log::trace!("VSyncProvider::wait_for_vsync() failed");
+             std::thread::sleep(self.interval);
+             FrameRequestSource::LocalSchedule
++        } else if elapsed < VSYNC_INTERVAL_THRESHOLD {
++            let fast = self.consecutive_fast.get().saturating_add(1);
++            self.consecutive_fast.set(fast);
++            if fast >= 2 {
++                log::trace!("VSyncProvider::wait_for_vsync() took less time than expected ({fast}x)");
++                std::thread::sleep(self.interval);
++                FrameRequestSource::LocalSchedule
++            } else {
++                FrameRequestSource::NativeCallback
++            }
+         } else {
++            self.consecutive_fast.set(0);
+             FrameRequestSource::NativeCallback
+         }
+     }
+@@ -145,6 +167,7 @@ mod tests {
+                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
+                 true
+             }),
++            consecutive_fast: Cell::new(0),
+         };
+ 
+         assert_eq!(
+@@ -161,8 +184,26 @@ mod tests {
+                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
+                 false
+             }),
++            consecutive_fast: Cell::new(0),
+         };
+ 
+         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+     }
++
++    #[test]
++    fn single_fast_return_reports_native_but_consecutive_fast_falls_back() {
++        let provider = VSyncProvider {
++            interval: Duration::ZERO,
++            f: Box::new(|| true),
++            consecutive_fast: Cell::new(0),
++        };
++
++        // First fast return (waking near vblank): no sleep, NativeCallback.
++        assert_eq!(
++            provider.wait_for_vsync(),
++            FrameRequestSource::NativeCallback
++        );
++        // Second consecutive fast return (monitor asleep/occluded): fallback.
++        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
++    }
+ }

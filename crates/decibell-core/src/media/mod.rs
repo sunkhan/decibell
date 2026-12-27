@@ -910,82 +910,98 @@ fn run_video_recv_thread(
                 continue;
             }
         }
-        match socket.recv_ready(&mut recv_buf) {
-            // Cut short to fit the buffer: bigger than anything we send.
-            Ok(inner) if udp_recv::is_oversized(inner.len()) => recv_errors.ok(),
-            Ok(inner) if !inner.is_empty() => {
-                recv_errors.ok();
-                let mut on_control = |control| match control {
-                    video_recv::Control::KeyframeRequested => {
-                        video_pipeline::note_pli_received();
-                        let direct = trigger_active_keyframe();
-                        log::debug!(
-                            "[video-recv] Keyframe request received, signaling encoder (direct={})",
-                            direct
-                        );
-                        if !direct {
-                            let _ = event_tx.send(pipeline::VoiceEvent::KeyframeRequested);
+        // Drain a bounded burst of queued datagrams per poll wakeup so a
+        // high-bitrate 120 fps frame's fragment burst doesn't pay WSAPoll(2),
+        // multiple Instant::now() calls, and has_pending() scans on every
+        // 1.2 KB datagram. Bounded to 32 so maintenance/PING/stop stay timely.
+        const MAX_DRAIN_PER_WAKEUP: usize = 32;
+        for burst_idx in 0..MAX_DRAIN_PER_WAKEUP {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if burst_idx > 0 && !udp_recv::readable_now(socket.raw_socket()) {
+                break;
+            }
+            match socket.recv_ready(&mut recv_buf) {
+                // Cut short to fit the buffer: bigger than anything we send.
+                Ok(inner) if udp_recv::is_oversized(inner.len()) => recv_errors.ok(),
+                Ok(inner) if !inner.is_empty() => {
+                    recv_errors.ok();
+                    let mut on_control = |control| match control {
+                        video_recv::Control::KeyframeRequested => {
+                            video_pipeline::note_pli_received();
+                            let direct = trigger_active_keyframe();
+                            log::debug!(
+                                "[video-recv] Keyframe request received, signaling encoder (direct={})",
+                                direct
+                            );
+                            if !direct {
+                                let _ = event_tx.send(pipeline::VoiceEvent::KeyframeRequested);
+                            }
                         }
-                    }
-                    video_recv::Control::Nack { frame_id, count, indices } => {
-                        video_pipeline::serve_nack(frame_id, &indices[..count as usize]);
-                    }
-                    // Our PING's echo: the relay only echoes to a bound
-                    // endpoint, so from here on the 3 s cadence will do.
-                    // (Bind challenges are answered inside MediaSocket,
-                    // which hands this loop an empty read for them.)
-                    video_recv::Control::PingEcho => {
-                        if !media_ping_answered {
-                            media_ping_answered = true;
-                            bound.send_replace(true);
+                        video_recv::Control::Nack { frame_id, count, indices } => {
+                            video_pipeline::serve_nack(frame_id, &indices[..count as usize]);
                         }
-                    }
-                    video_recv::Control::RemoteInput {
-                        sender_uid,
-                        sequence,
-                        len,
-                        payload,
-                    } => {
-                        crate::remote_input::on_udp_input(
+                        // Our PING's echo: the relay only echoes to a bound
+                        // endpoint, so from here on the 3 s cadence will do.
+                        // (Bind challenges are answered inside MediaSocket,
+                        // which hands this loop an empty read for them.)
+                        video_recv::Control::PingEcho => {
+                            if !media_ping_answered {
+                                media_ping_answered = true;
+                                bound.send_replace(true);
+                            }
+                        }
+                        video_recv::Control::RemoteInput {
                             sender_uid,
                             sequence,
-                            &payload[..len as usize],
-                        );
-                    }
-                    video_recv::Control::Annotation {
-                        from_uid,
-                        stream_owner_uid,
-                        msg_id,
-                        flags,
-                        body,
-                    } => {
-                        let accepted = crate::api::annotations::on_p2p_udp_annotation(
-                            &socket,
+                            len,
+                            payload,
+                        } => {
+                            crate::remote_input::on_udp_input(
+                                sender_uid,
+                                sequence,
+                                &payload[..len as usize],
+                            );
+                        }
+                        video_recv::Control::Annotation {
                             from_uid,
                             stream_owner_uid,
                             msg_id,
                             flags,
                             body,
-                        );
-                        if accepted && (flags & packet::ANN_FLAG_RELIABLE) != 0 && msg_id != 0 {
-                            let ack = packet::encode_annotation_ack(msg_id);
-                            let _ = socket.send(&ack);
+                        } => {
+                            let accepted = crate::api::annotations::on_p2p_udp_annotation(
+                                &socket,
+                                from_uid,
+                                stream_owner_uid,
+                                msg_id,
+                                flags,
+                                body,
+                            );
+                            if accepted && (flags & packet::ANN_FLAG_RELIABLE) != 0 && msg_id != 0 {
+                                let ack = packet::encode_annotation_ack(msg_id);
+                                let _ = socket.send(&ack);
+                            }
                         }
+                        video_recv::Control::AnnotationAck { msg_id } => {
+                            crate::api::annotations::on_p2p_udp_ack(&socket, msg_id);
+                        }
+                        video_recv::Control::None => {}
+                    };
+                    #[cfg(feature = "media-impair")]
+                    if let Some(imp) = impair.as_mut() {
+                        imp.feed(&recv_buf[inner], &mut |d: &[u8]| on_control(path.on_datagram(d, &mut deliver)));
+                        continue;
                     }
-                    video_recv::Control::AnnotationAck { msg_id } => {
-                        crate::api::annotations::on_p2p_udp_ack(&socket, msg_id);
-                    }
-                    video_recv::Control::None => {}
-                };
-                #[cfg(feature = "media-impair")]
-                if let Some(imp) = impair.as_mut() {
-                    imp.feed(&recv_buf[inner], &mut |d: &[u8]| on_control(path.on_datagram(d, &mut deliver)));
-                    continue;
+                    on_control(path.on_datagram(&recv_buf[inner], &mut deliver));
                 }
-                on_control(path.on_datagram(&recv_buf[inner], &mut deliver));
+                Ok(_) => recv_errors.ok(),
+                Err(e) => {
+                    recv_errors.handle(&e);
+                    break;
+                }
             }
-            Ok(_) => recv_errors.ok(),
-            Err(e) => recv_errors.handle(&e),
         }
     }
 }
@@ -1336,7 +1352,7 @@ impl VideoEngine {
         )
         .map_err(WinStartError::Capture)?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<
-            windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+            Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         >(2);
 
         // WGC wherever it can go borderless (Win11+ — better cursor/HDR/

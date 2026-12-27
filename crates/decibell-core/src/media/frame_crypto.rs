@@ -248,23 +248,23 @@ impl hkdf::KeyType for Len32 {
 /// the 2 s `previous` grace slot retains its exact seen-counter bitmap.
 #[derive(Clone)]
 pub struct MemberKeys {
+    #[cfg(test)]
     voice: [u8; 32],
+    #[cfg(test)]
     stream_audio: [u8; 32],
+    #[cfg(test)]
     video: [u8; 32],
-    remote_input: [u8; 32],
-    plugin_data: [u8; 32],
-    annotation: [u8; 32],
-    /// Pre-expanded AES-256-GCM ciphers for frequent TCP sideband messages so we
-    /// never re-run AES key schedule expansion on every 30 Hz annotation packet.
-    plugin_data_cipher: Arc<Aes256Gcm>,
-    annotation_cipher: Arc<Aes256Gcm>,
+    /// Pre-expanded AES-256-GCM ciphers indexed by `Kind::index()` so media
+    /// hot paths (120 fps video, 50 Hz audio, remote input, annotations)
+    /// never re-run AES-256 key schedule expansion per frame or packet.
+    ciphers: Arc<[Aes256Gcm; 6]>,
     replays: Arc<[Mutex<ReplayWindow>; 6]>,
 }
 
 impl MemberKeys {
     fn derive(exporter: &[u8], username: &str) -> MemberKeys {
         let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, exporter);
-        let one = |kind: Kind| -> [u8; 32] {
+        let one_raw = |kind: Kind| -> [u8; 32] {
             let mut info = Vec::with_capacity(KEY_DOMAIN.len() + username.len() + 16);
             info.extend_from_slice(KEY_DOMAIN);
             info.push(0);
@@ -277,23 +277,29 @@ impl MemberKeys {
                 .expect("HKDF expand of a 32-byte key cannot fail");
             out
         };
-        let plugin_data = one(Kind::PluginData);
-        let annotation = one(Kind::Annotation);
-        let plugin_data_cipher = Arc::new(
-            Aes256Gcm::new_from_slice(&plugin_data).expect("32-byte AES-256-GCM key"),
-        );
-        let annotation_cipher = Arc::new(
-            Aes256Gcm::new_from_slice(&annotation).expect("32-byte AES-256-GCM key"),
-        );
+        let voice = one_raw(Kind::Voice);
+        let stream_audio = one_raw(Kind::StreamAudio);
+        let video = one_raw(Kind::Video);
+        let remote_input = one_raw(Kind::RemoteInput);
+        let plugin_data = one_raw(Kind::PluginData);
+        let annotation = one_raw(Kind::Annotation);
+        let expand = |k: &[u8; 32]| Aes256Gcm::new_from_slice(k).expect("32-byte AES-256-GCM key");
+        let ciphers = Arc::new([
+            expand(&voice),
+            expand(&stream_audio),
+            expand(&video),
+            expand(&remote_input),
+            expand(&plugin_data),
+            expand(&annotation),
+        ]);
         MemberKeys {
-            voice: one(Kind::Voice),
-            stream_audio: one(Kind::StreamAudio),
-            video: one(Kind::Video),
-            remote_input: one(Kind::RemoteInput),
-            plugin_data,
-            annotation,
-            plugin_data_cipher,
-            annotation_cipher,
+            #[cfg(test)]
+            voice,
+            #[cfg(test)]
+            stream_audio,
+            #[cfg(test)]
+            video,
+            ciphers,
             replays: Arc::new([
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
@@ -304,15 +310,9 @@ impl MemberKeys {
             ]),
         }
     }
-    fn key(&self, kind: Kind) -> &[u8; 32] {
-        match kind {
-            Kind::Voice => &self.voice,
-            Kind::StreamAudio => &self.stream_audio,
-            Kind::Video => &self.video,
-            Kind::RemoteInput => &self.remote_input,
-            Kind::PluginData => &self.plugin_data,
-            Kind::Annotation => &self.annotation,
-        }
+    #[inline]
+    fn cipher(&self, kind: Kind) -> &Aes256Gcm {
+        &self.ciphers[kind.index()]
     }
     #[inline]
     fn replay(&self, kind: Kind) -> &Mutex<ReplayWindow> {
@@ -413,7 +413,7 @@ impl KeyRing {
     /// The epoch we seal with at `now` (None when we can't send).
     #[cfg(test)]
     pub(crate) fn sealing_epoch_at(&self, now: Instant) -> Option<u32> {
-        self.own_key_at(Kind::Voice, || now).map(|(epoch, _)| epoch)
+        self.own_cipher_at(Kind::Voice, || now).map(|(epoch, _)| epoch)
     }
 
     #[cfg(test)]
@@ -460,11 +460,11 @@ impl KeyRing {
         Some((cur.epoch, cur.members.get(&self.username)?))
     }
 
-    /// Our key for `kind` and its epoch. The clock is read only while a
-    /// sealing grace is set.
-    fn own_key_at(&self, kind: Kind, now: impl FnOnce() -> Instant) -> Option<(u32, &[u8; 32])> {
+    /// Our pre-expanded cipher for `kind` and its epoch. The clock is read
+    /// only while a sealing grace is set.
+    fn own_cipher_at(&self, kind: Kind, now: impl FnOnce() -> Instant) -> Option<(u32, &Aes256Gcm)> {
         let (epoch, own) = self.own_member_at(now)?;
-        Some((epoch, own.key(kind)))
+        Some((epoch, own.cipher(kind)))
     }
 
     fn peer_member(&self, username: &str, epoch: u32) -> Option<&MemberKeys> {
@@ -491,7 +491,7 @@ impl KeyRing {
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let aad = plugin_data_aad(from_uid, seq);
         let ct = own
-            .plugin_data_cipher
+            .cipher(Kind::PluginData)
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(12 + ct.len());
@@ -524,7 +524,7 @@ impl KeyRing {
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let aad = plugin_data_aad(from_uid, seq);
         let plain = member
-            .plugin_data_cipher
+            .cipher(Kind::PluginData)
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
             .ok()?;
         if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
@@ -549,7 +549,7 @@ impl KeyRing {
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
         let ct = own
-            .annotation_cipher
+            .cipher(Kind::Annotation)
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .ok()?;
         let mut out = Vec::with_capacity(12 + ct.len());
@@ -583,7 +583,7 @@ impl KeyRing {
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let aad = annotation_aad(from_uid, stream_owner_uid, target_uid, seq);
         let plain = member
-            .annotation_cipher
+            .cipher(Kind::Annotation)
             .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
             .ok()?;
         if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
@@ -835,11 +835,10 @@ pub fn seal_remote_input_into(
     if out.len() < total {
         return None;
     }
-    let (epoch, key) = ring.own_key_at(Kind::RemoteInput, Instant::now)?;
+    let (epoch, cipher) = ring.own_cipher_at(Kind::RemoteInput, Instant::now)?;
     let counter = next_remote_input_counter();
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
     let aad = remote_input_aad(&ring.username, target, sequence);
 
     out[0..4].copy_from_slice(&epoch.to_le_bytes());
@@ -878,7 +877,7 @@ pub fn open_remote_input_into(
     }
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(member.key(Kind::RemoteInput)).ok()?;
+    let cipher = member.cipher(Kind::RemoteInput);
     let aad = remote_input_aad(sender, target, sequence);
 
     out[..plain_len].copy_from_slice(&sealed[12..12 + plain_len]);
@@ -944,11 +943,10 @@ impl AudioSealer {
         plain: &[u8],
         now: impl FnOnce() -> Instant,
     ) -> Option<Vec<u8>> {
-        let (epoch, key) = ring.own_key_at(self.kind, now)?;
+        let (epoch, cipher) = ring.own_cipher_at(self.kind, now)?;
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
         let aad = audio_aad(self.kind, &ring.username, sequence);
         let ct = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: &aad }).ok()?;
         let mut out = Vec::with_capacity(12 + ct.len());
@@ -974,7 +972,7 @@ pub fn open_audio(ring: &KeyRing, kind: Kind, sender: &str, sequence: u16, seale
     }
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(member.key(kind)).ok()?;
+    let cipher = member.cipher(kind);
     let aad = audio_aad(kind, sender, sequence);
     let plain = cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad }).ok()?;
     if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
@@ -1006,7 +1004,7 @@ pub fn open_audio_in_place(
     }
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(member.key(kind)).ok()?;
+    let cipher = member.cipher(kind);
     let aad = audio_aad(kind, sender, sequence);
     let tag = *Tag::<aes_gcm::aead::consts::U16>::from_slice(&sealed[n - 16..]);
     cipher
@@ -1092,10 +1090,7 @@ fn seal_video_frame_into_with_clock(
     now: impl FnOnce() -> Instant,
 ) -> bool {
     out.clear();
-    let Some((epoch, key)) = ring.own_key_at(Kind::Video, now) else {
-        return false;
-    };
-    let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
+    let Some((epoch, cipher)) = ring.own_cipher_at(Kind::Video, now) else {
         return false;
     };
     let mut nonce = [0u8; 12];
@@ -1141,7 +1136,7 @@ pub fn open_video_frame(
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(member.key(Kind::Video)).ok()?;
+    let cipher = member.cipher(Kind::Video);
     let aad = video_aad(sender, frame_id, is_keyframe, codec);
     let plain = cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad }).ok()?;
     if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(seq) {
@@ -1185,9 +1180,7 @@ pub fn open_video_frame_buf(
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
-    let Ok(cipher) = Aes256Gcm::new_from_slice(member.key(Kind::Video)) else {
-        return false;
-    };
+    let cipher = member.cipher(Kind::Video);
     let aad = video_aad(sender, frame_id, is_keyframe, codec);
     let tag = *Tag::<aes_gcm::aead::consts::U16>::from_slice(&frame[n - 16..]);
     if cipher

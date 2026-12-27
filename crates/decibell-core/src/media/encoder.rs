@@ -85,7 +85,7 @@ pub struct Encoder {
     encoder_name: String,
     fps: u32,
     bitrate_kbps: AtomicU32,
-    configured_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
     min_bitrate_kbps: u32,
     force_keyframe: Arc<AtomicBool>,
     /// H.264 / HEVC: NAL layout for the keyframe parameter-set check.
@@ -450,11 +450,16 @@ impl Encoder {
 
         let video_processor = VideoProcessor::new_with_rgb(&gpu.device, width, height, fps, chroma_444 && !is_qsv)?;
 
+        let g = super::video_packet::FEC_GROUP_SIZE as u64;
+        // Allow adaptive FEC to boost live picture bitrate up to the total
+        // stream budget (6/5 of initial picture_kbps) on 0%-loss links.
+        let max_bitrate_kbps =
+            ((bitrate_kbps as u64 * (g + 1) + g - 1) / g).clamp(bitrate_kbps as u64, u32::MAX as u64) as u32;
         Ok(Self {
             encoder_name: encoder_name.to_string(),
             fps,
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
-            configured_bitrate_kbps: bitrate_kbps,
+            max_bitrate_kbps,
             min_bitrate_kbps: 300,
             force_keyframe: Arc::new(AtomicBool::new(false)),
             nal_codec,
@@ -663,7 +668,7 @@ impl Encoder {
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
         let clamped = kbps
             .max(self.min_bitrate_kbps)
-            .min(self.configured_bitrate_kbps);
+            .min(self.max_bitrate_kbps);
         if !self.encoder_name.contains("nvenc") {
             return false;
         }

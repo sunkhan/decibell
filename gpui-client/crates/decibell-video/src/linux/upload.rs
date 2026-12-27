@@ -371,11 +371,18 @@ impl WgpuUploader {
         if self.slot_size != (width, height) || self.slot_chroma_full != chroma_full {
             self.create_slots(width, height, chroma_full, color);
         }
-        let Some(slot) = self
+        let mut free_index = self
             .slots
-            .iter_mut()
-            .find(|slot| Arc::strong_count(&slot.frame) == 1)
-        else {
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.frame) == 1);
+        if free_index.is_none() {
+            let _ = self.context.device.poll(wgpu::PollType::Poll);
+            free_index = self
+                .slots
+                .iter()
+                .position(|slot| Arc::strong_count(&slot.frame) == 1);
+        }
+        let Some(slot) = free_index.map(|idx| &mut self.slots[idx]) else {
             cx.counters.no_slot.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };

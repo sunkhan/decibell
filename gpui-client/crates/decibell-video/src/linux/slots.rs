@@ -422,11 +422,23 @@ impl SlotRing {
 
     /// [`Self::free`], with the slot's index in [`Self::slots`].
     pub fn free_indexed(&mut self, color: SurfaceColor) -> Option<(usize, &Slot)> {
-        let (index, slot) = self
+        let mut free_index = self
             .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| Arc::strong_count(&slot.frame) == 1)?;
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.frame) == 1);
+        if free_index.is_none() {
+            // Reap completed wgpu submission callbacks (non-blocking) so a slot whose GPU read
+            // has already finished is freed before we drop a decoded 120 fps frame.
+            if let Some(context) = gpui_wgpu::shared_context() {
+                let _ = context.device.poll(wgpu::PollType::Poll);
+            }
+            free_index = self
+                .slots
+                .iter()
+                .position(|slot| Arc::strong_count(&slot.frame) == 1);
+        }
+        let index = free_index?;
+        let slot = &mut self.slots[index];
         if slot.frame.color != color {
             // The stream's colour description changed (it does not, in practice): the one
             // allocation a picture can cost.

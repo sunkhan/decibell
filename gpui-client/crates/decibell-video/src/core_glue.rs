@@ -98,9 +98,9 @@ impl VideoHub {
 
 /// Streams the pool is sized for (more work, with buffers allocated as needed).
 pub const POOLED_STREAMS: usize = 8;
-/// Buffers the core's pool keeps: per stream the hub's three queued frames, the one in the
-/// decoder and the one the receive path is filling.
-pub const POOL_BUFFERS: usize = POOLED_STREAMS * 5;
+/// Buffers the core's pool keeps: per stream covers the 120 fps `FrameQueue`
+/// steady budget (12) without falling back to heap allocation on bursts.
+pub const POOL_BUFFERS: usize = POOLED_STREAMS * 12;
 /// The largest allocation the pool keeps between frames. A 2160p keyframe of the streamer's
 /// encoder settings is under 100 KB (constant bit rate, a two-frame buffer: the largest frame of
 /// the 30 Mbit/s test streams is 94 KB); 1 MiB leaves room for ten times that, and 40 retained

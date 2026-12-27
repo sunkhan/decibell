@@ -849,6 +849,17 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                 }
             };
 
+            // Validate the community connection BEFORE mutating the live
+            // video/audio engines so a disconnected community cannot leave
+            // the active stream half-retargeted.
+            let write_tx = s
+                .communities
+                .get(&args.server_id)
+                .and_then(|client| client.connection_write_tx())
+                .ok_or_else(|| {
+                    CoreError::other(format!("Not connected to community {}", args.server_id))
+                })?;
+
             // Re-point the video sender at the new media socket and keys, and
             // force a keyframe so the new channel's watchers get an IDR
             // immediately.
@@ -871,32 +882,28 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
             // Announce the stream in the new channel — the old channel's stream was
             // stopped server-side when we left it.
             let (annotations_enabled, annotations_friends_only) = crate::annotations::host_policy();
-            s.communities.get(&args.server_id).and_then(|client| {
-                client.connection_write_tx().map(|tx| {
-                    let pkt = build_packet(
-                        packet::Type::StartStreamReq,
-                        packet::Payload::StartStreamReq(StartStreamRequest {
-                            channel_id: args.channel_id.clone(),
-                            target_fps: args.fps as i32,
-                            target_bitrate_kbps: args.video_bitrate_kbps as i32,
-                            has_audio: args.share_audio,
-                            resolution_width: args.width,
-                            resolution_height: args.height,
-                            chosen_codec: args.initial_codec as i32,
-                            enforced_codec: args.enforced_codec as i32,
-                            takeover_enabled: crate::remote_input::snapshot().host_enabled,
-                            takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
-                            annotations_enabled,
-                            annotations_friends_only,
-                            blocked_annotators,
-                            allow_clipping: args.allow_clipping.unwrap_or(true),
-                            source_app: args.source_app.clone().unwrap_or_default(),
-                        }),
-                        None,
-                    );
-                    (tx, pkt)
-                })
-            })
+            let pkt = build_packet(
+                packet::Type::StartStreamReq,
+                packet::Payload::StartStreamReq(StartStreamRequest {
+                    channel_id: args.channel_id.clone(),
+                    target_fps: args.fps as i32,
+                    target_bitrate_kbps: args.video_bitrate_kbps as i32,
+                    has_audio: args.share_audio,
+                    resolution_width: args.width,
+                    resolution_height: args.height,
+                    chosen_codec: args.initial_codec as i32,
+                    enforced_codec: args.enforced_codec as i32,
+                    takeover_enabled: crate::remote_input::snapshot().host_enabled,
+                    takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
+                    annotations_enabled,
+                    annotations_friends_only,
+                    blocked_annotators,
+                    allow_clipping: args.allow_clipping.unwrap_or(true),
+                    source_app: args.source_app.clone().unwrap_or_default(),
+                }),
+                None,
+            );
+            Some((write_tx, pkt))
         };
 
         match send {
@@ -1025,33 +1032,43 @@ pub struct WatchStreamArgs {
 
 pub async fn watch_stream(args: WatchStreamArgs) -> Result<(), CoreError> {
     crate::rt::run(async move {
+        let uid_key = args.target_uid.to_string();
         // Record the watch so the video receive thread forwards this streamer's
         // frames (it drops frames for un-watched senders). The session's first
         // watch starts that thread, which pings the relay at once.
-        crate::media::watch_stream_add(&args.target_uid.to_string());
+        crate::media::watch_stream_add(&uid_key);
         let state_arc = state::shared();
-        let (write_tx, data, bound) = {
+        let setup: Result<_, CoreError> = {
             let s = state_arc.lock().await;
             let bound = s.voice_engine.as_ref().and_then(|v| v.video_path_bound());
-            let client = s.communities.get(&args.server_id).ok_or_else(|| {
-                CoreError::other(format!(
+            match s.communities.get(&args.server_id) {
+                None => Err(CoreError::other(format!(
                     "Not connected to community {}",
                     args.server_id
-                ))
-            })?;
-            let tx = client.connection_write_tx().ok_or_else(|| {
-                CoreError::other("Community connection lost")
-            })?;
-            let pkt = build_packet(
-                packet::Type::WatchStreamReq,
-                packet::Payload::WatchStreamReq(WatchStreamRequest {
-                    channel_id: args.channel_id,
-                    target_username: args.target_username.unwrap_or_default(),
-                    target_uid: args.target_uid,
-                }),
-                None,
-            );
-            (tx, pkt, bound)
+                ))),
+                Some(client) => match client.connection_write_tx() {
+                    None => Err(CoreError::other("Community connection lost")),
+                    Some(tx) => {
+                        let pkt = build_packet(
+                            packet::Type::WatchStreamReq,
+                            packet::Payload::WatchStreamReq(WatchStreamRequest {
+                                channel_id: args.channel_id,
+                                target_username: args.target_username.unwrap_or_default(),
+                                target_uid: args.target_uid,
+                            }),
+                            None,
+                        );
+                        Ok((tx, pkt, bound))
+                    }
+                },
+            }
+        };
+        let (write_tx, data, bound) = match setup {
+            Ok(v) => v,
+            Err(e) => {
+                crate::media::watch_stream_remove(&uid_key);
+                return Err(e);
+            }
         };
 
         // Ask for the stream once the relay has bound our media endpoint
@@ -1065,8 +1082,14 @@ pub async fn watch_stream(args: WatchStreamArgs) -> Result<(), CoreError> {
 
         match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(CoreError::other("Connection closed")),
-            Err(_) => Err(CoreError::other("Send timed out")),
+            Ok(Err(_)) => {
+                crate::media::watch_stream_remove(&uid_key);
+                Err(CoreError::other("Connection closed"))
+            }
+            Err(_) => {
+                crate::media::watch_stream_remove(&uid_key);
+                Err(CoreError::other("Send timed out"))
+            }
         }
     })
     .await

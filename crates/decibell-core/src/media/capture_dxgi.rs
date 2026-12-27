@@ -86,7 +86,7 @@ impl Capture {
     pub fn start(
         gpu: &GpuDevice,
         monitor_idx: u32,
-        tx: mpsc::SyncSender<ID3D11Texture2D>,
+        tx: mpsc::SyncSender<Arc<ID3D11Texture2D>>,
         include_cursor: bool,
         fps: u32,
     ) -> Result<Self, String> {
@@ -300,7 +300,7 @@ struct Surfaces {
     width: u32,
     height: u32,
     clean: ID3D11Texture2D,
-    ring: Vec<ID3D11Texture2D>,
+    ring: Vec<Arc<ID3D11Texture2D>>,
     next: usize,
 }
 
@@ -327,7 +327,7 @@ impl Surfaces {
         let clean = make_tex("clean")?;
         let mut ring = Vec::with_capacity(RING_SLOTS);
         for _ in 0..RING_SLOTS {
-            ring.push(make_tex("ring")?);
+            ring.push(Arc::new(make_tex("ring")?));
         }
         Ok(Self {
             width,
@@ -336,6 +336,20 @@ impl Surfaces {
             ring,
             next: 0,
         })
+    }
+
+    /// Pick the next ring slot that is not currently referenced by the
+    /// capture→encoder channel or the encoder thread (`strong_count == 1`).
+    fn next_free_slot(&mut self) -> Option<usize> {
+        let len = self.ring.len();
+        for offset in 0..len {
+            let idx = (self.next + offset) % len;
+            if Arc::strong_count(&self.ring[idx]) == 1 {
+                self.next = (idx + 1) % len;
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
@@ -355,10 +369,11 @@ fn composite_and_send(
     surfaces: &mut Surfaces,
     compositor: &mut Option<CursorCompositor>,
     cursor: &mut CursorState,
-    tx: &mpsc::SyncSender<ID3D11Texture2D>,
+    tx: &mpsc::SyncSender<Arc<ID3D11Texture2D>>,
 ) -> SendOutcome {
-    let slot = surfaces.next % surfaces.ring.len().max(1);
-    surfaces.next = surfaces.next.wrapping_add(1);
+    let Some(slot) = surfaces.next_free_slot() else {
+        return SendOutcome::Full;
+    };
     let Some(target) = surfaces.ring.get(slot).cloned() else {
         return SendOutcome::Full;
     };
@@ -376,7 +391,7 @@ fn composite_and_send(
     }
     {
         let _lock = ContextLock::enter(mt);
-        unsafe { context.CopyResource(&target, &surfaces.clean) };
+        unsafe { context.CopyResource(&*target, &surfaces.clean) };
         if let Some(comp) = compositor.as_mut() {
             if cursor.visible {
                 if let Err(e) = comp.draw(
@@ -408,7 +423,7 @@ fn run_capture_thread(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     monitor_idx: u32,
-    tx: mpsc::SyncSender<ID3D11Texture2D>,
+    tx: mpsc::SyncSender<Arc<ID3D11Texture2D>>,
     stop: Arc<AtomicBool>,
     drops: Arc<AtomicU32>,
     include_cursor: bool,
@@ -659,7 +674,7 @@ fn run_capture_thread(
             let nap = until_send
                 .min(next_retry.saturating_duration_since(now))
                 .clamp(Duration::from_millis(1), Duration::from_millis(8));
-            std::thread::sleep(nap);
+            super::video_pipeline::short_sleep(nap);
         }
 
         if tele_last.elapsed() >= Duration::from_secs(1) {

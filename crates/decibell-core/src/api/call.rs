@@ -478,11 +478,11 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
             if s.voice_engine.is_some() {
                 return Err(CoreError::other("Leave the voice channel first"));
             }
-            let pending = s
-                .pending_call
-                .take()
-                .ok_or_else(|| CoreError::other("Call not prepared"))?;
-            if pending.call_id != args.call_id || pending.peer_uid != peer_uid {
+            let matches = match s.pending_call.as_ref() {
+                None => return Err(CoreError::other("Call not prepared")),
+                Some(p) => p.call_id == args.call_id && p.peer_uid == peer_uid,
+            };
+            if !matches {
                 return Err(CoreError::other("Prepared call does not match"));
             }
             // Our media key: the uid, as the peer's pipeline expects it in
@@ -490,6 +490,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
             if s.uid <= 0 {
                 return Err(CoreError::other("Not authenticated"));
             }
+            let pending = s.pending_call.take().expect("checked Some above");
             let username = s.uid.to_string();
             let stop = Arc::new(AtomicBool::new(false));
             s.active_call = Some(ActiveCall {
@@ -718,6 +719,7 @@ pub async fn call_end() -> Result<(), CoreError> {
                 // be wiped by this engine's deferred stop.
                 crate::media::watched_streams_clear();
                 crate::media::clip::recorder().clear_session();
+                crate::remote_input::set_host_streaming(false, None, false, false);
                 crate::remote_input::set_udp_transport(None);
                 crate::api::annotations::set_p2p_udp_transport(None);
                 (

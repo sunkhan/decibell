@@ -137,7 +137,7 @@ struct UdpVideoPacket {
     uint16_t packet_index;              // Index of this packet within the frame
     uint16_t total_packets;             // Total packets for this frame
     uint16_t payload_size;              // Size of the video chunk
-    bool is_keyframe;                   // True if this chunk belongs to a keyframe
+    uint8_t is_keyframe;                // Non-zero if this chunk belongs to a keyframe
     uint8_t codec;                      // VideoCodec: see enum above
     uint8_t payload[UDP_MAX_PAYLOAD];
 };

@@ -42,6 +42,10 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0059-gpui-external-url-drag.patch` | `Window::start_external_url_drag(url, title)` (`PlatformWindow::start_external_url_drag`): native outbound OS drag-and-drop carrying a URL across Windows OLE `DoDragDrop` (`UniformResourceLocatorW`, `UniformResourceLocator`, `text/x-moz-url`, `CF_UNICODETEXT`, `CF_TEXT` posted via `WM_GPUI_START_EXTERNAL_URL_DRAG`, plus fixing `WindowsDragDropHandler` to reject non-`CF_HDROP` drags over self), Wayland (`wl_data_device::start_drag` with multi-MIME `ExternalDrag`), and X11 outbound XDND (`XdndSelection` + `XdndTypeList`). | Clicking and dragging chat links and link preview titles out to a browser tab bar, address bar, bookmarks bar, or desktop. |
 | `0060-windows-grab-cursors.patch` | `gpui_windows::util::load_cursor`: builds cached, DPI-scaled 32-bit BGRA open-hand (`CursorStyle::OpenHand`) and closed-hand (`CursorStyle::ClosedHand`) cursors via `CreateIconFromResourceEx` (`LR_DEFAULTSIZE`). | Windows has no stock `IDC_GRAB`/`IDC_GRABBING` system cursor, so GPUI fell back to `IDC_ARROW` for `cursor_grab()` / `cursor_grabbing()` (zoomed streams, image viewer minimap, picture editor). |
 | `0061-gpui-overlay-window.patch` | Adds cross-platform `WindowKind::Overlay(OverlayWindowOptions)`, `App::supports_native_overlay()`, `Window::set_window_bounds`, `Window::set_exclude_from_capture`, Wayland runtime layer-shell setters (`set_layer_shell_anchor`, `set_layer_shell_margin`, `set_layer_shell_keyboard_interactivity`), and Windows `set_input_region` click-through/no-activate support. | Native compositor overlay (DirectComposition topmost `WS_POPUP` on Windows; `zwlr_layer_shell_v1` `Layer::Overlay` on Wayland) with click-through, non-activating focus safety, optional capture exclusion, and zero-jitter interactive mode. |
+| `0062-windows-vsync-high-refresh.patch` | Tracks `consecutive_fast` in `gpui_windows::vsync::VSyncProvider::wait_for_vsync` so a single `< 1 ms` `DwmFlush` return (normal when the parked vsync thread wakes just before vblank) does not trigger the `std::thread::sleep(self.interval)` (~15.625 ms Windows timer tick) fallback; only failure or `>= 2` consecutive fast returns fall back to sleep. | At 120–240 Hz with the parked vsync thread (`0021`), waking near vblank tripped the `< 1 ms` heuristic and slept ~15.625 ms, dropping every second frame (halving 120 fps playback to ~60–64 fps). |
+| `0063-windows-directx-retained-buffers.patch` | Skips `DirectXRenderer::upload_scene_buffers` (and CPU path tessellation) when `Scene::version()` matches the last uploaded scene, caches `SurfaceParams` in `SurfacePipeline` to skip redundant `Map`/`Unmap`, and releases `D3d11ContextGuard` before `swap_chain.Present`. | The Windows twin of `0007`: every 120 fps `Window::request_present` re-uploaded every UI primitive buffer and re-tessellated every vector path on the UI thread while holding the shared D3D11 lock across `Present`. |
+| `0064-x11-fastest-crtc-refresh.patch` | Queries all active XRandR CRTCs in `X11ClientState::update_refresh_loop` and selects the shortest frame interval (highest refresh rate) instead of the arbitrary first CRTC. | On mixed-Hz X11 setups (e.g. 60 Hz CRTC 0 + 120/144/240 Hz CRTC 1), picking the first CRTC capped playback to 60 fps even when watching on the high-refresh monitor. |
+| `0065-gpui-surface-bicubic-filter.patch` | Upgrades non-1:1 video surface sampling (`0.5×` windowed downscale through upscaling) in `gpui_windows/src/shaders.hlsl` and `gpui_wgpu/src/shaders.wgsl` from single-tap bilinear to a 5-tap optimized Catmull-Rom bicubic luma filter (keeping 1-tap exact at 1:1 and multi-tap anti-aliasing box average below `0.5×`), plus `uv_min`/`uv_max` clamping in `shaders.wgsl`. | Watching 1080p streams in a windowed pane or upscaled on a 1440p/4K display previously used 1-tap bilinear filtering, visibly softening text and HUD edges. |
 
 ## How the patches are applied
 
@@ -977,3 +981,43 @@ Upstream: plausible, as a test-support convenience.
 **Why.** Decibell's native overlay needs lightweight, click-through, non-focus-stealing topmost surfaces on both Windows (DirectComposition) and Wayland (`wlr-layer-shell`) without game injection hooks or anti-cheat risk.
 
 **Cost.** Zero when no overlay window is open. Upstream: plausible (layered on top of GPUI's existing `LayerShell` and `set_input_region` APIs).
+
+## 0062: Windows high-refresh vsync wake guard
+
+`crates/gpui_windows/src/vsync.rs` (+53 / −12).
+
+**What.** Adds `consecutive_fast: Cell<u32>` to `VSyncProvider`. When `DwmFlush` succeeds in `< 1 ms`, the first fast return reports `FrameRequestSource::NativeCallback` without sleeping; only a failed wait or two consecutive fast returns fall back to `std::thread::sleep(self.interval)` + `FrameRequestSource::LocalSchedule`. Adds a unit test covering single vs. consecutive fast returns.
+
+**Why.** Combined with `0021-windows-park-vsync-thread.patch`, the vsync thread parks between frames and unparks on `request_present`. At 120–240 Hz, arriving within 1 ms of vblank caused `DwmFlush` to return in `< 1 ms`, tripping the old fallback and sleeping ~15.625 ms (default Windows timer granularity), which cut 120 fps playback roughly in half.
+
+**Cost.** One `Cell<u32>` update per vsync tick. Upstream: yes.
+
+## 0063: Windows DirectX retained scene buffers and Present lock release
+
+`crates/gpui_windows/src/directx_renderer.rs` (+57 / −14).
+
+**What.** Tracks `uploaded_scene_version: u64` on `DirectXRenderer` (reset on `new`, `handle_device_lost_impl`, and `resize`). When `upload_scene_buffers` sees the same non-zero `Scene::version()`, it skips re-uploading every primitive structured buffer and skips CPU path tessellation (re-binding `path_curves`/`path_paints` SRVs on slots 2..4 when `!scene.paths.is_empty()` for multi-window safety). Also caches `last_params: Option<SurfaceParams>` in `SurfacePipeline` to avoid redundant `Map`/`Unmap` on steady single-surface frames, and drops `D3d11ContextGuard` right before `self.present()`.
+
+**Why.** Windows twin of `0007-wgpu-retained-frames.patch`: during 120 fps video playback via `Window::request_present`, the scene is unchanged while only external video textures swap. Re-uploading all scene buffers and holding the D3D11 immediate-context lock across `Present` wasted UI-thread CPU and contended with hardware D3D11VA/NVDEC decode threads.
+
+**Cost.** Zero when idle; saves per-frame buffer uploads and path tessellation on every video-only present. Upstream: yes.
+
+## 0064: X11 fastest active CRTC refresh rate
+
+`crates/gpui_linux/src/linux/x11/client.rs` (+24 / −21).
+
+**What.** In `X11ClientState::update_refresh_loop`, iterates all active XRandR CRTCs and chooses the minimum non-zero `mode_refresh_rate` (`Duration`) across all outputs instead of stopping at the first CRTC via `find_map`.
+
+**Why.** Multi-monitor X11 configurations with a 60 Hz secondary display at CRTC 0 and a 120/144/240 Hz primary display at CRTC 1 were previously capped at 60 Hz forever because X11 GPUI queries the refresh rate once on window map. Because `0004` parks the timer at idle, choosing the fastest active CRTC adds zero idle wakeups while allowing 120+ fps playback on any monitor.
+
+**Cost.** One XRandR CRTC query per monitor on initial window map; zero ongoing cost. Upstream: yes.
+
+## 0065: Catmull-Rom bicubic video surface scaling filter
+
+`crates/gpui_windows/src/shaders.hlsl` (+67 / −17), `crates/gpui_wgpu/src/shaders.wgsl` (+72 / −15).
+
+**What.** Adds `sample_surface_y_bicubic` (5-tap optimized Catmull-Rom using hardware bilinear fetches) for luma sampling in `surface_fragment` (DirectX 11) and `fs_surface` (wgpu) whenever a video surface is drawn at non-1:1 scale up to 2 texels per output pixel (windowed downscaling `0.5×..0.99×` and upscaling such as 1080p→1440p/4K). Exact 1:1 playback stays a single tap; heavy minification (`< 0.5×`, small grid tiles / mini-player) keeps the existing anti-aliasing multi-tap box filter. Also adds `uv_min`/`uv_max` clamping to `shaders.wgsl` so coded-size padding cannot bleed at frame edges.
+
+**Why.** Single-tap bilinear filtering visibly softens desktop text and game HUDs in the commonest non-fullscreen viewing case (1080p stream in a 1200–1600 px window or upscaled onto a 1440p/4K screen).
+
+**Cost.** 5 hardware bilinear luma fetches vs. 1 on non-1:1 video pixels (negligible GPU cost at 120 fps); zero CPU cost and zero cost at idle. Upstream: yes.

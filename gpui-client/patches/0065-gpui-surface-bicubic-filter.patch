@@ -1,0 +1,206 @@
+diff --git a/crates/gpui_wgpu/src/shaders.wgsl b/crates/gpui_wgpu/src/shaders.wgsl
+index cad7170..4889da0 100644
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1557,31 +1557,87 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
+     return out;
+ }
+ 
++// 5-tap optimized Catmull-Rom bicubic luma filter using hardware bilinear fetches.
++// Substantially sharper than single-tap bilinear for windowed downscaling (0.5x..1x)
++// and upscaling (e.g. 1080p stream on a 1440p/4K display), while reducing identically
++// to the exact texel value at integer 1:1 centres.
++fn sample_surface_y_bicubic(uv: vec2<f32>, tex_size: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32>) -> f32 {
++    let sample_pos = uv * tex_size;
++    let tex_pos1 = floor(sample_pos - 0.5) + 0.5;
++    let f = sample_pos - tex_pos1;
++
++    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
++    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
++    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
++    let w3 = f * f * (-0.5 + 0.5 * f);
++
++    let w12 = w1 + w2;
++    let offset12 = w2 / max(w12, vec2<f32>(1e-6));
++
++    let tex_pos0 = (tex_pos1 - 1.0) / tex_size;
++    let tex_pos3 = (tex_pos1 + 2.0) / tex_size;
++    let tex_pos12 = (tex_pos1 + offset12) / tex_size;
++
++    let p_c = clamp(tex_pos12, uv_min, uv_max);
++    let p_t = clamp(vec2<f32>(tex_pos12.x, tex_pos0.y), uv_min, uv_max);
++    let p_b = clamp(vec2<f32>(tex_pos12.x, tex_pos3.y), uv_min, uv_max);
++    let p_l = clamp(vec2<f32>(tex_pos0.x, tex_pos12.y), uv_min, uv_max);
++    let p_r = clamp(vec2<f32>(tex_pos3.x, tex_pos12.y), uv_min, uv_max);
++
++    let num =
++        textureSampleLevel(t_y, s_surface, p_t, 0.0).r * (w12.x * w0.y) +
++        textureSampleLevel(t_y, s_surface, p_l, 0.0).r * (w0.x * w12.y) +
++        textureSampleLevel(t_y, s_surface, p_c, 0.0).r * (w12.x * w12.y) +
++        textureSampleLevel(t_y, s_surface, p_r, 0.0).r * (w3.x * w12.y) +
++        textureSampleLevel(t_y, s_surface, p_b, 0.0).r * (w12.x * w3.y);
++    let den = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
++    return saturate(num / den);
++}
++
+ @fragment
+ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+-    // One output pixel covers `footprint` of the texture. Bilinear sampling is right up to two
+-    // texels per pixel; a picture drawn smaller than that (a 1440p stream in a 320 px tile) would
+-    // alias, so the footprint is averaged over a grid of up to 4x4 bilinear taps (8x8 texels).
+-    // At full size and above this is one tap, as before.
++    // One output pixel covers `footprint` of the texture.
++    //  - Exact 1:1: single tap.
++    //  - Up to 2 texels per pixel (upscaling and windowed downscaling): 5-tap Catmull-Rom
++    //    bicubic on luma + bilinear on chroma for crisp text and HUD edges.
++    //  - Smaller than 0.5x (grid tiles / mini-player): multi-tap bilinear box average up to
++    //    4x4 taps (8x8 texels) to prevent aliasing and shimmer.
+     var drawn_size = max(surface_locals.bounds.size, vec2<f32>(1.0));
+     if ((u32(surface_locals.orientation) & 4u) != 0u) {
+         // A transposed picture: the texture's x runs along the bounds' y.
+         drawn_size = drawn_size.yx;
+     }
++    let tex_size = vec2<f32>(textureDimensions(t_y));
+     let footprint = surface_locals.uv_rect.zw / drawn_size;
+-    let texels = footprint * vec2<f32>(textureDimensions(t_y));
++    let texels = footprint * tex_size;
+     let taps = vec2<i32>(clamp(ceil(texels * 0.5), vec2<f32>(1.0), vec2<f32>(4.0)));
+-    var sum = vec3<f32>(0.0);
+-    for (var j = 0; j < taps.y; j++) {
+-        for (var i = 0; i < taps.x; i++) {
+-            let offset = (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(taps) - 0.5;
+-            let position = input.texture_position + offset * footprint;
+-            sum += vec3<f32>(
+-                textureSampleLevel(t_y, s_surface, position, 0.0).r,
+-                textureSampleLevel(t_cb_cr, s_surface, position + surface_locals.chroma_offset, 0.0).rg);
++    let uv_min = surface_locals.uv_rect.xy + 0.5 / tex_size;
++    let uv_max = surface_locals.uv_rect.xy + surface_locals.uv_rect.zw - 0.5 / tex_size;
++    var sampled = vec3<f32>(0.0);
++    if (taps.x == 1 && taps.y == 1) {
++        let pos = clamp(input.texture_position, uv_min, uv_max);
++        var y: f32;
++        if (abs(texels.x - 1.0) < 0.001 && abs(texels.y - 1.0) < 0.001) {
++            y = textureSampleLevel(t_y, s_surface, pos, 0.0).r;
++        } else {
++            y = sample_surface_y_bicubic(pos, tex_size, uv_min, uv_max);
++        }
++        let cb_cr = textureSampleLevel(t_cb_cr, s_surface, pos + surface_locals.chroma_offset, 0.0).rg;
++        sampled = vec3<f32>(y, cb_cr);
++    } else {
++        var sum = vec3<f32>(0.0);
++        for (var j = 0; j < taps.y; j++) {
++            for (var i = 0; i < taps.x; i++) {
++                let offset = (vec2<f32>(f32(i), f32(j)) + 0.5) / vec2<f32>(taps) - 0.5;
++                let position = clamp(input.texture_position + offset * footprint, uv_min, uv_max);
++                sum += vec3<f32>(
++                    textureSampleLevel(t_y, s_surface, position, 0.0).r,
++                    textureSampleLevel(t_cb_cr, s_surface, position + surface_locals.chroma_offset, 0.0).rg);
++            }
+         }
++        sampled = sum / f32(taps.x * taps.y);
+     }
+-    let y_cb_cr = vec4<f32>(sum / f32(taps.x * taps.y), 1.0);
++    let y_cb_cr = vec4<f32>(sampled, 1.0);
+     // The targets hold gamma-encoded colour (see fs_quad), and so does ordinary video: no transfer
+     // function for it. HDR and wide-gamut pictures are brought to that below.
+     var rgb = saturate(vec3<f32>(
+diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
+index 2121994..c73edbe 100644
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -1476,11 +1476,50 @@ SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID) {
+     return output;
+ }
+ 
++// 5-tap optimized Catmull-Rom bicubic luma filter using hardware bilinear fetches.
++// Substantially sharper than single-tap bilinear for windowed downscaling (0.5x..1x)
++// and upscaling (e.g. 1080p stream on a 1440p/4K display), while reducing identically
++// to the exact texel value at integer 1:1 centres.
++float sample_surface_y_bicubic(float2 uv, float2 tex_size, float2 uv_min, float2 uv_max) {
++    float2 sample_pos = uv * tex_size;
++    float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
++    float2 f = sample_pos - tex_pos1;
++
++    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
++    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
++    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
++    float2 w3 = f * f * (-0.5 + 0.5 * f);
++
++    float2 w12 = w1 + w2;
++    float2 offset12 = w2 / max(w12, float2(1e-6, 1e-6));
++
++    float2 tex_pos0 = (tex_pos1 - 1.0) / tex_size;
++    float2 tex_pos3 = (tex_pos1 + 2.0) / tex_size;
++    float2 tex_pos12 = (tex_pos1 + offset12) / tex_size;
++
++    float2 p_c = clamp(tex_pos12, uv_min, uv_max);
++    float2 p_t = clamp(float2(tex_pos12.x, tex_pos0.y), uv_min, uv_max);
++    float2 p_b = clamp(float2(tex_pos12.x, tex_pos3.y), uv_min, uv_max);
++    float2 p_l = clamp(float2(tex_pos0.x, tex_pos12.y), uv_min, uv_max);
++    float2 p_r = clamp(float2(tex_pos3.x, tex_pos12.y), uv_min, uv_max);
++
++    float num =
++        t_surface_y.SampleLevel(s_surface, p_t, 0.0).r * (w12.x * w0.y) +
++        t_surface_y.SampleLevel(s_surface, p_l, 0.0).r * (w0.x * w12.y) +
++        t_surface_y.SampleLevel(s_surface, p_c, 0.0).r * (w12.x * w12.y) +
++        t_surface_y.SampleLevel(s_surface, p_r, 0.0).r * (w3.x * w12.y) +
++        t_surface_y.SampleLevel(s_surface, p_b, 0.0).r * (w12.x * w3.y);
++    float den = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
++    return saturate(num / den);
++}
++
+ float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+-    // One output pixel covers `footprint` of the texture. Bilinear sampling is right up to two
+-    // texels per pixel; a picture drawn smaller than that (a 1440p stream in a 320 px tile)
+-    // would alias, so the footprint is averaged over a grid of up to 4x4 bilinear taps (8x8
+-    // texels). At full size and above this is one tap.
++    // One output pixel covers `footprint` of the texture.
++    //  - Exact 1:1: single tap.
++    //  - Up to 2 texels per pixel (upscaling and windowed downscaling): 5-tap Catmull-Rom
++    //    bicubic on luma + bilinear on chroma for crisp text and HUD edges.
++    //  - Smaller than 0.5x (grid tiles / mini-player): multi-tap bilinear box average up to
++    //    4x4 taps (8x8 texels) to prevent aliasing and shimmer.
+     float2 drawn_size = max(surface_bounds.size, float2(1.0, 1.0));
+     if ((uint(surface_orientation) & 4u) != 0u) {
+         // A transposed picture: the texture's x runs along the bounds' y.
+@@ -1492,19 +1531,30 @@ float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+     // The picture is the texture's top-left part: never sample past its last texel centre.
+     float2 uv_min = surface_uv_rect.xy + 0.5 / surface_texture_size;
+     float2 uv_max = surface_uv_rect.xy + surface_uv_rect.zw - 0.5 / surface_texture_size;
+-    float3 sum = float3(0.0, 0.0, 0.0);
+-    for (int j = 0; j < 4; j++) {
+-        for (int i = 0; i < 4; i++) {
+-            if (i < taps.x && j < taps.y) {
+-                float2 offset = (float2(float(i), float(j)) + 0.5) / float2(taps) - 0.5;
+-                float2 position = clamp(input.texture_position + offset * footprint, uv_min, uv_max);
+-                sum += float3(
+-                    t_surface_y.SampleLevel(s_surface, position, 0.0).r,
+-                    t_surface_cb_cr.SampleLevel(s_surface, position + surface_chroma_offset, 0.0).rg);
++    float3 sampled;
++    if (taps.x == 1 && taps.y == 1) {
++        float2 pos = clamp(input.texture_position, uv_min, uv_max);
++        float y = (abs(texels.x - 1.0) < 0.001 && abs(texels.y - 1.0) < 0.001)
++            ? t_surface_y.SampleLevel(s_surface, pos, 0.0).r
++            : sample_surface_y_bicubic(pos, surface_texture_size, uv_min, uv_max);
++        float2 cb_cr = t_surface_cb_cr.SampleLevel(s_surface, pos + surface_chroma_offset, 0.0).rg;
++        sampled = float3(y, cb_cr);
++    } else {
++        float3 sum = float3(0.0, 0.0, 0.0);
++        for (int j = 0; j < 4; j++) {
++            for (int i = 0; i < 4; i++) {
++                if (i < taps.x && j < taps.y) {
++                    float2 offset = (float2(float(i), float(j)) + 0.5) / float2(taps) - 0.5;
++                    float2 position = clamp(input.texture_position + offset * footprint, uv_min, uv_max);
++                    sum += float3(
++                        t_surface_y.SampleLevel(s_surface, position, 0.0).r,
++                        t_surface_cb_cr.SampleLevel(s_surface, position + surface_chroma_offset, 0.0).rg);
++                }
+             }
+         }
++        sampled = sum / float(taps.x * taps.y);
+     }
+-    float4 y_cb_cr = float4(sum / float(taps.x * taps.y), 1.0);
++    float4 y_cb_cr = float4(sampled, 1.0);
+     // The targets hold gamma-encoded colour, and so does video: no transfer function here.
+     float3 rgb = saturate(float3(
+         dot(surface_ycbcr_to_r, y_cb_cr),

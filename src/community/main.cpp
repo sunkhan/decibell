@@ -2401,9 +2401,12 @@ private:
             if (chosen == chatproj::CODEC_UNKNOWN) chosen = chatproj::CODEC_H264_HW;
             std::vector<int64_t> blocked_annotators(
                 req.blocked_annotators().begin(), req.blocked_annotators().end());
+            const int32_t raw_fps = req.target_fps();
+            const uint32_t target_fps = raw_fps < 1 ? 1u
+                                      : (raw_fps > 240 ? 240u : static_cast<uint32_t>(raw_fps));
             manager_.start_stream(
                 shared_from_this(), req.channel_id(), req.has_audio(),
-                static_cast<uint32_t>(req.target_fps()),
+                target_fps,
                 req.resolution_width(), req.resolution_height(),
                 chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only(),
                 req.annotations_enabled(), req.annotations_friends_only(),
@@ -8676,17 +8679,41 @@ void SessionManager::relay_keyframe_request(int64_t target, boost::asio::ip::udp
     std::memset(req.sender_id, 0, chatproj::SENDER_ID_SIZE);
     std::memset(req.target_id, 0, chatproj::SENDER_ID_SIZE);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Resolve the target FIRST: the rate-limit map is keyed by streamer,
-    // and recording before the lookup let any member grow it by one entry
-    // per packet of random targets, forever (entries are pruned in
-    // leave() / stop_stream now, too).
-    auto it = sessions_by_user_.find(target);
-    if (it == sessions_by_user_.end()) return;
-    // Rate-limit PLIs per streamer (250ms): a client must not be able to force
-    // continuous IDRs by spamming WATCH / UDP keyframe requests, and many
-    // watchers' near-simultaneous requests coalesce into a single IDR.
+    boost::asio::ip::udp::endpoint dest;
     {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Prefer the session that actually owns an active stream for `target`
+        // (multi-device accounts may have a second session whose media endpoint
+        // is not the streamer).
+        for (const auto& [_, streams] : active_streams_) {
+            auto sit = streams.find(target);
+            if (sit != streams.end()) {
+                if (auto owner = sit->second.owner.lock()) {
+                    auto ep = owner->get_udp_media_endpoint();
+                    if (ep.port() != 0) {
+                        dest = ep;
+                        break;
+                    }
+                }
+            }
+        }
+        if (dest.port() == 0) {
+            auto it = sessions_by_user_.find(target);
+            if (it == sessions_by_user_.end()) return;
+            for (const auto& session : it->second) {
+                auto ep = session->get_udp_media_endpoint();
+                if (ep.port() == 0) continue;
+                dest = ep;
+                if (!session->get_current_voice_channel().empty()) break;
+            }
+        }
+        // If no bound endpoint exists yet, return without burning the 250 ms
+        // rate-limit window on a dropped request.
+        if (dest.port() == 0) return;
+
+        // Rate-limit PLIs per streamer (250ms): a client must not be able to force
+        // continuous IDRs by spamming WATCH / UDP keyframe requests, and many
+        // watchers' near-simultaneous requests coalesce into a single IDR.
         auto now = std::chrono::steady_clock::now();
         auto rl = last_keyframe_relay_.find(target);
         if (rl != last_keyframe_relay_.end() &&
@@ -8695,29 +8722,42 @@ void SessionManager::relay_keyframe_request(int64_t target, boost::asio::ip::udp
         }
         last_keyframe_relay_[target] = now;
     }
-    for (auto& session : it->second) {
-        if (session->get_udp_media_endpoint().port() != 0) {
-            boost::system::error_code ec;
-            udp_socket.send_to(boost::asio::buffer(&req, sizeof(req)),
-                               session->get_udp_media_endpoint(), 0, ec);
-            return;
-        }
-    }
+    boost::system::error_code ec;
+    udp_socket.send_to(boost::asio::buffer(&req, sizeof(req)), dest, 0, ec);
 }
 
 void SessionManager::relay_nack(const char* data, size_t length, int64_t target, boost::asio::ip::udp::socket& udp_socket) {
     if (target <= 0) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = sessions_by_user_.find(target);
-    if (it == sessions_by_user_.end()) return;
-    for (auto& session : it->second) {
-        if (session->get_udp_media_endpoint().port() != 0) {
-            boost::system::error_code ec;
-            udp_socket.send_to(boost::asio::buffer(data, length),
-                               session->get_udp_media_endpoint(), 0, ec);
-            return;
+    boost::asio::ip::udp::endpoint dest;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Prefer the active stream owner's bound media endpoint.
+        for (const auto& [_, streams] : active_streams_) {
+            auto sit = streams.find(target);
+            if (sit != streams.end()) {
+                if (auto owner = sit->second.owner.lock()) {
+                    auto ep = owner->get_udp_media_endpoint();
+                    if (ep.port() != 0) {
+                        dest = ep;
+                        break;
+                    }
+                }
+            }
         }
+        if (dest.port() == 0) {
+            auto it = sessions_by_user_.find(target);
+            if (it == sessions_by_user_.end()) return;
+            for (const auto& session : it->second) {
+                auto ep = session->get_udp_media_endpoint();
+                if (ep.port() == 0) continue;
+                dest = ep;
+                if (!session->get_current_voice_channel().empty()) break;
+            }
+        }
+        if (dest.port() == 0) return;
     }
+    boost::system::error_code ec;
+    udp_socket.send_to(boost::asio::buffer(data, length), dest, 0, ec);
 }
 
 void SessionManager::relay_remote_input(const char* data, size_t length, std::shared_ptr<Session> sender,
@@ -10179,7 +10219,7 @@ private:
 
                                     manager_.broadcast_to_watchers(
                                         media_udp_buffer_, bytes_recvd, channel, session->get_uid(), media_udp_socket_);
-                                    const bool is_kf = is_video && packet->is_keyframe;
+                                    const bool is_kf = is_video && (packet->is_keyframe != 0);
                                     manager_.dvr_record_video(
                                         channel, session->get_uid(), packet_type, is_kf, media_udp_buffer_, bytes_recvd);
                                 }

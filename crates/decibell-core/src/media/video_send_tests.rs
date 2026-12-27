@@ -616,9 +616,9 @@ fn retarget_forgets_what_was_sent_before() {
 fn the_history_is_bounded_by_the_bitrate() {
     assert_eq!(history_capacity(0), 512);
     assert_eq!(history_capacity(1_000), 256);
-    assert_eq!(history_capacity(10_000), 520);
-    assert_eq!(history_capacity(30_000), 1562);
-    assert_eq!(history_capacity(100_000), 2048);
+    assert_eq!(history_capacity(10_000), 694);
+    assert_eq!(history_capacity(30_000), 2083);
+    assert_eq!(history_capacity(100_000), 4096);
 
     // Lazily allocated on the first frame to the bitrate's capacity.
     let (_rx, sock) = plain_pair();
@@ -626,7 +626,7 @@ fn the_history_is_bounded_by_the_bitrate() {
     sender.set_total_bitrate(10_000);
     assert!(sender.history.lock().unwrap().slots.is_empty());
     sender.send_frame(1, true, b"first");
-    assert_eq!(sender.history.lock().unwrap().slots.len(), 520);
+    assert_eq!(sender.history.lock().unwrap().slots.len(), 694);
 }
 
 /// F7: the encoder's target can only be made from the chosen total. `LinuxEncoderThreadConfig`
@@ -787,4 +787,36 @@ fn a_frame_larger_than_the_history_serves_what_survives() {
         assert_eq!((f.frame_id, f.packet_index as usize, f.total_packets), (0, want, 300));
         assert_eq!(f.payload, &data[want * UDP_MAX_PAYLOAD..(want + 1) * UDP_MAX_PAYLOAD]);
     }
+}
+
+/// A packet refused solely because the resend token bucket is momentarily
+/// empty must NOT be stamped with `last_resend` (which would lock it out for
+/// `RESEND_DEDUPE` even after tokens refill).
+#[test]
+fn a_bucket_refused_packet_is_not_dedupe_locked() {
+    let clock = pace_clock::Virtual::start();
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    // 10 Mbps → 125 KB/s resend budget (~31 KB burst, ~25 full datagrams).
+    sender.set_total_bitrate(10_000);
+    let data = frame(9, UDP_MAX_PAYLOAD * 40);
+    sender.send_frame(1, true, &data);
+    let _ = drain_nonblocking(&rx);
+
+    let t0 = clock.now();
+    // Exhaust the burst bucket across two NACK calls (16 + 16).
+    let (r1, _) = sender.resend(0, 0..16);
+    assert_eq!(r1, 16);
+    let (r2, refused) = sender.resend(0, 16..32);
+    assert!(refused > 0, "second burst should hit the token bucket");
+    let refused_idx = 16 + r2 as u16;
+    let _ = drain_nonblocking(&rx);
+
+    // Advance just 15 ms (< RESEND_DEDUPE = 35 ms): enough for ~1.8 KB of
+    // tokens to refill, so the refused packet must be resent immediately.
+    clock.set(t0 + Duration::from_millis(15));
+    assert_eq!(sender.resend(0, std::iter::once(refused_idx)), (1, 0));
+    let got = drain_nonblocking(&rx);
+    assert_eq!(got.len(), 1);
+    assert_eq!(VideoFragment::parse(&got[0]).unwrap().packet_index, refused_idx);
 }

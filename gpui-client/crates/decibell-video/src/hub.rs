@@ -1549,33 +1549,37 @@ impl Stream {
 
     fn make_viewer(&self, keeper: bool) -> Viewer {
         let id = self.hub.next_viewer.fetch_add(1, RELAXED);
+        let removed = self.shared.removed.load(RELAXED);
         let first = {
             let mut viewers = self.shared.viewers.lock();
             viewers.push(ViewerEntry { id, window: None, keeper });
+            let first = viewers.len() == 1;
+            if first && !removed {
+                // Start the queue BEFORE publishing `viewer_count = 1` so a frame
+                // arriving concurrently in `push_arrived` never sees a stopped queue.
+                self.shared.has_picture.store(false, RELAXED);
+                self.shared.queue.start();
+            }
             self.shared
                 .viewer_count
-                .store(viewers.len() as u32, RELAXED);
-            viewers.len() == 1
+                .store(viewers.len() as u32, Ordering::Release);
+            first
         };
-        if first && !self.shared.removed.load(RELAXED) {
-            // A stream that comes back on screen waits for its own first picture.
-            self.shared.has_picture.store(false, RELAXED);
+        if first && !removed {
             if self.shared.stalled.swap(false, Ordering::AcqRel) {
                 self.hub.event(&self.shared, StreamEvent::Resumed);
             }
             if !self.shared.is_timed() && self.hub.should_pause(&self.shared) {
                 self.shared.paused.store(true, Ordering::Release);
+                self.shared.queue.stop();
                 if self.shared.require_active.load(RELAXED) {
                     self.hub.event(&self.shared, StreamEvent::Paused);
                 }
-            } else {
-                self.shared.queue.start();
-                if !self.shared.is_timed() {
-                    let callbacks = self.hub.callbacks.read().clone();
-                    (callbacks.interest)(&self.shared.key, true);
-                    self.shared.last_keyframe_request_ms.store(0, RELAXED);
-                    self.hub.request_keyframe(&self.shared);
-                }
+            } else if !self.shared.is_timed() {
+                let callbacks = self.hub.callbacks.read().clone();
+                (callbacks.interest)(&self.shared.key, true);
+                self.shared.last_keyframe_request_ms.store(0, RELAXED);
+                self.hub.request_keyframe(&self.shared);
             }
         } else if !first && self.shared.paused.load(RELAXED) {
             // A viewer in a window not known yet counts as shown (unless focus-gated).
@@ -1792,14 +1796,26 @@ impl Viewer {
 impl Drop for ViewerInner {
     fn drop(&mut self) {
         let shared = &self.stream.shared;
+        let removed = shared.removed.load(RELAXED);
         let (last, window) = {
             let mut viewers = shared.viewers.lock();
             let window = viewers
                 .iter()
                 .position(|entry| entry.id == self.id)
                 .and_then(|index| viewers.swap_remove(index).window);
-            shared.viewer_count.store(viewers.len() as u32, RELAXED);
-            (viewers.is_empty(), window)
+            let last = viewers.is_empty();
+            shared
+                .viewer_count
+                .store(viewers.len() as u32, Ordering::Release);
+            if last && !removed {
+                // Stop the queue and clear the surface while still holding `viewers`
+                // so a concurrent `make_viewer` cannot start a new viewer and then
+                // have this drop clobber it afterwards.
+                shared.paused.store(false, Ordering::Release);
+                shared.queue.stop();
+                shared.target.clear();
+            }
+            (last, window)
         };
         if let Some(window) = window {
             let mut released = self.stream.hub.released_windows.lock();
@@ -1807,12 +1823,8 @@ impl Drop for ViewerInner {
                 released.push(window);
             }
         }
-        if last && !shared.removed.load(RELAXED) {
-            // Nobody displays it: decode nothing. The thread leaves and frees its decoder.
-            shared.paused.store(false, Ordering::Release);
-            shared.queue.stop();
-            shared.target.clear();
-            if !shared.is_timed() {
+        if last && !removed {
+            if !shared.is_timed() && shared.viewer_count.load(Ordering::Acquire) == 0 {
                 let callbacks = self.stream.hub.callbacks.read().clone();
                 (callbacks.interest)(&shared.key, false);
             }

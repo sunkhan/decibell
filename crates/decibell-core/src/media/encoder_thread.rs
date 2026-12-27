@@ -142,7 +142,7 @@ impl EncoderThread {
     pub fn start(
         gpu: GpuDevice,
         cfg: EncoderThreadConfig,
-        rx: mpsc::Receiver<ID3D11Texture2D>,
+        rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
     ) -> Result<Self, String> {
         // Open encoder up front so any failure surfaces in start() not
         // deep in the thread.
@@ -261,7 +261,7 @@ fn run_encode_loop(
     encoder: &mut StreamEncoder,
     gpu: &GpuDevice,
     thumb: &mut ThumbnailGenerator,
-    rx: mpsc::Receiver<ID3D11Texture2D>,
+    rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
     cfg: &EncoderThreadConfig,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
@@ -314,6 +314,7 @@ fn run_encode_loop(
     // falls behind real time and accumulates as lag until the next
     // GOP keyframe re-syncs the receiver clock.
     let stream_start = Instant::now();
+    let mut last_pts: i64 = -1;
 
     // Reusable scratch buffer for injecting our codec-standard encoder tag
     // into keyframes (delta frames bypass it completely with zero copies).
@@ -394,7 +395,9 @@ fn run_encode_loop(
         };
 
         let elapsed_us = stream_start.elapsed().as_micros() as i64;
-        let pts = elapsed_us.saturating_mul(cfg.fps as i64) / 1_000_000;
+        let raw_pts = elapsed_us.saturating_mul(cfg.fps as i64) / 1_000_000;
+        let pts = raw_pts.max(last_pts + 1);
+        last_pts = pts;
 
         // Thumbnail: ticked every frame BEFORE send_bgra, while the BGRA
         // texture is current. `due` asks the generator to start a new
@@ -524,7 +527,8 @@ fn run_encode_loop(
             let loss = cfg.video_sender.take_loss_window();
             if cfg.adaptive_bitrate {
                 let _ = bitrate_ctrl.on_window(loss);
-                let target_kbps = bitrate_ctrl.current_kbps();
+                cfg.video_sender.set_delta_fec(bitrate_ctrl.delta_fec_active());
+                let target_kbps = bitrate_ctrl.effective_picture_kbps();
                 let congested = bitrate_ctrl.is_congested();
                 cfg.video_sender
                     .set_effective_picture_bitrate(target_kbps, congested);
@@ -532,10 +536,11 @@ fn run_encode_loop(
                     if encoder.set_bitrate_kbps(target_kbps) {
                         encoder_open_kbps = target_kbps;
                         log::info!(
-                            "[encoder/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
+                            "[encoder/{}] adaptive bitrate -> {} kbps (configured={} fec={} sent={} nacks={} plis={})",
                             encoder_name,
                             target_kbps,
                             bitrate_ctrl.configured_kbps(),
+                            bitrate_ctrl.delta_fec_active(),
                             loss.sent_packets,
                             loss.nack_packets,
                             loss.plis,
@@ -544,25 +549,26 @@ fn run_encode_loop(
                         // AMF, Quick Sync, and SVT-AV1 read bit_rate only at open:
                         // reopen cleanly when target diverges by >=25% or recovers
                         // all the way back to the ceiling (5 s cooldown).
+                        let reopen_target = bitrate_ctrl.current_kbps();
                         let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
                         if cooled
                             && BitrateController::should_reopen_encoder(
-                                target_kbps,
+                                reopen_target,
                                 encoder_open_kbps,
                                 bitrate_ctrl.configured_kbps(),
                             )
                         {
-                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, target_kbps, cfg.detail, cfg.chroma_444) {
+                            match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, reopen_target, cfg.detail, cfg.chroma_444) {
                                 Ok(reopened) => {
                                     *encoder = reopened;
                                     encoder_keyframe = encoder.force_keyframe_handle();
                                     encoder_keyframe.store(true, Ordering::Relaxed);
-                                    encoder_open_kbps = target_kbps;
+                                    encoder_open_kbps = reopen_target;
                                     last_bitrate_reopen = Some(Instant::now());
                                     log::info!(
                                         "[encoder/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
                                         encoder_name,
-                                        target_kbps,
+                                        reopen_target,
                                         bitrate_ctrl.configured_kbps(),
                                         loss.sent_packets,
                                         loss.nack_packets,
@@ -573,7 +579,7 @@ fn run_encode_loop(
                                     log::warn!(
                                         "[encoder/{}] adaptive reopen at {} kbps failed: {e}",
                                         encoder_name,
-                                        target_kbps,
+                                        reopen_target,
                                     );
                                 }
                             }
@@ -582,7 +588,7 @@ fn run_encode_loop(
                 }
                 super::stream_counters::set_outgoing_bitrate(
                     encoder_open_kbps,
-                    bitrate_ctrl.configured_kbps(),
+                    bitrate_ctrl.configured_kbps().max(encoder_open_kbps),
                     true,
                     congested,
                 );

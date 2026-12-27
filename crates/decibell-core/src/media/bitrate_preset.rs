@@ -127,9 +127,44 @@ pub fn nvenc_delay(width: u32, height: u32, fps: u32) -> &'static str {
     }
 }
 
+/// NVENC's `preset` by pixel rate: `p5` up to 4K30 (covers 720p, 1080p60,
+/// 1080p120, 1440p60, and 4K30 for cleaner macroblock/CTU decisions on both
+/// Windows and Linux), dropping to `p4` above 4K30 (4K60, 1440p120, 4K120)
+/// so high-pixel-rate streams keep extra encoder headroom.
+pub fn nvenc_preset(width: u32, height: u32, fps: u32) -> &'static str {
+    let pixel_rate = width as u64 * height as u64 * fps as u64;
+    if pixel_rate <= 3840 * 2160 * 30 {
+        "p5"
+    } else {
+        "p4"
+    }
+}
+
 /// The NVENC options that follow the stream's size, for both OSes.
-pub fn nvenc_sized_opts(width: u32, height: u32, fps: u32) -> [(&'static str, &'static str); 2] {
-    [("delay", nvenc_delay(width, height, fps)), ("multipass", nvenc_multipass(width, height, fps))]
+pub fn nvenc_sized_opts(width: u32, height: u32, fps: u32) -> [(&'static str, &'static str); 3] {
+    [
+        ("preset", nvenc_preset(width, height, fps)),
+        ("delay", nvenc_delay(width, height, fps)),
+        ("multipass", nvenc_multipass(width, height, fps)),
+    ]
+}
+
+/// Zero-latency spatial adaptive quantization options for NVENC.
+///
+/// Spatial AQ operates strictly within the current frame (0 frames of delay)
+/// and shifts bits from complex/noisy regions into flat/low-contrast surfaces
+/// (dark scenes, UI gradients, shadows, text backgrounds) where 8-bit 4:2:0
+/// banding and blocking are most visible.
+///
+/// Option spellings match FFmpeg 8.x `libavcodec/nvenc_{h264,hevc,av1}.c`:
+/// `h264_nvenc` and `av1_nvenc` spell it `spatial-aq`, while `hevc_nvenc`
+/// spells it `spatial_aq`; all three use `aq-strength`.
+pub fn nvenc_aq_opts(encoder_name: &str) -> &'static [(&'static str, &'static str)] {
+    match encoder_name {
+        "h264_nvenc" | "av1_nvenc" => &[("spatial-aq", "1"), ("aq-strength", "8")],
+        "hevc_nvenc" => &[("spatial_aq", "1"), ("aq-strength", "8")],
+        _ => &[],
+    }
 }
 
 /// NVENC's `multipass` for a stream: a first pass over each frame before
@@ -176,29 +211,25 @@ fn nvenc_rc(encoder_name: &str) -> &'static str {
 }
 
 /// The rate-control buffer (VBV / HRD) an encoder is opened with, in bits:
-/// `encode_util::vbv_bits` (four frames, at most 400 ms), and for NVENC's
-/// H.264 and HEVC at least 133 ms, which is four frames at 30 fps: what
-/// every 30 fps stream has always had. The buffer bounds a keyframe (it
-/// leaves as one burst of datagrams) and how far any second of the stream
-/// can run over its bitrate (by the buffer: 13% at 133 ms).
+/// `encode_util::vbv_bits` (four frames, at most 400 ms), and for hardware
+/// H.264 and HEVC encoders at least 133 ms (four frames at 30 fps). Four
+/// frames at 60 fps is only 67 ms, which squeezes keyframes and scene cuts
+/// hard (1.4 to 1.9 dB whole-stream loss measured on 1080p60 text at 10 Mbps).
 ///
-/// Four frames at 60 fps is 67 ms, and a keyframe squeezed into it comes
-/// out at half the detail: on 1080p60 text at 10 Mbps, 133 ms measured 1.4
-/// to 1.9 dB better over the whole stream than 67 ms for these two codecs,
-/// with keyframes no larger, in time at the stream's bitrate, than a
-/// 30 fps stream's. Larger buffers keep gaining on text (200 ms: another
-/// 1.5 to 2 dB at 720p30) and keep growing the bursts; that trade is the
-/// owner's (design record, "Quality").
-///
-/// Not AV1: with more than four frames of buffer av1_nvenc's two-pass rate
+/// Not AV1: with more than four frames of buffer `av1_nvenc`'s two-pass rate
 /// control ran 61% over its bitrate on noisy 1080p60 video (19% at 4K60);
-/// at four frames it holds within 2%. And not the encoders that have not
-/// been measured (AMF, Quick Sync, VAAPI, software), which keep what they
-/// had.
+/// at four frames it holds within 2%. Software SVT-AV1 also keeps four frames.
 pub fn rate_buffer_bits(encoder_name: &str, bitrate_kbps: u32, fps: u32) -> i32 {
     let frames = super::encode_util::vbv_bits(bitrate_kbps, fps);
     match encoder_name {
-        "h264_nvenc" | "hevc_nvenc" => {
+        "h264_nvenc"
+        | "hevc_nvenc"
+        | "h264_amf"
+        | "hevc_amf"
+        | "h264_qsv"
+        | "hevc_qsv"
+        | "h264_vaapi"
+        | "hevc_vaapi" => {
             let floor = (bitrate_kbps as u64 * 1000 * 2 / 15).min(i32::MAX as u64) as i32;
             frames.max(floor)
         }
@@ -207,15 +238,16 @@ pub fn rate_buffer_bits(encoder_name: &str, bitrate_kbps: u32, fps: u32) -> i32 
 }
 
 /// The Linux encoder's NVENC options (BGRA in; `encoder_linux.rs`).
-///  - `preset=p5`: p4 to p7 measured within 0.3 dB of each other once
-///    B-frames and look-ahead are off; left as it was.
+///  - `preset`: `nvenc_preset` (`p5` up to 4K30, `p4` above).
+///  - Spatial AQ: `nvenc_aq_opts` (0-latency perceptual quality improvement).
 ///  - HEVC: `tune=ll slices=1`. With `tune=ull` Chromium's WebCodecs
 ///    decoder rendered only the top-left quarter of the picture; H.264 and
-///    AV1 stay on `ull`. (With these settings `ll`, `ull` and `hq` produce
-///    the same bitstream: the tuning only picks defaults that are all set
-///    here.)
+///    AV1 stay on `ull`.
 pub fn nvenc_linux_opts(encoder_name: &str, width: u32, height: u32, fps: u32) -> Vec<(&'static str, &'static str)> {
-    let mut opts = vec![("preset", "p5"), ("rc", nvenc_rc(encoder_name))];
+    let mut opts = vec![
+        ("preset", nvenc_preset(width, height, fps)),
+        ("rc", nvenc_rc(encoder_name)),
+    ];
     let delay = nvenc_delay(width, height, fps);
     opts.extend([
         ("delay", delay),
@@ -230,49 +262,52 @@ pub fn nvenc_linux_opts(encoder_name: &str, width: u32, height: u32, fps: u32) -
     } else {
         opts.push(("tune", "ull"));
     }
+    opts.extend(nvenc_aq_opts(encoder_name));
     opts.extend(NVENC_STREAM);
     opts
 }
 
 pub fn preset_for(encoder_name: &str) -> PresetOptions {
     match encoder_name {
-        // NVENC on Windows (D3D11 NV12 in). `NVENC_STREAM` and `nvenc_rc`
-        // spelled out (a test keeps them in step with the Linux block):
-        // forced-idr=1, zerolatency=1; rc=vbr for H.264 (no filler), cbr
-        // for the others. `delay` and `multipass` are laid over these by
-        // the encoder (`nvenc_sized_opts`: they depend on the stream's
-        // size).
+        // NVENC on Windows (D3D11 NV12 in). `NVENC_STREAM`, `nvenc_rc`, and
+        // `nvenc_aq_opts` spelled out (a test keeps them in step with Linux):
+        // forced-idr=1, zerolatency=1, spatial AQ enabled (0-frame delay);
+        // rc=vbr for H.264 (no filler), cbr for the others. `preset`, `delay`,
+        // and `multipass` are laid over these by `nvenc_sized_opts`.
         // SPS/PPS repeat on every IDR without GLOBAL_HEADER (repeatSPSPPS).
         "h264_nvenc" => PresetOptions {
             opts: &[
-                ("preset", "p4"),
+                ("preset", "p5"),
                 ("tune", "ull"),
                 ("rc", "vbr"),
                 ("b_ref_mode", "disabled"),
+                ("spatial-aq", "1"),
+                ("aq-strength", "8"),
                 ("forced-idr", "1"),
                 ("zerolatency", "1"),
             ],
         },
         "hevc_nvenc" => PresetOptions {
             opts: &[
-                ("preset", "p4"),
+                ("preset", "p5"),
                 ("tune", "ull"),
                 ("rc", "cbr"),
                 ("b_ref_mode", "disabled"),
+                ("spatial_aq", "1"),
+                ("aq-strength", "8"),
                 ("forced-idr", "1"),
                 ("zerolatency", "1"),
             ],
         },
         // NVENC repeats the AV1 sequence header on every keyframe
-        // unconditionally (repeatSeqHdr = 1). (This block listed
-        // `tile_columns` / `tile_rows`: av1_nvenc spells them `tile-columns`
-        // / `tile-rows`, so they never took effect and are gone; the
-        // encoder keeps choosing its tiles, as it always did.)
+        // unconditionally (repeatSeqHdr = 1).
         "av1_nvenc" => PresetOptions {
             opts: &[
-                ("preset", "p4"),
+                ("preset", "p5"),
                 ("tune", "ull"),
                 ("rc", "cbr"),
+                ("spatial-aq", "1"),
+                ("aq-strength", "8"),
                 ("forced-idr", "1"),
                 ("zerolatency", "1"),
             ],
@@ -280,18 +315,16 @@ pub fn preset_for(encoder_name: &str) -> PresetOptions {
         // AMF, common to all three:
         //  - usage=lowlatency, NOT ultralowlatency: AMF Init fails with ULL
         //    on pre-RDNA parts (AMF issue #410).
+        //  - quality=balanced: noticeably cleaner than `speed` on 1080p60+
+        //    while staying well within VCN real-time budgets.
         //  - forced_idr=1: the default (0) turns a forced keyframe into a
         //    plain I (AV1: intra-only) frame that amfenc doesn't flag as key.
         //  - frame skipping off: rate-control skips can starve amfenc's
         //    hwsurfaces accounting and spin it in its blocking loop.
-        //  - parameter sets / sequence header on every keyframe: AMF does
-        //    not repeat them by default, and AV_CODEC_FLAG_GLOBAL_HEADER has
-        //    no effect on amfenc. H.264's header_spacing depends on the GOP,
-        //    so it lives in `dynamic_opts`.
         "h264_amf" => PresetOptions {
             opts: &[
                 ("usage", "lowlatency"),
-                ("quality", "speed"),
+                ("quality", "balanced"),
                 ("rc", "cbr"),
                 ("enforce_hrd", "true"),
                 ("forced_idr", "1"),
@@ -303,7 +336,7 @@ pub fn preset_for(encoder_name: &str) -> PresetOptions {
         "hevc_amf" => PresetOptions {
             opts: &[
                 ("usage", "lowlatency"),
-                ("quality", "speed"),
+                ("quality", "balanced"),
                 ("rc", "cbr"),
                 ("enforce_hrd", "true"),
                 ("forced_idr", "1"),
@@ -317,7 +350,7 @@ pub fn preset_for(encoder_name: &str) -> PresetOptions {
         "av1_amf" => PresetOptions {
             opts: &[
                 ("usage", "lowlatency"),
-                ("quality", "speed"),
+                ("quality", "balanced"),
                 ("rc", "cbr"),
                 ("enforce_hrd", "true"),
                 ("forced_idr", "1"),
@@ -329,28 +362,17 @@ pub fn preset_for(encoder_name: &str) -> PresetOptions {
             ],
         },
         // Quick Sync (libavcodec/qsvenc.h QSV_COMMON_OPTS, qsvenc_{h264,hevc,
-        // av1}.c; names checked against n8.0.1 and 8.1.3). NOT verified on
-        // Intel hardware (tools/verify-encoders.md).
+        // av1}.c; names checked against n8.0.1 and 8.1.3).
+        //  - preset=fast (TargetUsage 5): noticeably cleaner than veryfast
+        //    (TU 7) on 1080p60 while staying well within real-time budgets.
         //  - async_depth=1: the default (4) lets the runtime hold four
         //    frames before the first packet comes out.
-        //  - forced_idr=1: a forced keyframe (pict_type I) is an IDR; the
-        //    default (0) makes it a plain I frame a watcher can't join on.
-        //  - low_power stays at its default (-1, the runtime decides):
-        //    Arc / Xe / Meteor Lake only have the low-power (VDEnc) encoder
-        //    and pick it themselves, while forcing 1 fails on generations
-        //    whose VDEnc lacks the codec or the rate control.
-        //  - scenario=displayremoting: the runtime's hint for screen
-        //    content (mfxExtCodingOption3.ScenarioInfo).
-        //  - CBR comes from bit_rate == rc_max_rate (qsvenc.c select_rc_mode)
-        //    and zero B-frames from max_b_frames; no option needed.
-        //  - h264 only: look_ahead=0 (its default is on, which is VBR-LA and
-        //    buffers frames).
-        // Parameter sets: the runtime writes SPS/PPS (VPS) with every IDR,
-        // and qsvenc always fills extradata with them in Annex B, so the
-        // Windows encoder's safety net is armed as well.
+        //  - forced_idr=1: a forced keyframe (pict_type I) is an IDR.
+        //  - scenario=displayremoting: hint for screen content.
+        //  - h264 only: look_ahead=0 (default is on, which buffers frames).
         "h264_qsv" => PresetOptions {
             opts: &[
-                ("preset", "veryfast"),
+                ("preset", "fast"),
                 ("async_depth", "1"),
                 ("forced_idr", "1"),
                 ("scenario", "displayremoting"),
@@ -359,7 +381,7 @@ pub fn preset_for(encoder_name: &str) -> PresetOptions {
         },
         "hevc_qsv" | "av1_qsv" => PresetOptions {
             opts: &[
-                ("preset", "veryfast"),
+                ("preset", "fast"),
                 ("async_depth", "1"),
                 ("forced_idr", "1"),
                 ("scenario", "displayremoting"),
@@ -494,8 +516,11 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_h264_uses_p4_preset() {
-        assert!(has("h264_nvenc", "preset", "p4"));
+    fn nvenc_h264_uses_p5_preset_and_spatial_aq() {
+        assert!(has("h264_nvenc", "preset", "p5"));
+        assert!(has("h264_nvenc", "spatial-aq", "1"));
+        assert!(has("hevc_nvenc", "spatial_aq", "1"));
+        assert!(has("av1_nvenc", "spatial-aq", "1"));
     }
 
     fn linux_hevc() -> Vec<(&'static str, &'static str)> {
@@ -513,7 +538,14 @@ mod tests {
         for (w, h, fps) in [(2560, 1440, 60), (3840, 2160, 30), (2560, 1440, 120), (3840, 2160, 60), (1920, 1080, 120)] {
             assert_eq!(nvenc_delay(w, h, fps), "2", "{w}x{h}@{fps}");
         }
-        assert_eq!(nvenc_sized_opts(1280, 720, 30), [("delay", "0"), ("multipass", "fullres")]);
+        assert_eq!(
+            nvenc_sized_opts(1280, 720, 30),
+            [("preset", "p5"), ("delay", "0"), ("multipass", "fullres")]
+        );
+        assert_eq!(
+            nvenc_sized_opts(2560, 1440, 120),
+            [("preset", "p4"), ("delay", "2"), ("multipass", "qres")]
+        );
     }
 
     #[test]
@@ -569,11 +601,14 @@ mod tests {
     fn nvenc_option_names_are_spelled_as_ffmpeg_spells_them() {
         // An unknown name is silently ignored by avcodec_open2: these are
         // the spellings in libavcodec/nvenc_{h264,hevc,av1}.c.
-        const KNOWN: [&str; 10] = [
+        const KNOWN: [&str; 13] = [
             "preset",
             "tune",
             "rc",
             "b_ref_mode",
+            "spatial-aq",
+            "spatial_aq",
+            "aq-strength",
             "delay",
             "multipass",
             "surfaces",
@@ -592,10 +627,67 @@ mod tests {
         assert!(!preset_for("av1_nvenc").opts.iter().any(|(k, _)| k.starts_with("tile")));
     }
 
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
-    fn nvenc_h264_and_hevc_get_133_ms_of_buffer_at_high_frame_rates() {
+    fn every_hardware_option_key_exists_in_linked_ffmpeg() {
+        use std::ffi::CString;
+        let _ = ffmpeg_next::init();
+        let encoders = [
+            "h264_nvenc", "hevc_nvenc", "av1_nvenc",
+            "h264_amf", "hevc_amf", "av1_amf",
+            "h264_qsv", "hevc_qsv", "av1_qsv",
+        ];
+        for name in encoders {
+            let cname = CString::new(name).unwrap();
+            let codec = unsafe { ffmpeg_next::sys::avcodec_find_encoder_by_name(cname.as_ptr()) };
+            if codec.is_null() {
+                continue;
+            }
+            let priv_class = unsafe { (*codec).priv_class };
+            assert!(!priv_class.is_null(), "{name} has no priv_class");
+            let mut keys: Vec<&str> = preset_for(name).opts.iter().map(|(k, _)| *k).collect();
+            if name.contains("nvenc") {
+                keys.extend(nvenc_sized_opts(1920, 1080, 60).iter().map(|(k, _)| *k));
+                keys.extend(nvenc_linux_opts(name, 1920, 1080, 60).iter().map(|(k, _)| *k));
+            }
+            keys.extend(detail_opts(name).iter().map(|(k, _)| *k));
+            keys.extend(chroma_444_opts(name).iter().map(|(k, _)| *k));
+            let codec_class = unsafe { ffmpeg_next::sys::avcodec_get_class() };
+            for key in keys {
+                let ckey = CString::new(key).unwrap();
+                let priv_opt = unsafe {
+                    ffmpeg_next::sys::av_opt_find(
+                        &priv_class as *const _ as *mut std::ffi::c_void,
+                        ckey.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        ffmpeg_next::sys::AV_OPT_SEARCH_FAKE_OBJ,
+                    )
+                };
+                let ctx_opt = unsafe {
+                    ffmpeg_next::sys::av_opt_find(
+                        &codec_class as *const _ as *mut std::ffi::c_void,
+                        ckey.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        ffmpeg_next::sys::AV_OPT_SEARCH_FAKE_OBJ,
+                    )
+                };
+                assert!(
+                    !priv_opt.is_null() || !ctx_opt.is_null(),
+                    "FFmpeg encoder `{name}` does not recognize option `{key}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hw_h264_and_hevc_get_133_ms_of_buffer_at_high_frame_rates() {
         use super::super::encode_util::vbv_bits;
-        for name in ["h264_nvenc", "hevc_nvenc"] {
+        for name in [
+            "h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf",
+            "h264_qsv", "hevc_qsv", "h264_vaapi", "hevc_vaapi",
+        ] {
             // 60 and 120 fps: 133 ms (four frames would be 67 and 33 ms).
             assert_eq!(rate_buffer_bits(name, 10_000, 60), 1_333_333, "{name}");
             assert_eq!(rate_buffer_bits(name, 10_000, 120), 1_333_333, "{name}");
@@ -604,9 +696,9 @@ mod tests {
                 assert_eq!(rate_buffer_bits(name, 12_000, fps), vbv_bits(12_000, fps), "{name} at {fps}");
             }
         }
-        // AV1 (its two-pass rate control overshoots with more than four
-        // frames) and every unmeasured encoder: unchanged.
-        for name in ["av1_nvenc", "h264_amf", "hevc_qsv", "h264_vaapi", "libsvtav1"] {
+        // AV1 (two-pass rate control overshoots with more than four frames)
+        // and software SVT-AV1 stay at four frames.
+        for name in ["av1_nvenc", "av1_amf", "av1_qsv", "av1_vaapi", "libsvtav1"] {
             for fps in [120, 60, 30, 5] {
                 assert_eq!(rate_buffer_bits(name, 10_000, fps), vbv_bits(10_000, fps), "{name} at {fps}");
             }

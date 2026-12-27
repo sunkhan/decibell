@@ -500,16 +500,16 @@ impl WinCudaSlots {
             device: device.clone(),
         };
         let lib = cuda.lib;
-        let _held = device.lock();
-        // Safety: `cuda.ctx` is live; D3D11 textures live in `slots.ring` for the duration of
-        // `slots` and are unregistered in `Drop` before `ring` drops.
-        unsafe {
-            let res = (lib.cu_ctx_push_current)(cuda.ctx);
-            if res != CUDA_SUCCESS {
-                return Err(cu_err("cuCtxPushCurrent", res));
-            }
-            let init = (|| -> DecodeResult<()> {
-                if chroma_full {
+        // Compile the 4:4:4 PTX kernel and allocate pure CUDA scratch memory OUTSIDE
+        // `device.lock()` so PTX JIT compilation never stalls GPUI's D3D11 render thread.
+        if chroma_full {
+            // Safety: `cuda.ctx` is live; pure CUDA operations do not touch D3D11.
+            unsafe {
+                let res = (lib.cu_ctx_push_current)(cuda.ctx);
+                if res != CUDA_SUCCESS {
+                    return Err(cu_err("cuCtxPushCurrent", res));
+                }
+                let prep = (|| -> DecodeResult<()> {
                     let _ = cuda.ensure_uv_kernel()?;
                     let pitch = (width as usize * 2).next_multiple_of(256);
                     let mut ptr: CuDevicePtr = 0;
@@ -519,7 +519,22 @@ impl WinCudaSlots {
                     }
                     slots.uv_scratch = ptr;
                     slots.uv_pitch = pitch;
-                }
+                    Ok(())
+                })();
+                let mut dummy: CuContext = std::ptr::null_mut();
+                let _ = (lib.cu_ctx_pop_current)(&mut dummy);
+                prep?;
+            }
+        }
+        let _held = device.lock();
+        // Safety: `cuda.ctx` is live; D3D11 textures live in `slots.ring` for the duration of
+        // `slots` and are unregistered in `Drop` before `ring` drops.
+        unsafe {
+            let res = (lib.cu_ctx_push_current)(cuda.ctx);
+            if res != CUDA_SUCCESS {
+                return Err(cu_err("cuCtxPushCurrent", res));
+            }
+            let init = (|| -> DecodeResult<()> {
                 for slot in slots.ring.slots() {
                     let SlotTextures::Planes { luma, chroma } = &slot.textures else {
                         return Err(DecodeError::decoder("expected plane slot textures for NVDEC"));

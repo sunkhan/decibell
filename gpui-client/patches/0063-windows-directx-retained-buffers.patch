@@ -1,0 +1,145 @@
+diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
+index 5d8eefe..cf96860 100644
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -53,6 +53,12 @@ pub(crate) struct DirectXRenderer {
+     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
+     /// meaning we lost all the allocated gpu textures and scene resources.
+     skip_draws: bool,
++
++    /// `Scene::version()` whose primitive buffers are currently uploaded in `pipelines`.
++    /// When `Window::request_present` re-presents an unchanged scene (e.g. a new 120 fps
++    /// video surface frame), skipping `upload_scene_buffers` avoids re-tessellating paths
++    /// and re-uploading every primitive buffer on every video frame.
++    uploaded_scene_version: u64,
+ }
+ 
+ /// Direct3D objects
+@@ -195,6 +201,7 @@ impl DirectXRenderer {
+             width: 1,
+             height: 1,
+             skip_draws: false,
++            uploaded_scene_version: 0,
+         })
+     }
+ 
+@@ -345,6 +352,7 @@ impl DirectXRenderer {
+         self.pipelines = pipelines;
+         self.direct_composition = direct_composition;
+         self.skip_draws = true;
++        self.uploaded_scene_version = 0;
+         Ok(())
+     }
+ 
+@@ -359,12 +367,16 @@ impl DirectXRenderer {
+             return Ok(());
+         }
+         // The frame's calls are not interleaved with another thread's use of the immediate
+-        // context (hardware video decode on this device: see `directx_surface.rs`).
+-        let _context = self
+-            .devices
+-            .as_ref()
+-            .and_then(|devices| D3d11ContextGuard::enter(&devices.device_context));
+-        self.render(scene, background_appearance)?;
++        // context (hardware video decode on this device: see `directx_surface.rs`). Release
++        // the guard before `Present` so a blocking swapchain present never stalls decoder
++        // threads (D3D11 multithread protection still serializes DXGI's internal context use).
++        {
++            let _context = self
++                .devices
++                .as_ref()
++                .and_then(|devices| D3d11ContextGuard::enter(&devices.device_context));
++            self.render(scene, background_appearance)?;
++        }
+         self.present()
+     }
+ 
+@@ -620,12 +632,35 @@ impl DirectXRenderer {
+                 resources.depth_stencil_view.as_ref(),
+             );
+         }
++        self.uploaded_scene_version = 0;
+ 
+         Ok(())
+     }
+ 
+     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
++        let version = scene.version();
+         let devices = self.devices.as_ref().context("devices missing")?;
++        if version != 0 && self.uploaded_scene_version == version {
++            // Scene primitives are unchanged (e.g. Window::request_present for a new
++            // video picture): keep the uploaded GPU instance buffers and skip CPU path
++            // tessellation. Re-bind path SRVs in case another window on the shared
++            // immediate context changed slots 2..4.
++            if !scene.paths.is_empty() {
++                let buffers = [
++                    self.pipelines.path_curves.view.clone(),
++                    self.pipelines.path_paints.view.clone(),
++                ];
++                unsafe {
++                    devices
++                        .device_context
++                        .VSSetShaderResources(2, Some(&buffers));
++                    devices
++                        .device_context
++                        .PSSetShaderResources(2, Some(&buffers));
++                }
++            }
++            return Ok(());
++        }
+ 
+         if !scene.shadows.is_empty() {
+             self.pipelines.shadow_pipeline.update_buffer(
+@@ -708,6 +743,7 @@ impl DirectXRenderer {
+             )?;
+         }
+ 
++        self.uploaded_scene_version = version;
+         Ok(())
+     }
+ 
+@@ -1370,7 +1406,7 @@ impl OpaqueQuadPipeline {
+ 
+ /// What `surface_vertex` / `surface_fragment` read from constant buffer 2. Field for field the
+ /// `SurfaceParams` of `shaders.hlsl` (HLSL packs these `float4`-sized members without padding).
+-#[derive(Clone, Copy, Debug, Default)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
+ #[repr(C)]
+ struct SurfaceParams {
+     /// Where the picture goes: the painted bounds, fitted.
+@@ -1471,6 +1507,9 @@ struct SurfacePipeline {
+     params_buffer: Option<ID3D11Buffer>,
+     /// Linear, clamped at the picture's edge (the sprite sampler wraps).
+     sampler: Option<ID3D11SamplerState>,
++    /// Last uploaded `SurfaceParams`: skips redundant Map/Unmap on steady
++    /// single-surface video playback frames where only the plane textures change.
++    last_params: Option<SurfaceParams>,
+ }
+ 
+ impl SurfacePipeline {
+@@ -1514,11 +1553,12 @@ impl SurfacePipeline {
+             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+             params_buffer: create_constant_buffer::<SurfaceParams>(device)?,
+             sampler,
++            last_params: None,
+         })
+     }
+ 
+     fn draw(
+-        &self,
++        &mut self,
+         device_context: &ID3D11DeviceContext,
+         surface: &PaintSurface,
+         frame: &D3d11SurfaceFrame,
+@@ -1580,7 +1620,10 @@ impl SurfacePipeline {
+             .params_buffer
+             .as_ref()
+             .context("surface params buffer missing")?;
+-        update_buffer(device_context, params_buffer, &[params])?;
++        if self.last_params.as_ref() != Some(&params) {
++            update_buffer(device_context, params_buffer, &[params])?;
++            self.last_params = Some(params);
++        }
+         let textures = [Some(planes.luma.clone()), Some(planes.chroma.clone())];
+         unsafe {
+             device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);

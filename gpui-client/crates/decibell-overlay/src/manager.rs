@@ -972,6 +972,8 @@ fn build_edit_canvas_window_options(
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
         ..Default::default()
     }
 }
@@ -1017,6 +1019,8 @@ fn build_overlay_window_options(
         is_resizable: false,
         is_minimizable: false,
         window_background,
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
         ..Default::default()
     }
 }
@@ -1125,6 +1129,8 @@ fn build_annotation_window_options(
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
         ..Default::default()
     }
 }

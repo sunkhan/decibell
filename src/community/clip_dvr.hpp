@@ -122,7 +122,7 @@ public:
                 voice_rings_.clear();
                 total_ram_bytes_ = 0;
                 total_disk_bytes_ = 0;
-                active_stream_count_.store(0, std::memory_order_relaxed);
+                sync_active_keys_locked_();
             } else {
                 // Evict excess buffers if duration or cap shrank.
                 const int64_t now = now_us_();
@@ -155,6 +155,7 @@ public:
         auto existing = streams_.find(key);
         if (existing != streams_.end()) {
             erase_stream_locked_(existing);
+            sync_active_keys_locked_();
             res.active_clippable_streams = static_cast<int32_t>(streams_.size());
         }
 
@@ -191,7 +192,7 @@ public:
             }
             voice_rings_.emplace(channel_id, std::move(vr));
         }
-        active_stream_count_.store(static_cast<int32_t>(streams_.size()), std::memory_order_relaxed);
+        sync_active_keys_locked_();
         res.clippable = true;
         res.active_clippable_streams = static_cast<int32_t>(streams_.size());
         return res;
@@ -215,7 +216,6 @@ public:
         auto it = streams_.find(StreamKey{channel_id, streamer_uid});
         if (it != streams_.end()) {
             erase_stream_locked_(it);
-            active_stream_count_.store(static_cast<int32_t>(streams_.size()), std::memory_order_relaxed);
             // If no clippable streams remain in this channel, drop its voice ring too.
             bool any_in_channel = false;
             for (const auto& [k, _] : streams_) {
@@ -227,6 +227,7 @@ public:
                     erase_voice_ring_locked_(vit);
                 }
             }
+            sync_active_keys_locked_();
         }
     }
 
@@ -275,6 +276,7 @@ public:
             len == 0 || len > kMaxDatagramBytes) {
             return;
         }
+        if (!is_stream_active_fast_(channel_id, streamer_uid)) return;
         enqueue_item_(QueueKind::Video, channel_id, streamer_uid, streamer_uid, pkt_type, is_keyframe, data, len);
     }
 
@@ -288,6 +290,7 @@ public:
             len == 0 || len > kMaxDatagramBytes) {
             return;
         }
+        if (!is_stream_active_fast_(channel_id, streamer_uid)) return;
         enqueue_item_(QueueKind::StreamAudio, channel_id, streamer_uid, streamer_uid, pkt_type, false, data, len);
     }
 
@@ -301,6 +304,7 @@ public:
             len == 0 || len > kMaxDatagramBytes) {
             return;
         }
+        if (!is_voice_channel_active_fast_(channel_id)) return;
         if (is_user_opted_out(speaker_uid)) return;
         enqueue_item_(QueueKind::VoiceAudio, channel_id, speaker_uid, speaker_uid, pkt_type, false, data, len);
     }
@@ -319,6 +323,7 @@ public:
             sealed_payload.empty() || sealed_payload.size() + 16 > kMaxAnnotationBytes) {
             return;
         }
+        if (!is_stream_active_fast_(channel_id, streamer_uid)) return;
         std::vector<uint8_t> framed(16 + sealed_payload.size());
         write_i64_le_(framed.data() + 0, target_uid);
         write_i64_le_(framed.data() + 8, static_cast<int64_t>(seq));
@@ -1019,10 +1024,43 @@ private:
         }
     }
 
+    // Must be called with `state_mu_` held. Mirrors the active stream/channel
+    // key sets into a dedicated low-contention table so the UDP hot path can
+    // skip non-clippable streams without contending on `state_mu_` (disk I/O)
+    // or allocating `QueueItem`s that the worker would immediately discard.
+    void sync_active_keys_locked_() {
+        active_stream_count_.store(static_cast<int32_t>(streams_.size()), std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(active_keys_mu_);
+        active_stream_keys_.clear();
+        active_stream_keys_.reserve(streams_.size());
+        for (const auto& [k, _] : streams_) {
+            active_stream_keys_.insert(k);
+        }
+        active_voice_channels_.clear();
+        active_voice_channels_.reserve(voice_rings_.size());
+        for (const auto& [ch, _] : voice_rings_) {
+            active_voice_channels_.insert(ch);
+        }
+    }
+
+    bool is_stream_active_fast_(const std::string& channel_id, int64_t streamer_uid) const {
+        std::lock_guard<std::mutex> lock(active_keys_mu_);
+        return active_stream_keys_.find(StreamKey{channel_id, streamer_uid}) != active_stream_keys_.end();
+    }
+
+    bool is_voice_channel_active_fast_(const std::string& channel_id) const {
+        std::lock_guard<std::mutex> lock(active_keys_mu_);
+        return active_voice_channels_.find(channel_id) != active_voice_channels_.end();
+    }
+
     std::string temp_root_;
     std::atomic<bool> stopped_{false};
     std::atomic<int32_t> dvr_mode_atomic_{1};
     std::atomic<int32_t> active_stream_count_{0};
+
+    mutable std::mutex active_keys_mu_;
+    std::unordered_set<StreamKey, StreamKeyHash> active_stream_keys_;
+    std::unordered_set<std::string> active_voice_channels_;
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

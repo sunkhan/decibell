@@ -1,0 +1,61 @@
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index e3033b3..df003af 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -2470,32 +2470,35 @@ impl X11ClientState {
+                     return;
+                 };
+ 
+-                // Ideally this would be re-queried when the window changes screens, but there
+-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
+-                // updated when screen configurations change.
+-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
+-                    let crtc_info = self
+-                        .xcb_connection
+-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+-                        .ok()?
+-                        .reply()
+-                        .ok()?;
+-
+-                    screen_resources
+-                        .modes
+-                        .iter()
+-                        .find(|m| m.id == crtc_info.mode)
+-                });
+-                let refresh_rate = match mode_info {
+-                    Some(mode_info) => mode_refresh_rate(mode_info),
+-                    None => {
++                // Pick the shortest frame interval (highest refresh rate) across all
++                // active CRTCs so mixed-Hz multi-monitor setups (e.g. a 60 Hz secondary
++                // at CRTC 0 and a 120/144/240 Hz primary at CRTC 1) never cap playback
++                // to the slowest display. When idle, 0004 parks the timer at 0 wakeups/s.
++                let refresh_rate = screen_resources
++                    .crtcs
++                    .iter()
++                    .filter_map(|crtc| {
++                        let crtc_info = self
++                            .xcb_connection
++                            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
++                            .ok()?
++                            .reply()
++                            .ok()?;
++                        let mode_info = screen_resources
++                            .modes
++                            .iter()
++                            .find(|m| m.id == crtc_info.mode)?;
++                        let rate = mode_refresh_rate(mode_info);
++                        (!rate.is_zero()).then_some(rate)
++                    })
++                    .min()
++                    .unwrap_or_else(|| {
+                         log::error!(
+                             "Failed to get screen mode info from xrandr, \
+                             defaulting to 60hz refresh rate."
+                         );
+                         Duration::from_micros(1_000_000 / 60)
+-                    }
+-                };
++                    });
+ 
+                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                 let Some(window_ref) = self.windows.get_mut(&x_window) else {

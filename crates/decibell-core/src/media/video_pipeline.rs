@@ -59,6 +59,12 @@ pub struct VideoSender {
     /// the NACK resend budget (5 % instead of 10 %) to avoid re-inflating
     /// an already-full uplink queue.
     congested: AtomicBool,
+    /// True when delta frames emit 1/5 XOR FEC parity packets. Starts `true`
+    /// (protecting joins/bursts); cleared after sustained 0%-loss windows so
+    /// clean links reclaim the 16.7% parity overhead for picture quality, and
+    /// immediately re-armed on any NACK or non-join PLI. Keyframes always
+    /// keep XOR FEC regardless of this flag.
+    delta_fec_enabled: AtomicBool,
     /// Per-window telemetry atomically drained every 1 s by the encoder
     /// thread's congestion controller (`take_loss_window`).
     window_sent_packets: AtomicU64,
@@ -82,10 +88,12 @@ const HISTORY_WINDOW: Duration = Duration::from_millis(500);
 /// Minimum, maximum, and default (when `set_total_bitrate` was not called)
 /// packet-slot counts for `SendHistory`.
 const HISTORY_MIN_SLOTS: usize = 256;
-const HISTORY_MAX_SLOTS: usize = 2048;
+const HISTORY_MAX_SLOTS: usize = 4096;
 const HISTORY_DEFAULT_SLOTS: usize = 512;
-/// Frame-record ring length: covers 500 ms at 120 fps.
-const HISTORY_FRAMES: usize = 64;
+/// Frame-record ring length: covers ~1 s at 120 fps so bursty/jittery
+/// high-refresh streams never evict frames that are still within
+/// `HISTORY_WINDOW` (500 ms).
+const HISTORY_FRAMES: usize = 128;
 /// Default total bitrate (kbps) for the resend token bucket when
 /// `set_total_bitrate` has not been called.
 const DEFAULT_TOTAL_KBPS: u32 = 10_000;
@@ -121,7 +129,9 @@ fn history_capacity(total_kbps: u32) -> usize {
     if total_kbps == 0 {
         return HISTORY_DEFAULT_SLOTS;
     }
-    ((total_kbps as u64 * 1000 / 8 / 2 / UDP_MAX_PAYLOAD as u64) as usize)
+    // 500 ms of packets at total_kbps with ~33% headroom for partial tail
+    // fragments (especially at 120 fps) and keyframe bursts.
+    ((total_kbps as u64 * 1000 / 8 / 2 * 4 / 3 / UDP_MAX_PAYLOAD as u64) as usize)
         .clamp(HISTORY_MIN_SLOTS, HISTORY_MAX_SLOTS)
 }
 
@@ -372,7 +382,7 @@ fn pace_plan(total_datagrams: usize, interval_us: u32) -> Option<PacePlan> {
 }
 
 #[cfg(target_os = "windows")]
-fn short_sleep(d: Duration) {
+pub(crate) fn short_sleep(d: Duration) {
     use std::cell::OnceCell;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{
@@ -437,7 +447,7 @@ fn short_sleep(d: Duration) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn short_sleep(d: Duration) {
+pub(crate) fn short_sleep(d: Duration) {
     std::thread::sleep(d);
 }
 
@@ -556,6 +566,7 @@ impl VideoSender {
             total_kbps: AtomicU32::new(0),
             effective_total_kbps: AtomicU32::new(0),
             congested: AtomicBool::new(false),
+            delta_fec_enabled: AtomicBool::new(true),
             window_sent_packets: AtomicU64::new(0),
             window_nack_packets: AtomicU64::new(0),
             window_plis: AtomicU32::new(0),
@@ -578,12 +589,26 @@ impl VideoSender {
         self.effective_total_kbps.store(kbps, Ordering::Relaxed);
     }
 
+    /// Enable or disable 1/5 XOR FEC on delta frames (keyframes always keep
+    /// FEC). Called by the encoder thread's 1 s telemetry loop.
+    pub fn set_delta_fec(&self, enabled: bool) {
+        self.delta_fec_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn delta_fec_enabled(&self) -> bool {
+        self.delta_fec_enabled.load(Ordering::Relaxed)
+    }
+
     /// Update the effective picture bitrate and congestion state chosen by
     /// `BitrateController` so NACK resends scale down proportionally when the
     /// stream backs off on a constrained uplink.
     pub fn set_effective_picture_bitrate(&self, picture_kbps: u32, congested: bool) {
-        let g = FEC_GROUP_SIZE as u64;
-        let total = ((picture_kbps as u64 * (g + 1) + g - 1) / g).min(u32::MAX as u64) as u32;
+        let total = if self.delta_fec_enabled.load(Ordering::Relaxed) {
+            let g = FEC_GROUP_SIZE as u64;
+            ((picture_kbps as u64 * (g + 1) + g - 1) / g).min(u32::MAX as u64) as u32
+        } else {
+            picture_kbps
+        };
         self.effective_total_kbps.store(total.max(1), Ordering::Relaxed);
         self.congested.store(congested, Ordering::Relaxed);
     }
@@ -606,6 +631,7 @@ impl VideoSender {
             .is_some_and(|t| now.saturating_duration_since(t) < WATCHER_JOIN_PLI_GRACE);
         if !in_join_grace {
             self.window_plis.fetch_add(1, Ordering::Relaxed);
+            self.delta_fec_enabled.store(true, Ordering::Relaxed);
         }
     }
 
@@ -625,6 +651,7 @@ impl VideoSender {
     pub fn retarget(&self, socket: Arc<MediaSocket>, ring: Option<super::frame_crypto::SharedKeyRing>) {
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         self.route.store(Arc::new(SendRoute { socket, ring }));
+        self.delta_fec_enabled.store(true, Ordering::Relaxed);
         h.clear();
     }
 
@@ -679,7 +706,6 @@ impl VideoSender {
                 }
                 let len = meta.len as usize;
                 if !h.bucket.take(len, rate_bps, now) {
-                    h.meta[slot_idx].last_resend = Some(now);
                     refused += 1;
                     continue;
                 }
@@ -701,6 +727,7 @@ impl VideoSender {
         if unique_nacks > 0 {
             self.window_nack_packets
                 .fetch_add(unique_nacks, Ordering::Relaxed);
+            self.delta_fec_enabled.store(true, Ordering::Relaxed);
         }
         super::stream_counters::nack_served(resent as u64, refused as u64);
         (resent, refused)
@@ -803,7 +830,7 @@ impl VideoSender {
         before_history::run();
         let group_cap = FEC_GROUP_SIZE as usize;
         let total_chunks = data.len().div_ceil(UDP_MAX_PAYLOAD);
-        let emit_fec = total_chunks >= 2;
+        let emit_fec = total_chunks >= 2 && (is_keyframe || self.delta_fec_enabled.load(Ordering::Relaxed));
         let fec_packets = if emit_fec {
             total_chunks.div_ceil(group_cap)
         } else {
@@ -982,6 +1009,11 @@ pub struct BitrateController {
     /// Only set on severe or deep congestion so mild dips don't starve NACK
     /// recovery into a PLI spiral.
     severe_congested_ticks: u32,
+    /// Consecutive clean 1 s windows at the ceiling with 0 NACKs/PLIs; once
+    /// this reaches `FEC_OFF_CLEAN_TICKS`, delta-frame XOR FEC turns off and
+    /// `effective_picture_kbps()` reclaims the freed parity headroom.
+    fec_clean_ticks: u32,
+    delta_fec_active: bool,
 }
 
 impl BitrateController {
@@ -1000,6 +1032,8 @@ impl BitrateController {
     const PROBE_DELAY_TICKS: u32 = 2;
     /// Clean 1 s windows required to treat `current_kbps` as a known-good rate.
     const STABLE_TICKS_TO_LOCK: u32 = 4;
+    /// Clean 1 s windows at the ceiling with 0 loss before disabling delta FEC.
+    const FEC_OFF_CLEAN_TICKS: u32 = 5;
 
     pub fn new(configured_picture_kbps: u32) -> Self {
         let configured_kbps = configured_picture_kbps.max(1);
@@ -1017,11 +1051,35 @@ impl BitrateController {
             prev_plis: 0,
             backoff_hold: 0,
             severe_congested_ticks: 0,
+            fec_clean_ticks: 0,
+            delta_fec_active: true,
         }
     }
 
     pub fn current_kbps(&self) -> u32 {
         self.current_kbps
+    }
+
+    /// Whether delta frames should emit 1/5 XOR FEC parity packets.
+    /// Starts `true`; turns `false` after `FEC_OFF_CLEAN_TICKS` consecutive
+    /// clean 1 s windows at full ceiling, and snaps back to `true` on any
+    /// NACK or PLI.
+    pub fn delta_fec_active(&self) -> bool {
+        self.delta_fec_active
+    }
+
+    /// Picture bitrate target for the encoder: `current_kbps` while delta FEC
+    /// is active, or 97% of the total wire budget (~+16.4% more picture bits,
+    /// leaving 3% headroom for periodic keyframe FEC) when delta FEC is off on
+    /// a clean 0%-loss link.
+    pub fn effective_picture_kbps(&self) -> u32 {
+        if !self.delta_fec_active && self.current_kbps >= self.configured_kbps {
+            let g = FEC_GROUP_SIZE as u64;
+            let total = (self.configured_kbps as u64 * (g + 1) + g - 1) / g;
+            ((total * 97 / 100) as u32).max(self.current_kbps)
+        } else {
+            self.current_kbps
+        }
     }
 
     pub fn configured_kbps(&self) -> u32 {
@@ -1058,6 +1116,22 @@ impl BitrateController {
     /// Feed one 1-second `LossWindow`. Returns `Some(new_picture_kbps)` when
     /// the target bitrate changed.
     pub fn on_window(&mut self, w: LossWindow) -> Option<u32> {
+        // Adaptive delta-frame XOR FEC: any loss or non-join PLI re-arms FEC
+        // immediately; 5 consecutive clean active windows at full ceiling turn
+        // delta FEC off so clean links reclaim the 16.7% parity overhead.
+        if w.nack_packets > 0 || w.plis > 0 {
+            self.fec_clean_ticks = 0;
+            self.delta_fec_active = true;
+        } else if self.current_kbps < self.configured_kbps {
+            self.fec_clean_ticks = 0;
+            self.delta_fec_active = true;
+        } else if w.sent_packets >= Self::MIN_SENT_PACKETS {
+            self.fec_clean_ticks = self.fec_clean_ticks.saturating_add(1);
+            if self.fec_clean_ticks >= Self::FEC_OFF_CLEAN_TICKS {
+                self.delta_fec_active = false;
+            }
+        }
+
         let pli_2s = self.prev_plis.saturating_add(w.plis);
         self.prev_plis = w.plis;
 
@@ -2087,6 +2161,69 @@ mod tests {
             ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 50, plis: 0 });
         }
         assert_eq!(ctrl.current_kbps(), 1_145);
+    }
+
+    #[test]
+    fn adaptive_fec_disables_on_clean_link_and_rearms_on_first_loss() {
+        // 11,000 kbps total → 9,166 kbps base picture bitrate.
+        let mut ctrl = BitrateController::new(9_166);
+        assert!(ctrl.delta_fec_active());
+        assert_eq!(ctrl.effective_picture_kbps(), 9_166);
+
+        // 4 clean active ticks: still armed.
+        for _ in 0..4 {
+            ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 });
+            assert!(ctrl.delta_fec_active());
+        }
+        // 5th clean tick: delta FEC turns off and picture bitrate boosts to ~97% of 11 Mbps.
+        ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 });
+        assert!(!ctrl.delta_fec_active());
+        let boosted = ctrl.effective_picture_kbps();
+        assert!(boosted > 10_500 && boosted <= 11_000, "unexpected boosted kbps: {boosted}");
+
+        // A single lost packet immediately re-arms delta FEC and drops target back to 5/6.
+        ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 1, plis: 0 });
+        assert!(ctrl.delta_fec_active());
+        assert_eq!(ctrl.effective_picture_kbps(), 9_166);
+    }
+
+    #[test]
+    fn sender_adaptive_fec_skips_delta_parity_but_protects_keyframes() {
+        use super::super::video_packet::PACKET_TYPE_FEC;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let sock = Arc::new(MediaSocket::plain(tx, "s"));
+        let sender = VideoSender::new(sock, "s".into(), None);
+        let payload = vec![0xABu8; UDP_MAX_PAYLOAD * 6];
+
+        sender.set_delta_fec(false);
+        // Delta frame: 6 video chunks, 0 FEC packets.
+        sender.send_frame(1, false, &payload);
+        let mut buf = [0u8; 2048];
+        let mut fec_count = 0;
+        let mut pkt_count = 0;
+        while let Ok(n) = rx.recv(&mut buf) {
+            pkt_count += 1;
+            if buf[0] == PACKET_TYPE_FEC { fec_count += 1; }
+            assert!(n > 0);
+        }
+        assert_eq!((pkt_count, fec_count), (6, 0));
+
+        // Keyframe: ALWAYS keeps FEC (6 video chunks + 2 FEC packets).
+        sender.send_frame(1, true, &payload);
+        fec_count = 0;
+        pkt_count = 0;
+        while let Ok(_) = rx.recv(&mut buf) {
+            pkt_count += 1;
+            if buf[0] == PACKET_TYPE_FEC { fec_count += 1; }
+        }
+        assert_eq!((pkt_count, fec_count), (8, 2));
+
+        // A NACK immediately re-arms delta FEC on the sender.
+        sender.resend(0, std::iter::once(0));
+        assert!(sender.delta_fec_enabled());
     }
 
     #[test]

@@ -27,10 +27,11 @@ fn next_portal_token(suffix: &str) -> String {
     format!("u{}_{}_{}", std::process::id(), n, suffix)
 }
 
-/// Pooled CPU capture buffers per PipeWire session: 1 held in the encoder's
-/// `last_frame` and 1 reusable buffer cycling through `sync_channel(1)` so
-/// steady-state 60 fps capture never calls `malloc`/`free`.
-const RAW_FRAME_POOL_BUFFERS: usize = 2;
+/// Pooled CPU capture buffers per PipeWire session: covers 1 in-progress
+/// capture copy + 1 queued in `sync_channel(1)` + 1 held as `last_frame` +
+/// 1 potentially retained by NVENC's borrowed-frame path so steady-state
+/// 120 fps capture never falls back to `malloc`/`mmap` page-fault churn.
+const RAW_FRAME_POOL_BUFFERS: usize = 4;
 
 /// "Whatever layout the driver likes": the modifier a producer that cannot
 /// allocate LINEAR is offered as the alternative.

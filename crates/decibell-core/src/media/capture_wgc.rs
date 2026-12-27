@@ -72,9 +72,10 @@ const MAX_NAP: Duration = Duration::from_millis(2);
 /// 3 buffers: the pacer holds the latest frame between polls, so the
 /// compositor still has two to alternate between.
 const POOL_BUFFERS: i32 = 3;
-/// 4 slots + the depth-2 channel keep a queued texture from being
-/// rewritten while the encoder still reads it.
-const RING_SLOTS: usize = 4;
+/// 5 slots + the depth-2 channel (+1 in encoder, +1 last_slot) guarantee at
+/// least one unreferenced slot (`Arc::strong_count == 1`) is always available
+/// to copy into without overwriting a texture still in flight.
+const RING_SLOTS: usize = 5;
 const POOL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 pub struct Capture {
@@ -92,7 +93,7 @@ impl Capture {
     pub fn start(
         gpu: &GpuDevice,
         target: CaptureTarget,
-        tx: mpsc::SyncSender<ID3D11Texture2D>,
+        tx: mpsc::SyncSender<Arc<ID3D11Texture2D>>,
         include_cursor: bool,
         fps: u32,
     ) -> Result<Self, String> {
@@ -182,7 +183,7 @@ impl Capture {
 /// each send copies the held frame into a slot of ours; that also makes
 /// "re-send the last frame" for static content safe.
 struct Ring {
-    slots: Vec<ID3D11Texture2D>,
+    slots: Vec<Arc<ID3D11Texture2D>>,
     width: u32,
     height: u32,
     next: usize,
@@ -207,7 +208,7 @@ impl Ring {
             let mut t: Option<ID3D11Texture2D> = None;
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
                 .map_err(|e| format!("CreateTexture2D (ring {width}x{height}): {e:?}"))?;
-            slots.push(t.ok_or("CreateTexture2D (ring) returned None")?);
+            slots.push(Arc::new(t.ok_or("CreateTexture2D (ring) returned None")?));
         }
         Ok(Self {
             slots,
@@ -215,6 +216,20 @@ impl Ring {
             height,
             next: 0,
         })
+    }
+
+    /// Pick the next ring slot that is not currently referenced by the
+    /// capture→encoder channel or the encoder thread (`strong_count == 1`).
+    fn next_free_slot(&mut self) -> Option<usize> {
+        let len = self.slots.len();
+        for offset in 0..len {
+            let idx = (self.next + offset) % len;
+            if Arc::strong_count(&self.slots[idx]) == 1 {
+                self.next = (idx + 1) % len;
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
@@ -254,14 +269,15 @@ impl Drop for SessionGuard {
     }
 }
 
-/// Copy the held frame's valid region into the next ring slot, rebuilding
-/// the ring first when that region's size changed. Returns the slot.
+/// Copy the held frame's valid region into the next free ring slot, rebuilding
+/// the ring first when that region's size changed. Returns `Ok(None)` if every
+/// slot is still in flight in the encoder pipeline.
 fn copy_into_ring(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     ring: &mut Option<Ring>,
     held: &HeldFrame,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     let fits = matches!(ring.as_ref(), Some(r) if r.width == held.valid_w && r.height == held.valid_h);
     if !fits {
         log::info!(
@@ -274,13 +290,14 @@ fn copy_into_ring(
     let Some(r) = ring.as_mut() else {
         return Err("ring missing".to_string());
     };
-    let slot = r.next % r.slots.len();
-    r.next = r.next.wrapping_add(1);
+    let Some(slot) = r.next_free_slot() else {
+        return Ok(None);
+    };
     let Some(dst) = r.slots.get(slot) else {
         return Err("ring slot out of range".to_string());
     };
     if held.tex_w == held.valid_w && held.tex_h == held.valid_h {
-        unsafe { context.CopyResource(dst, &held.texture) };
+        unsafe { context.CopyResource(&**dst, &held.texture) };
     } else {
         // Content smaller than the surface (the item shrank and the pool
         // hasn't been recreated yet): copy just the valid top-left region.
@@ -293,10 +310,10 @@ fn copy_into_ring(
             back: 1,
         };
         unsafe {
-            context.CopySubresourceRegion(dst, 0, 0, 0, 0, &held.texture, 0, Some(&src_box))
+            context.CopySubresourceRegion(&**dst, 0, 0, 0, 0, &held.texture, 0, Some(&src_box))
         };
     }
-    Ok(slot)
+    Ok(Some(slot))
 }
 
 fn texture_size(tex: &ID3D11Texture2D) -> (u32, u32) {
@@ -310,7 +327,7 @@ fn run_capture_thread(
     d3d11_device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     target: CaptureTarget,
-    tx: mpsc::SyncSender<ID3D11Texture2D>,
+    tx: mpsc::SyncSender<Arc<ID3D11Texture2D>>,
     stop: Arc<AtomicBool>,
     drops: Arc<AtomicU32>,
     include_cursor: bool,
@@ -390,13 +407,17 @@ fn run_capture_thread(
     // (acceptable degradation).
     let _ = guard.session.SetIsBorderRequired(false);
     let _ = guard.session.SetIsCursorCaptureEnabled(include_cursor);
-    // Win11 24H2+: ask the compositor not to produce frames faster than
-    // the target — saves the composition work up front. Best-effort;
-    // the pacer below is what guarantees the rate everywhere else.
-    // TimeSpan is in 100 ns units.
-    let _ = guard.session.SetMinUpdateInterval(TimeSpan {
-        Duration: (10_000_000u64 / fps.clamp(1, 240) as u64) as i64,
-    });
+    // Win11 24H2+: only throttle the compositor for low target frame rates
+    // (<= 30 fps) with 25% slack. Setting MinUpdateInterval to the exact
+    // frame period at 60/120 fps causes beat-frequency halving against
+    // 120/144/165 Hz displays (e.g., 144 Hz drops to 72 fps when asking for
+    // 120 fps). At high fps, let the compositor deliver at native cadence
+    // and let the zero-copy TryGetNextFrame drain pick the newest frame.
+    if fps <= 30 {
+        let _ = guard.session.SetMinUpdateInterval(TimeSpan {
+            Duration: (7_500_000u64 / fps.clamp(1, 30) as u64) as i64,
+        });
+    }
 
     guard
         .session
@@ -431,7 +452,7 @@ fn poll_loop(
     initial_size: SizeInt32,
     hwnd: Option<HWND>,
     source_closed: &AtomicBool,
-    tx: &mpsc::SyncSender<ID3D11Texture2D>,
+    tx: &mpsc::SyncSender<Arc<ID3D11Texture2D>>,
     stop: &AtomicBool,
     drops: &AtomicU32,
     fps: u32,
@@ -474,82 +495,76 @@ fn poll_loop(
             ));
         }
 
-        match pool.TryGetNextFrame() {
-            Ok(frame) => {
-                got_frame = true;
-                let content = frame.ContentSize().unwrap_or(pool_size);
-                if content.Width <= 0 || content.Height <= 0 {
-                    // Nothing to show (e.g. minimizing): keep re-sending
-                    // the last good frame.
-                    let _ = frame.Close();
-                } else {
-                    let texture = match frame_texture(&frame) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            let _ = frame.Close();
-                            return Err(e);
-                        }
-                    };
-                    let (tex_w, tex_h) = texture_size(&texture);
-                    let held = HeldFrame {
-                        frame,
-                        texture,
-                        tex_w,
-                        tex_h,
-                        valid_w: (content.Width as u32).min(tex_w),
-                        valid_h: (content.Height as u32).min(tex_h),
-                    };
-                    if held.valid_w == 0 || held.valid_h == 0 {
-                        drop(held);
+        // Drain all queued pool frames so we always keep the newest frame
+        // and immediately release older buffers back to the compositor.
+        loop {
+            match pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    got_frame = true;
+                    let content = frame.ContentSize().unwrap_or(pool_size);
+                    if content.Width <= 0 || content.Height <= 0 {
+                        // Nothing to show (e.g. minimizing): keep re-sending
+                        // the last good frame.
+                        let _ = frame.Close();
                     } else {
-                        // The source changed size (or changed back):
-                        // this frame's buffer is still the pool's size.
-                        // Resize the pool once the frame has been copied
-                        // (at the next send), so a drag-resize costs one
-                        // Recreate + ring rebuild per sent frame, not per
-                        // composed one.
-                        pending_resize = (content.Width != pool_size.Width
-                            || content.Height != pool_size.Height)
-                            .then_some(content);
-                        // Replacing drops (closes) the older frame.
-                        latest = Some(held);
-                        fresh = true;
+                        let texture = match frame_texture(&frame) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                let _ = frame.Close();
+                                return Err(e);
+                            }
+                        };
+                        let (tex_w, tex_h) = texture_size(&texture);
+                        let held = HeldFrame {
+                            frame,
+                            texture,
+                            tex_w,
+                            tex_h,
+                            valid_w: (content.Width as u32).min(tex_w),
+                            valid_h: (content.Height as u32).min(tex_h),
+                        };
+                        if held.valid_w == 0 || held.valid_h == 0 {
+                            drop(held);
+                        } else {
+                            // The source changed size (or changed back):
+                            // this frame's buffer is still the pool's size.
+                            // Resize the pool once the frame has been copied
+                            // (at the next send), so a drag-resize costs one
+                            // Recreate + ring rebuild per sent frame, not per
+                            // composed one.
+                            pending_resize = (content.Width != pool_size.Width
+                                || content.Height != pool_size.Height)
+                                .then_some(content);
+                            // Replacing drops (closes) the older frame.
+                            latest = Some(held);
+                            fresh = true;
+                        }
                     }
                 }
-            }
-            Err(e) if e.code().is_ok() => {
-                // No new frame. Nap until the deadline when there's
-                // something to send, else a short fixed nap — a zero-
-                // length sleep here spun a core for a source that never
-                // produces (minimized window).
-                let can_send = fresh || last_slot.is_some();
-                let nap = if can_send {
-                    next_due.saturating_duration_since(Instant::now()).min(MAX_NAP)
-                } else {
-                    MAX_NAP
-                };
-                if !nap.is_zero() {
-                    std::thread::sleep(nap);
+                Err(e) if e.code().is_ok() => break,
+                Err(e) => {
+                    // Device lost, item gone, pool closed underneath us.
+                    return Err(format!("TryGetNextFrame: {e:?}"));
                 }
-            }
-            Err(e) => {
-                // Device lost, item gone, pool closed underneath us.
-                return Err(format!("TryGetNextFrame: {e:?}"));
             }
         }
 
         let now = Instant::now();
         if now >= next_due {
             if fresh {
-                if let Some(held) = latest.as_ref() {
-                    last_slot = Some(copy_into_ring(device, context, &mut ring, held)?);
+                if let Some(held) = latest.take() {
+                    match copy_into_ring(device, context, &mut ring, &held)? {
+                        Some(slot) => last_slot = Some(slot),
+                        None => {
+                            drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 fresh = false;
             }
             if let Some(size) = pending_resize.take() {
                 // After the copy: the held frame (old buffer size) has
-                // been consumed; frames handed out before Recreate stay
-                // valid until closed, and we never read it again.
+                // been consumed and dropped; recreate the pool to match.
                 if size.Width != pool_size.Width || size.Height != pool_size.Height {
                     log::info!(
                         "[capture_wgc] content {}x{} → {}x{}; recreating pool",
@@ -583,6 +598,19 @@ fn poll_loop(
                     next_due + frame_interval
                 };
             }
+        }
+
+        // Sleep with high-resolution waitable timer (~0.5 ms granularity)
+        // instead of std::thread::sleep (~15.625 ms on Windows without
+        // timeBeginPeriod(1), which quantized 120 fps into 64 Hz pairs).
+        let can_send = fresh || last_slot.is_some();
+        let nap = if can_send {
+            next_due.saturating_duration_since(Instant::now()).min(MAX_NAP)
+        } else {
+            MAX_NAP
+        };
+        if !nap.is_zero() {
+            super::video_pipeline::short_sleep(nap);
         }
     }
 
