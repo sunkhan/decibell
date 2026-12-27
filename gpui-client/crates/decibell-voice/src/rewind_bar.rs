@@ -170,8 +170,10 @@ impl RewindBar {
     }
 
     fn emit(&self, action: RewindAction, cx: &mut Context<Self>) {
-        if let Some(cb) = &self.on_action {
-            cb(action, cx);
+        if let Some(cb) = self.on_action.clone() {
+            // Defer so `FocusView::handle_rewind_action` can safely update `RewindBar`
+            // after GPUI releases the active mutable borrow on this entity.
+            cx.defer(move |cx| cb(action, cx));
         }
     }
 
