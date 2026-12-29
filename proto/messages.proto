@@ -416,6 +416,8 @@ message Packet {
     // Voice whispers: client updates its in-session whisper target list on the community server.
     // Whisper audio datagrams (WHISPER_AUDIO / WHISPER_AUDIO_SEALED) are relayed strictly to these uids.
     WHISPER_LIST_UPDATE           = 257;  // client→community (in voice)
+    // Channel Frequencies: client switches its active subchannel frequency (0..=9) in voice.
+    VOICE_FREQUENCY_UPDATE        = 258;  // client→community (in voice)
   }
 
   Type type = 1;
@@ -714,6 +716,7 @@ message Packet {
     CommunityClipInfo             clip_gallery_upsert           = 255;
     StreamClipLimitNotify         stream_clip_limit_notify      = 256;
     WhisperListUpdate             whisper_list_update           = 257;
+    VoiceFrequencyUpdate          voice_frequency_update        = 258;
   }
 }
 
@@ -1687,6 +1690,10 @@ message VoiceUserState {
   // Lacks SPEAK in this channel: the relay drops their voice audio.
   bool is_suppressed = 6;
   int64 uid = 7;
+  // Active voice channel frequency (0..=9, default 0). Normal voice and
+  // soundboard audio are relayed only between members on the same frequency;
+  // streams and whispers span all frequencies in the channel.
+  uint32 voice_frequency = 8;
 }
 
 message VoicePresenceUpdate {
@@ -1718,6 +1725,13 @@ message VoiceStateNotify {
 // persist across a target peer leaving and rejoining the voice channel.
 message WhisperListUpdate {
   repeated int64 target_uids = 1;
+}
+
+// Updates the sender's active voice channel frequency (0..=9).
+// Reset automatically when leaving or switching voice channels (with smart
+// default when joining a channel where all existing members share a frequency).
+message VoiceFrequencyUpdate {
+  uint32 frequency = 1;
 }
 
 message VideoStreamInfo {

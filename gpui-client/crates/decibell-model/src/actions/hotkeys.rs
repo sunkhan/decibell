@@ -120,6 +120,8 @@ pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
             o.send(crate::live::OverlayCommand::ToggleVisible, cx);
         }),
         Action::SaveClip => super::clips::trigger_hotkey_clip(cx),
+        Action::FrequencyUp => super::voice::step_voice_frequency(1, cx),
+        Action::FrequencyDown => super::voice::step_voice_frequency(-1, cx),
         _ => {}
     }
 }

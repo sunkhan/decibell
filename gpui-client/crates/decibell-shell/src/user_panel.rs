@@ -314,13 +314,14 @@ impl Render for UserPanel {
         let (me, username) = (auth.uid, auth.username.clone().unwrap_or_default());
         let voice = &model.live.voice;
         let session = voice.session.read(cx);
-        let (connected, call_peer, muted, deafened, muted_speaking, error) = (
+        let (connected, call_peer, muted, deafened, muted_speaking, error, frequency) = (
             session.connected(),
             session.call_peer,
             session.muted,
             session.deafened,
             session.muted_speaking,
             session.error.clone(),
+            session.frequency,
         );
         // The STUDIO badge says what the engine runs, not what the setting asks (audit 2, C-23:
         // a stereo encoder that couldn't be made left the session mono under the badge).
@@ -385,7 +386,111 @@ impl Render for UserPanel {
             let ns_active = self.noise_suppression > 0 && !studio_running;
             let is_call = call_peer.is_some();
 
-            // Row 1: [1] Wi-Fi + channel name | [2] Spatial [3] Mic & Noise [4] Disconnect
+            let freq_arrow = |up: bool, color: gpui::Hsla| {
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let cx_mid = bounds.origin.x + px(w * 0.5);
+                        let left = cx_mid - px(3.2);
+                        let right = cx_mid + px(3.2);
+                        let top = bounds.origin.y + px(h * 0.5 - 1.6);
+                        let bot = bounds.origin.y + px(h * 0.5 + 1.6);
+                        let mut pb = PathBuilder::stroke(px(1.5));
+                        if up {
+                            pb.move_to(point(left, bot));
+                            pb.line_to(point(cx_mid, top));
+                            pb.line_to(point(right, bot));
+                        } else {
+                            pb.move_to(point(left, top));
+                            pb.line_to(point(cx_mid, bot));
+                            pb.line_to(point(right, top));
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, color);
+                        }
+                    },
+                )
+                .w(px(10.))
+                .h(px(7.))
+            };
+
+            let freq_control = (!is_call).then(|| {
+                let freq_color = if frequency > 0 { t.color_accent_bright } else { t.color_text_bright };
+                let arrow_color = t.color_text_secondary;
+                let tip = format!("Channel frequency {frequency} (0–9)");
+                div()
+                    .id("user-panel-frequency")
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.radius_sm)
+                    .px(px(2.))
+                    .bg(if frequency > 0 { t.color_accent.opacity(0.08) } else { gpui::transparent_black() })
+                    .children(crate::probes::probe("user-panel-frequency"))
+                    .child(
+                        div()
+                            .id("user-panel-freq-up")
+                            .relative()
+                            .flex()
+                            .w(px(18.))
+                            .h(px(10.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(t.color_surface_hover))
+                            .map(|this| as_button(this, &ring))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Next frequency"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| actions::voice::step_voice_frequency(1, cx))
+                            .children(crate::probes::probe("user-panel-freq-up"))
+                            .child(freq_arrow(true, arrow_color)),
+                    )
+                    .child(
+                        div()
+                            .id("user-panel-freq-value")
+                            .flex()
+                            .h(px(12.))
+                            .items_center()
+                            .justify_center()
+                            .tooltip(title_tooltip(tip))
+                            .child(
+                                Label::new(SharedString::from(frequency.to_string()))
+                                    .font(FontRole::Meta)
+                                    .size(11.)
+                                    .line_height(11.)
+                                    .weight(700.)
+                                    .color(freq_color)
+                                    .nowrap(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("user-panel-freq-down")
+                            .relative()
+                            .flex()
+                            .w(px(18.))
+                            .h(px(10.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(t.color_surface_hover))
+                            .map(|this| as_button(this, &ring))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Previous frequency"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| actions::voice::step_voice_frequency(-1, cx))
+                            .children(crate::probes::probe("user-panel-freq-down"))
+                            .child(freq_arrow(false, arrow_color)),
+                    )
+            });
+
+            // Row 1: [1] Wi-Fi + channel name + [freq] | [2] Spatial [3] Mic & Noise [4] Disconnect
             let session_row = div()
                 .flex()
                 .items_center()
@@ -453,6 +558,7 @@ impl Render for UserPanel {
                             )
                         }),
                 )
+                .children(freq_control)
                 .child(
                     div()
                         .flex()

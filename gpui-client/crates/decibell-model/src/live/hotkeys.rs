@@ -64,12 +64,14 @@ pub fn ptt_release_delay_ms(s: &AppSettings) -> u32 {
 }
 
 /// The actions, in the Keybinds tab's order, with their labels and whether they are held.
-pub const HOTKEY_ACTIONS: [(Action, &str, bool); 13] = [
+pub const HOTKEY_ACTIONS: [(Action, &str, bool); 15] = [
     (Action::PushToTalk, "Push to talk", true),
     (Action::PushToWhisper, "Push to whisper", true),
     (Action::ToggleMute, "Toggle mute", false),
     (Action::ToggleDeafen, "Toggle deafen", false),
     (Action::PushToMute, "Push to mute", true),
+    (Action::FrequencyUp, "Next frequency", false),
+    (Action::FrequencyDown, "Previous frequency", false),
     (Action::LeaveVoice, "Leave voice / hang up", false),
     (Action::AnswerCall, "Answer call", false),
     (Action::DeclineCall, "Decline call", false),

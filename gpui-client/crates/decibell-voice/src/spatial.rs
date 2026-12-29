@@ -281,6 +281,8 @@ impl SpatialStage {
         let speaking = model.live.voice.speaking.read(cx);
         let settings = model.settings.read(cx).get();
 
+        let my_freq = session.frequency;
+        let mut other_freq: std::collections::HashSet<Uid> = std::collections::HashSet::new();
         let mut raw: Vec<(Uid, SharedString)> = if let Some(peer) = session.call_peer {
             let name = decibell_common::user_name(peer, &SharedString::default(), cx);
             vec![(peer, name)]
@@ -297,6 +299,9 @@ impl SpatialStage {
                 .iter()
                 .filter(|p| p.uid > 0 && p.uid != me)
                 .map(|p| {
+                    if p.state.frequency != my_freq {
+                        other_freq.insert(p.uid);
+                    }
                     let name = decibell_common::user_name(p.uid, &p.name, cx);
                     (p.uid, decibell_common::display_name(server, p.uid, &name, cx))
                 })
@@ -309,7 +314,9 @@ impl SpatialStage {
         let names: HashMap<Uid, SharedString> = raw.into_iter().collect();
         let dragged = self.press.and_then(|p| Some((p.uid, p.pos?)));
         let ignore_studio = settings.spatial_ignore_studio_mode;
-        let drawn = placed_peers(&all_uids, settings, dragged, |uid| ignore_studio && session.is_studio_peer(uid))
+        let drawn = placed_peers(&all_uids, settings, dragged, |uid| {
+            (ignore_studio && session.is_studio_peer(uid)) || other_freq.contains(&uid)
+        })
             .into_iter()
             .map(|(uid, pos)| {
                 let name = names.get(&uid).cloned().unwrap_or_default();

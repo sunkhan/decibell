@@ -906,6 +906,353 @@ pub fn focus_call_stream(owner: Uid, cx: &mut App) {
 // ── "+N more" ────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct OtherFreqPeer {
+    pub uid: Uid,
+    pub name: SharedString,
+    pub frequency: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtherFreqData {
+    pub peers: Vec<OtherFreqPeer>,
+    pub width: f32,
+    pub server: Option<ServerId>,
+    pub channel_name: SharedString,
+}
+
+/// Grayed-out stage tile standing in for peers currently on other frequencies of the same
+/// voice channel: shows stacked profile pictures, count, and active frequencies; clicking
+/// lists them so you can jump straight to any peer's frequency (or whisper/open menus).
+pub struct OtherFreqTile {
+    data: OtherFreqData,
+    uids: HashSet<Uid>,
+    open: bool,
+    bounds: BoundsCell,
+    roster: Option<gpui::Subscription>,
+    dismissed: Option<(Point<Pixels>, std::time::Instant)>,
+    press_closed: bool,
+    _watch: Watch,
+}
+
+impl OtherFreqTile {
+    pub fn new(data: OtherFreqData, cx: &mut Context<Self>) -> Self {
+        let model = Model::global(cx).clone();
+        let mut watch = Watch::new();
+        watch
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &WhisperingChanged| this.uids.contains(&e.uid))
+            .event(&model.live.voice.whisper_list, cx, |this: &mut Self, e: &WhisperTargetChanged| this.uids.contains(&e.uid))
+            .people(cx, |this: &Self, uid| this.uids.contains(&uid))
+            .store_if(&model.live.voice.participants, cx, |this: &mut Self, _, _| this.open);
+        let uids = data.peers.iter().map(|p| p.uid).collect();
+        Self {
+            data,
+            uids,
+            open: false,
+            bounds: BoundsCell::new(),
+            roster: None,
+            dismissed: None,
+            press_closed: false,
+            _watch: watch,
+        }
+    }
+
+    fn want_peers(&self, cx: &mut Context<Self>) {
+        if let Some(server) = self.data.server {
+            for p in &self.data.peers {
+                want_member(server, p.uid, cx);
+            }
+        }
+    }
+
+    pub fn set(&mut self, data: OtherFreqData, cx: &mut Context<Self>) {
+        if data != self.data {
+            let only_width = OtherFreqData { width: self.data.width, ..data.clone() } == self.data;
+            self.uids = data.peers.iter().map(|p| p.uid).collect();
+            self.data = data;
+            if self.open {
+                self.want_peers(cx);
+            }
+            if !only_width {
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.open != open {
+            self.open = open;
+            self.roster = None;
+            if open {
+                self.want_peers(cx);
+                let community = self.data.server.and_then(|server| Model::global(cx).community(server, cx));
+                self.roster = community.map(|community| cx.observe(&community.roster, |_, _, cx| cx.notify()));
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Render for OtherFreqTile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::trace("OtherFreqTile");
+        let d = self.data.clone();
+        let model = Model::global(cx).clone();
+        let speaking = model.live.voice.speaking.read(cx);
+        let any_whispering = d.peers.iter().any(|p| speaking.is_whispering(p.uid));
+        let names: Vec<(Uid, SharedString)> = d
+            .peers
+            .iter()
+            .take(4)
+            .map(|p| (p.uid, user_name(p.uid, &p.name, cx)))
+            .collect();
+        let mut distinct_freqs: Vec<u8> = d.peers.iter().map(|p| p.frequency).collect();
+        distinct_freqs.sort_unstable();
+        distinct_freqs.dedup();
+        let freq_summary = if distinct_freqs.len() == 1 {
+            format!("Frequency {}", distinct_freqs[0])
+        } else {
+            let joined = distinct_freqs.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(" · ");
+            format!("Frequencies {joined}")
+        };
+        let count = d.peers.len();
+        let label = if count == 1 {
+            "1 on another frequency".to_string()
+        } else {
+            format!("{} on other frequencies", decibell_model::regional::Regional::get().group(count as u64))
+        };
+        let bounds = self.bounds.clone();
+        let popover = self.open.then(|| {
+            let b = self.bounds.get();
+            let anchor = point(b.right(), b.top() - px(8.));
+            Popover::new("other-freq-list", anchor)
+                .prefer(Side::Above)
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, window, cx| {
+                    this.dismissed = Some((window.mouse_position(), std::time::Instant::now()));
+                    this.set_open(false, cx)
+                }))
+                .child(other_freq_list(&d, cx))
+        });
+        let theme = cx.theme();
+        let height = crate::layout::tile_height(d.width);
+        let stack = if height < 110. { 26. } else { 32. };
+        let radius = theme.radius_lg;
+        let outline = if self.open {
+            Some(theme.color_accent)
+        } else if any_whispering {
+            Some(theme.color_whisper)
+        } else {
+            None
+        };
+        let avatars = names.into_iter().enumerate().map(|(i, (uid, name))| {
+            div()
+                .rounded(theme.avatar_radius(px(stack)))
+                .shadow(ring(theme.color_bg_secondary, 2.))
+                .when(i > 0, |this| this.ml(px(-9.)))
+                .opacity(0.68)
+                .child(UserAvatar::new(uid, name, stack))
+        });
+        div()
+            .id("other-freq-tile")
+            .group("other-freq-tile")
+            .relative()
+            .children(decibell_shell::probes::probe("other-freq-tile"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .w(px(d.width))
+            .h(px(height))
+            .rounded(radius)
+            .border_1()
+            .border_color(theme.color_border_divider)
+            .bg(theme.color_bg_secondary.opacity(0.76))
+            .opacity(if self.open { 0.96 } else { 0.72 })
+            .hover(|s| s.opacity(0.95).border_color(theme.color_border))
+            .map(|this| tab_stop(this, &[], cx))
+            .cursor_pointer()
+            .tooltip(title_tooltip(SharedString::from(format!("{label} · Click to view or switch"))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press_closed = this.dismissed.take().is_some_and(|(at, when)| {
+                        at == event.position && when.elapsed() < std::time::Duration::from_millis(250)
+                    });
+                }),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let _ = &bounds;
+                if std::mem::take(&mut this.press_closed) {
+                    return;
+                }
+                let open = !this.open;
+                this.set_open(open, cx);
+            }))
+            .child(self.bounds.probe())
+            .child(div().flex().items_center().children(avatars))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_0p5()
+                    .px_3()
+                    .child(
+                        Label::new(SharedString::from(label))
+                            .font(FontRole::Channel)
+                            .size(theme.scaled.text_member)
+                            .weight(500.)
+                            .color(theme.color_text_secondary)
+                            .truncate(),
+                    )
+                    .child(
+                        Label::new(SharedString::from(freq_summary))
+                            .font(FontRole::Meta)
+                            .size(theme.scaled.text_micro)
+                            .color(theme.color_text_muted)
+                            .nowrap(),
+                    ),
+            )
+            .when_some(outline, |this, color| this.child(inset_outline(color, radius)))
+            .children(popover)
+    }
+}
+
+fn other_freq_list(d: &OtherFreqData, cx: &mut Context<OtherFreqTile>) -> impl IntoElement + use<> {
+    let model = Model::global(cx).clone();
+    let theme = cx.theme();
+    let heading = div().px_2().pb_1p5().pt_2().child(
+        Label::new(SharedString::from(format!(
+            "OTHER FREQUENCIES IN {}",
+            d.channel_name.to_uppercase()
+        )))
+        .font(FontRole::Section)
+        .size(theme.scaled.text_section)
+        .weight(500.)
+        .line_height(theme.scaled.text_section)
+        .tracking(theme.palette.tracking_section)
+        .color(theme.color_text_muted),
+    );
+    let speaking = model.live.voice.speaking.read(cx);
+    let whisper_list = model.live.voice.whisper_list.read(cx);
+    let me = model.auth.read(cx).uid;
+    let in_voice_channel = model.live.voice.session.read(cx).channel.is_some();
+    let rows: Vec<AnyElement> = d
+        .peers
+        .iter()
+        .map(|peer| {
+            let uid = peer.uid;
+            let freq = peer.frequency;
+            let username = user_name(uid, &peer.name, cx);
+            let shown = display_name(d.server, uid, &username, cx);
+            let whispering = speaking.is_whispering(uid);
+            let is_whisper_target = in_voice_channel && uid != me && whisper_list.contains(uid);
+            let server = d.server;
+            let accent = theme.color_accent;
+            let accent_bright = theme.color_accent_bright;
+            let border = theme.color_border;
+            let bg_pill = theme.color_bg_lighter;
+            let whisper_col = theme.color_whisper;
+            div()
+                .id(("other-freq-row", uid as u64))
+                .relative()
+                .flex()
+                .h_9()
+                .items_center()
+                .gap_2p5()
+                .rounded(theme.radius_sm)
+                .px_2()
+                .hover(|s| s.bg(theme.color_surface_hover))
+                .cursor_pointer()
+                .tooltip(title_tooltip(SharedString::from(format!("Click to switch to frequency {freq}"))))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_open(false, cx);
+                    actions::voice::set_voice_frequency(freq, cx);
+                }))
+                .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    open_user_menu(uid, e.position, server, cx);
+                })
+                .when(in_voice_channel && uid != me, |this| {
+                    this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                        cx.stop_propagation();
+                        actions::voice::toggle_whisper_target(uid, cx);
+                    })
+                })
+                .when(is_whisper_target, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top_0()
+                            .bottom_0()
+                            .my_auto()
+                            .w(px(3.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(whisper_col),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded(theme.avatar_radius(px(24.)))
+                        .when(whispering, |this| this.shadow(ring(whisper_col, 2.)))
+                        .child(UserAvatar::new(uid, username, 24.)),
+                )
+                .child(
+                    div().min_w_0().flex_1().child(
+                        Label::new(shown)
+                            .font(FontRole::Channel)
+                            .size(theme.scaled.text_member)
+                            .color(theme.color_text_primary)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h(px(18.))
+                        .min_w(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.radius_sm)
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg_pill)
+                        .px(px(5.))
+                        .text_color(accent_bright)
+                        .hover(move |s| s.bg(accent.opacity(0.20)).border_color(accent.opacity(0.55)))
+                        .child(
+                            Label::new(SharedString::from(format!("F{freq}")))
+                                .font(FontRole::Meta)
+                                .size(10.5)
+                                .line_height(10.5)
+                                .weight(700.)
+                                .nowrap(),
+                        ),
+                )
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .w(px(268.))
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.color_border)
+        .bg(theme.color_bg_secondary)
+        .p_1p5()
+        .shadow(theme.shadow_float.clone())
+        .child(heading)
+        .child(div().flex().flex_col().gap_0p5().children(rows))
+}
+
+// ── "+N more" (overflow) ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverflowData {
     pub hidden: Vec<Uid>,
     /// The roster's names of the first three (the stack's letters).

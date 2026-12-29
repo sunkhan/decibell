@@ -94,13 +94,17 @@ struct Shown {
     manageable: Vec<Uid>,
 }
 
-/// Per-member animation tracking in voice channel lists: join entrance and FLIP stream-reorder glide.
+/// Per-member animation tracking in voice channel lists: join entrance, FLIP stream-reorder glide,
+/// and smooth frequency dim/undim transitions.
 #[derive(Clone)]
 struct VoiceMemberAnim {
     join_seq: u64,
     float_seq: u64,
     float_from_y: f32,
     float_glow: bool,
+    freq_seq: u64,
+    freq_from_dim: bool,
+    other_freq: bool,
     index: usize,
     live: bool,
     username: SharedString,
@@ -809,6 +813,7 @@ impl Render for ChannelSidebar {
         let mut rows: Vec<AnyElement> = Vec::new();
         let timer_now = cx.background_executor().now();
         let mut any_voice_timer = false;
+        let my_frequency = voice.session.read(cx).frequency;
 
         let mut voice_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
             let cx = cxr;
@@ -823,7 +828,7 @@ impl Render for ChannelSidebar {
                     .map(|p| {
                         let state = if p.uid == me {
                             let s = voice.session.read(cx);
-                            VoiceUserState { muted: s.muted, deafened: s.deafened, ..p.state }
+                            VoiceUserState { muted: s.muted, deafened: s.deafened, frequency: s.frequency, ..p.state }
                         } else {
                             p.state
                         };
@@ -1015,6 +1020,8 @@ impl Render for ChannelSidebar {
                     speakers.insert(uid);
                 }
                 let live = streams.of_user(uid).is_some_and(|l| l.server == server && l.channel == c.id);
+                let peer_freq = if is_connected && uid == me { my_frequency } else { state.frequency };
+                let other_freq = is_connected && uid != me && peer_freq != my_frequency;
                 let local_mute = gain::locally_muted(&settings, uid);
                 let username = decibell_common::user_name(uid, &fallback, cx);
                 let name = display_name(Some(server), uid, &username, cx);
@@ -1193,13 +1200,61 @@ impl Render for ChannelSidebar {
                     .child(
                         div()
                             .min_w_0()
-                            .text_color(member_ring.unwrap_or(t.color_text_secondary))
-                            .when(member_ring.is_none(), |this| {
+                            .text_color(member_ring.unwrap_or(if other_freq {
+                                t.color_text_muted
+                            } else {
+                                t.color_text_secondary
+                            }))
+                            .when(member_ring.is_none() && !other_freq, |this| {
                                 let primary = t.color_text_primary;
                                 this.group_hover(group.clone(), move |s| s.text_color(primary))
                             })
                             .child(Label::new(name.clone()).font(FontRole::Channel).size(text_member + 0.25).truncate()),
                     )
+                    .when(other_freq, |this| {
+                        let accent = t.color_accent;
+                        let accent_bright = t.color_accent_bright;
+                        let border = t.color_border;
+                        let bg = t.color_bg_light;
+                        let text_sec = t.color_text_secondary;
+                        let tip = format!("Frequency {peer_freq} — click to switch");
+                        this.child(
+                            div()
+                                .id(("voice-member-freq", uid as u64))
+                                .flex()
+                                .flex_none()
+                                .h(px(16.))
+                                .min_w(px(16.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(t.radius_sm)
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg)
+                                .px(px(4.))
+                                .text_color(text_sec)
+                                .hover(move |s| {
+                                    s.bg(accent.opacity(0.20))
+                                        .border_color(accent.opacity(0.55))
+                                        .text_color(accent_bright)
+                                })
+                                .cursor_pointer()
+                                .tooltip(title_tooltip(tip))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    actions::voice::set_voice_frequency(peer_freq, cx);
+                                })
+                                .child(
+                                    Label::new(SharedString::from(peer_freq.to_string()))
+                                        .font(FontRole::Meta)
+                                        .size(10.)
+                                        .line_height(10.)
+                                        .weight(700.)
+                                        .nowrap(),
+                                ),
+                        )
+                    })
                     .child(participant_badges(
                         uid,
                         live,
@@ -1210,6 +1265,12 @@ impl Render for ChannelSidebar {
                     ));
                 let key = (c.id.clone(), uid);
                 let anim = if let Some(prev) = prev_voice_members.get(&key) {
+                    let (freq_seq, freq_from_dim) = if prev.other_freq != other_freq {
+                        join_seq += 1;
+                        (join_seq, prev.other_freq)
+                    } else {
+                        (prev.freq_seq, prev.freq_from_dim)
+                    };
                     if same_members && (prev.index != index || (!prev.live && live)) {
                         // Row pitch = 20px avatar + 7px vertical padding + 2px list gap.
                         const ROW_PITCH: f32 = 29.0;
@@ -1219,6 +1280,9 @@ impl Render for ChannelSidebar {
                             float_seq: join_seq,
                             float_from_y: ((prev.index as f32 - index as f32) * ROW_PITCH).clamp(-290., 290.),
                             float_glow: !prev.live && live,
+                            freq_seq,
+                            freq_from_dim,
+                            other_freq,
                             index,
                             live,
                             username: username.clone(),
@@ -1226,6 +1290,9 @@ impl Render for ChannelSidebar {
                         }
                     } else {
                         VoiceMemberAnim {
+                            freq_seq,
+                            freq_from_dim,
+                            other_freq,
                             index,
                             live,
                             username: username.clone(),
@@ -1240,6 +1307,9 @@ impl Render for ChannelSidebar {
                         float_seq: 0,
                         float_from_y: 0.,
                         float_glow: false,
+                        freq_seq: 0,
+                        freq_from_dim: false,
+                        other_freq,
                         index,
                         live,
                         username: username.clone(),
@@ -1251,6 +1321,9 @@ impl Render for ChannelSidebar {
                         float_seq: 0,
                         float_from_y: 0.,
                         float_glow: false,
+                        freq_seq: 0,
+                        freq_from_dim: false,
+                        other_freq,
                         index,
                         live,
                         username: username.clone(),
@@ -1258,6 +1331,38 @@ impl Render for ChannelSidebar {
                     }
                 };
                 next_voice_members.insert(key, anim.clone());
+                const OTHER_FREQ_OPACITY: f32 = 0.45;
+                let row_with_freq: AnyElement = if anim.freq_seq > 0 && !reduce_motion {
+                    const FREQ_EASE: decibell_ui::motion::CubicBezier =
+                        decibell_ui::motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+                    let from_op = if anim.freq_from_dim { OTHER_FREQ_OPACITY } else { 1.0 };
+                    let to_op = if anim.other_freq { OTHER_FREQ_OPACITY } else { 1.0 };
+                    let tuning_in = anim.freq_from_dim && !anim.other_freq;
+                    let accent = t.color_accent;
+                    let radius = t.radius_sm;
+                    div()
+                        .relative()
+                        .child(row)
+                        .with_animation(
+                            ("voice-member-freq-fade", anim.freq_seq),
+                            Animation::new(Duration::from_millis(240)).with_easing(FREQ_EASE.easing()),
+                            move |el, progress| {
+                                let op = from_op + (to_op - from_op) * progress;
+                                let el = el.opacity(op);
+                                if tuning_in && progress < 0.99 {
+                                    let inv = 1. - progress;
+                                    el.rounded(radius).bg(accent.opacity(0.14 * inv * inv))
+                                } else {
+                                    el
+                                }
+                            },
+                        )
+                        .into_any_element()
+                } else if other_freq {
+                    div().opacity(OTHER_FREQ_OPACITY).child(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                };
                 let item: AnyElement = if anim.float_seq > 0 && !reduce_motion {
                     const FLOAT_EASE: decibell_ui::motion::CubicBezier =
                         decibell_ui::motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
@@ -1267,7 +1372,7 @@ impl Render for ChannelSidebar {
                     let radius = t.radius_sm;
                     div()
                         .relative()
-                        .child(row)
+                        .child(row_with_freq)
                         .with_animation(
                             ("voice-member-float", anim.float_seq),
                             Animation::new(Duration::from_millis(340)).with_easing(FLOAT_EASE.easing()),
@@ -1289,7 +1394,7 @@ impl Render for ChannelSidebar {
                     let radius = t.radius_sm;
                     div()
                         .relative()
-                        .child(row)
+                        .child(row_with_freq)
                         .with_animation(
                             ("voice-member-join", anim.join_seq),
                             Animation::new(Duration::from_millis(300)).with_easing(JOIN_EASE.easing()),
@@ -1309,7 +1414,7 @@ impl Render for ChannelSidebar {
                         )
                         .into_any_element()
                 } else {
-                    row.into_any_element()
+                    row_with_freq
                 };
                 items.push(item);
             }

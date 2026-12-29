@@ -107,6 +107,9 @@ pub struct ClipSpeakerInfo {
     pub opted_out: bool,
     /// Speaking segments relative to clip start (`0..=duration_ms`).
     pub spans: Vec<SpeechSpan>,
+    /// Channel frequencies (`0..=9`) this speaker spoke on during the clip (sorted, unique).
+    #[serde(default)]
+    pub frequencies: Vec<u8>,
 }
 
 /// Metadata for a saved clip (sent to UI in `CoreEvent::ClipSaved` and queried by the Trimmer).
@@ -131,6 +134,9 @@ pub struct SavedClipInfo {
     /// Keyframe timestamps in ms relative to clip start (for Trimmer visual indicators).
     pub keyframe_ms: Vec<u64>,
     pub speakers: Vec<ClipSpeakerInfo>,
+    /// All distinct voice channel frequencies (`0..=9`) present across speakers in this clip.
+    #[serde(default)]
+    pub frequencies: Vec<u8>,
     /// Participants who drew annotations visible during this clip (for per-user toggles).
     #[serde(default)]
     pub annotators: Vec<ClipAnnotatorInfo>,
@@ -161,6 +167,9 @@ pub struct ExportEditedClipRequest {
     pub include_voice: bool,
     /// Speaker UIDs explicitly muted in the Trimmer.
     pub muted_speaker_uids: Vec<i64>,
+    /// Channel frequencies (`0..=9`) explicitly excluded in the Trimmer (server clips).
+    #[serde(default)]
+    pub excluded_frequencies: Vec<u8>,
     /// When `true` and visible annotations exist in `[start_ms, end_ms]`, burns active
     /// stream annotations into the exported MP4 video frames.
     #[serde(default)]
@@ -216,6 +225,8 @@ struct BufferedOpusPacket {
     /// insertion sort distinguish post-silence reordered bursts (`[seq+2, seq, seq+1]`)
     /// from late pre-silence tail frames swapping across a silence boundary.
     break_after_seq: Option<u16>,
+    /// Voice channel frequency (`0..=9`) this packet was spoken on (0 for stream audio / default).
+    frequency: u8,
     opus: Vec<u8>,
 }
 
@@ -346,6 +357,7 @@ impl StreamBuffer {
             stereo: true,
             talkspurt_break: false,
             break_after_seq: None,
+            frequency: 0,
             opus: opus.to_vec(),
         });
         let cutoff = self
@@ -1012,6 +1024,7 @@ impl ClipRecorder {
             stereo,
             talkspurt_break,
             break_after_seq: None,
+            frequency: 0,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -1128,6 +1141,7 @@ impl ClipRecorder {
             stereo,
             talkspurt_break,
             break_after_seq,
+            frequency: 0,
             opus: opus.to_vec(),
         });
         while peer.packets.front().is_some_and(|p| p.pts_us < cutoff) {
@@ -1254,6 +1268,7 @@ impl ClipRecorder {
             include_voice_default: snapshot.settings.include_voice,
             export_tracks: snapshot.settings.export_tracks,
             keyframe_ms: snapshot.keyframe_ms,
+            frequencies: collect_all_speaker_frequencies(&snapshot.speakers),
             speakers: snapshot.speakers,
             annotators: snapshot.annotators,
         };
@@ -1334,15 +1349,20 @@ impl ClipRecorder {
                     stereo: p.stereo,
                     talkspurt_break: p.talkspurt_break,
                     break_after_seq: p.break_after_seq,
+                    frequency: p.frequency,
                     opus: p.opus.clone(),
                 })
                 .collect()
         };
 
         let trimmed_stream = slice_audio(&stream_audio);
+        let excluded_freqs: HashSet<u8> = req.excluded_frequencies.iter().copied().collect();
         let mut trimmed_voice: BTreeMap<i64, Vec<BufferedOpusPacket>> = BTreeMap::new();
         for (uid, pkts) in &voice_by_uid {
-            let s = slice_audio(pkts);
+            let mut s = slice_audio(pkts);
+            if !excluded_freqs.is_empty() {
+                s.retain(|p| !excluded_freqs.contains(&p.frequency));
+            }
             if !s.is_empty() {
                 trimmed_voice.insert(*uid, s);
             }
@@ -1480,9 +1500,11 @@ impl ClipRecorder {
                         new_speakers.push(sp);
                     } else if let Some(pkts) = recent.voice_by_uid.get(&sp.uid) {
                         sp.spans = compute_speech_spans(pkts, out_dur_ms);
+                        sp.frequencies = collect_packet_frequencies(pkts);
                         new_speakers.push(sp);
                     }
                 }
+                recent.info.frequencies = collect_all_speaker_frequencies(&new_speakers);
                 recent.info.speakers = new_speakers;
                 Some(recent.info.clone())
             } else {
@@ -1517,8 +1539,9 @@ impl ClipRecorder {
         include_stream_audio: bool,
         include_voice: bool,
         muted_speaker_uids: &[i64],
+        excluded_frequencies: &[u8],
     ) -> Result<PathBuf, String> {
-        let (duration_us, stream_audio, voice_by_uid) = {
+        let (duration_us, stream_audio, mut voice_by_uid) = {
             let recent_list = self.recent_clips.lock().unwrap_or_else(|e| e.into_inner());
             let recent = recent_list
                 .iter()
@@ -1530,6 +1553,13 @@ impl ClipRecorder {
                 recent.voice_by_uid.clone(),
             )
         };
+        if !excluded_frequencies.is_empty() {
+            let excluded: HashSet<u8> = excluded_frequencies.iter().copied().collect();
+            for pkts in voice_by_uid.values_mut() {
+                pkts.retain(|p| !excluded.contains(&p.frequency));
+            }
+            voice_by_uid.retain(|_, pkts| !pkts.is_empty());
+        }
         let muted: HashSet<i64> = muted_speaker_uids.iter().copied().collect();
         let empty_voice = BTreeMap::new();
         let f32_mix = mix_timeline_f32(
@@ -1709,14 +1739,20 @@ impl ClipRecorder {
                             stereo: true,
                             talkspurt_break: false,
                             break_after_seq: None,
+                            frequency: 0,
                             opus,
                         });
                     }
                 }
-                PACKET_TYPE_AUDIO_SEALED | PACKET_TYPE_AUDIO => {
+                PACKET_TYPE_AUDIO_SEALED | PACKET_TYPE_AUDIO | 33..=41 => {
                     if sender_uid <= 0 || opted_out_uids.contains(&sender_uid) {
                         continue;
                     }
+                    let frequency: u8 = if (33..=41).contains(&pkt_type) {
+                        pkt_type - 32
+                    } else {
+                        0
+                    };
                     let Some(pkt) = UdpAudioPacket::from_bytes(&raw) else { continue };
                     let sender_str = pkt.sender_id_str();
                     let payload = pkt.payload_data();
@@ -1757,6 +1793,7 @@ impl ClipRecorder {
                         stereo: flags & FLAG_STEREO != 0,
                         talkspurt_break: break_seq.is_some(),
                         break_after_seq: break_seq,
+                        frequency,
                         opus: opus_data.to_vec(),
                     });
                 }
@@ -1861,6 +1898,7 @@ impl ClipRecorder {
                 is_self: *uid == meta.own_uid,
                 opted_out: false,
                 spans: compute_speech_spans(pkts, duration_ms),
+                frequencies: collect_packet_frequencies(pkts),
             });
         }
         for uid in &opted_out_uids {
@@ -1869,6 +1907,7 @@ impl ClipRecorder {
                 is_self: *uid == meta.own_uid,
                 opted_out: true,
                 spans: Vec::new(),
+                frequencies: Vec::new(),
             });
         }
 
@@ -1937,6 +1976,7 @@ impl ClipRecorder {
             include_voice_default: settings.include_voice,
             export_tracks: settings.export_tracks,
             keyframe_ms,
+            frequencies: collect_all_speaker_frequencies(&speakers),
             speakers,
             annotators,
         };
@@ -2028,6 +2068,7 @@ impl ClipRecorder {
                 stereo: true,
                 talkspurt_break: p.talkspurt_break,
                 break_after_seq: p.break_after_seq,
+                frequency: 0,
                 opus: p.opus.clone(),
             })
             .collect();
@@ -2063,6 +2104,7 @@ impl ClipRecorder {
                         is_self: peer.is_self,
                         opted_out: true,
                         spans: Vec::new(),
+                        frequencies: Vec::new(),
                     });
                 }
                 continue;
@@ -2077,6 +2119,7 @@ impl ClipRecorder {
                     stereo: p.stereo,
                     talkspurt_break: p.talkspurt_break,
                     break_after_seq: p.break_after_seq,
+                    frequency: p.frequency,
                     opus: p.opus.clone(),
                 })
                 .collect();
@@ -2089,6 +2132,7 @@ impl ClipRecorder {
                 is_self: peer.is_self,
                 opted_out: false,
                 spans,
+                frequencies: collect_packet_frequencies(&pkts),
             });
             voice_by_uid.insert(uid, pkts);
         }
@@ -2458,6 +2502,28 @@ fn accumulate_opus_stream(
         prev_pts_us = Some(pkt.pts_us);
         prev_stereo = Some(pkt.stereo);
     }
+}
+
+fn collect_packet_frequencies(packets: &[BufferedOpusPacket]) -> Vec<u8> {
+    let mut mask = 0u16;
+    for p in packets {
+        if p.frequency <= 9 {
+            mask |= 1u16 << p.frequency;
+        }
+    }
+    (0u8..=9).filter(|&f| (mask & (1u16 << f)) != 0).collect()
+}
+
+fn collect_all_speaker_frequencies(speakers: &[ClipSpeakerInfo]) -> Vec<u8> {
+    let mut mask = 0u16;
+    for sp in speakers {
+        for &f in &sp.frequencies {
+            if f <= 9 {
+                mask |= 1u16 << f;
+            }
+        }
+    }
+    (0u8..=9).filter(|&f| (mask & (1u16 << f)) != 0).collect()
 }
 
 fn padded_audio_frames(duration_us: u64) -> usize {
@@ -2913,6 +2979,7 @@ mod tests {
                     stereo: false,
                     talkspurt_break: false,
                     break_after_seq: None,
+                    frequency: 0,
                     opus: pkt.to_vec(),
                 });
                 peer.packets.push_back(BufferedOpusPacket {
@@ -2921,6 +2988,7 @@ mod tests {
                     stereo: false,
                     talkspurt_break: false,
                     break_after_seq: None,
+                    frequency: 0,
                     opus: pkt.to_vec(),
                 });
             }
@@ -2952,6 +3020,7 @@ mod tests {
                 include_stream_audio: false,
                 include_voice: true,
                 muted_speaker_uids: vec![20],
+                excluded_frequencies: vec![],
                 include_annotations: false,
                 hidden_annotator_uids: vec![],
                 export_tracks: ClipExportTracks::Triple,
@@ -2973,6 +3042,7 @@ mod tests {
                 include_stream_audio: false,
                 include_voice: true,
                 muted_speaker_uids: vec![],
+                excluded_frequencies: vec![],
                 include_annotations: false,
                 hidden_annotator_uids: vec![],
                 export_tracks: ClipExportTracks::Single,
@@ -3026,11 +3096,11 @@ mod tests {
         // followed by out-of-order seq 13 arriving before seq 12, then a 300 ms silence pause
         // before seq 14 at pts_us = 480_000.
         let packets = vec![
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, talkspurt_break: false, break_after_seq: None, opus: pkt.clone() },
-            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, talkspurt_break: true, break_after_seq: None, opus: pkt },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(10), stereo: false, talkspurt_break: false, break_after_seq: None, frequency: 0, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 100_000, seq: Some(11), stereo: false, talkspurt_break: false, break_after_seq: None, frequency: 0, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 145_000, seq: Some(13), stereo: false, talkspurt_break: false, break_after_seq: None, frequency: 0, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 140_000, seq: Some(12), stereo: false, talkspurt_break: false, break_after_seq: None, frequency: 0, opus: pkt.clone() },
+            BufferedOpusPacket { pts_us: 480_000, seq: Some(14), stereo: false, talkspurt_break: true, break_after_seq: None, frequency: 0, opus: pkt },
         ];
         let total_frames = 48_000; // 1.0 s
         let mut out = vec![0.0f32; total_frames * 2];

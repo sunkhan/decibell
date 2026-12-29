@@ -378,6 +378,10 @@ def build_velvet_rhodes() -> list[tuple[str, float, float | None, np.ndarray]]:
             (0.000, synth_soft_switch(bright=False, pitch_hz=560.0, duration=0.042, seed=59) * 0.65),
             (0.000, synth_rhodes(note("E5"), 0.075, tau_ms=18, bark=0.14, tine=0.28, seed=60) * 0.50),
         ]), 0.06, 18)),
+        ("frequency_switch", -22.0, None, wet(place([
+            (0.000, synth_soft_switch(bright=True, pitch_hz=740.0, duration=0.036, seed=66) * 0.60),
+            (0.004, synth_rhodes(note("D5"), 0.072, tau_ms=19, bark=0.18, tine=0.38, seed=67) * 0.52),
+        ]), 0.07, 20)),
 
         # Streams
         ("stream_start", -16.0, None, wet(place([

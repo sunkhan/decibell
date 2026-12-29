@@ -125,6 +125,32 @@ pub fn enter_channel(model: &Model, key: VoiceKey, optimistic: bool, suppressed:
         (s.connected(), s.muted, s.deafened)
     };
     let changed = from.as_ref() != Some(&key);
+    // Smart join default (mirrors community server): if existing members in `key` are all
+    // on the same frequency, predict that frequency optimistically; otherwise default to 0.
+    let join_frequency = if changed {
+        voice
+            .rosters
+            .read(cx)
+            .channel(&key)
+            .map(|ch| {
+                let mut common: Option<u8> = None;
+                for &uid in &ch.roster {
+                    if uid == me {
+                        continue;
+                    }
+                    let f = ch.state(uid).frequency;
+                    match common {
+                        None => common = Some(f),
+                        Some(prev) if prev != f => return 0,
+                        _ => {}
+                    }
+                }
+                common.unwrap_or(0)
+            })
+            .unwrap_or(0)
+    } else {
+        voice.session.read(cx).frequency
+    };
     if optimistic && changed && me > 0 {
         // A moderator's mute / deafen is the member's: it follows us.
         let was = from.as_ref().and_then(|f| voice.rosters.read(cx).channel(f).and_then(|c| c.states.get(&me).copied()));
@@ -134,12 +160,13 @@ pub fn enter_channel(model: &Model, key: VoiceKey, optimistic: bool, suppressed:
             server_muted: was.is_some_and(|w| w.server_muted),
             server_deafened: was.is_some_and(|w| w.server_deafened),
             suppressed,
+            frequency: join_frequency,
         };
         let now = cx.background_executor().now();
         voice.rosters.update(cx, |r, cx| r.queue_switch(from.as_ref(), &key, me, self_state, now, cx));
     }
     voice.session.update(cx, |s, cx| {
-        s.enter(&key, cx);
+        s.enter(&key, join_frequency, cx);
         // The join / leave and stream sounds compare against the new channel from here.
         s.prev_participants = None;
         s.prev_stream_owners = None;
@@ -1039,6 +1066,41 @@ pub fn clear_whisper_targets(cx: &mut App) {
         api::voice::set_whisper_targets(api::voice::SetWhisperTargetsArgs { target_uids: Vec::new() }),
         cx,
     );
+}
+
+/// Switch our active voice channel frequency (`0..=9`). Only applies while connected to
+/// a community voice channel (no-op in DM calls or out of voice).
+pub fn set_voice_frequency(frequency: u8, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let freq = frequency.min(9);
+    let session = model.live.voice.session.read(cx);
+    if session.connected().is_none() || session.call_peer.is_some() {
+        return;
+    }
+    if session.frequency == freq {
+        return;
+    }
+    let now = cx.background_executor().now();
+    model.live.voice.session.update(cx, |s, cx| {
+        s.set_frequency_optimistic(freq, now, cx);
+    });
+    play(&model, Sound::FrequencySwitch, cx);
+    fire(
+        "set_voice_frequency",
+        api::voice::set_voice_frequency(api::voice::SetVoiceFrequencyArgs { frequency: freq }),
+        cx,
+    );
+}
+
+/// Step our active voice channel frequency up (`+1`) or down (`-1`), wrapping `9 -> 0` and `0 -> 9`.
+pub fn step_voice_frequency(delta: i8, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let session = model.live.voice.session.read(cx);
+    if session.connected().is_none() || session.call_peer.is_some() {
+        return;
+    }
+    let next = (session.frequency as i16 + delta as i16).rem_euclid(10) as u8;
+    set_voice_frequency(next, cx);
 }
 
 // ── Audio settings (Settings → Audio) ───────────────────────────────────────

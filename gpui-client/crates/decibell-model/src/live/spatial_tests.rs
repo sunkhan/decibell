@@ -121,7 +121,7 @@ fn a_studio_sender_is_reported_and_forgotten(cx: &mut TestAppContext) {
     assert!(studio_senders(&model, &[0, 2, 5], cx).is_empty());
 
     deliver(&model, cx, [studio(1, 5, true)]);
-    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.enter(&key("lounge"), cx)));
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.enter(&key("lounge"), 0, cx)));
     assert_eq!(studio_senders(&model, &[5], cx), vec![5], "the same channel entered again");
 
     cx.update(|cx| crate::actions::voice::disconnect(&model, cx));

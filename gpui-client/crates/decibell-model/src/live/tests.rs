@@ -138,6 +138,7 @@ fn presence(channel: &str, uids: &[Uid]) -> CoreEvent {
                 is_server_muted: false,
                 is_server_deafened: false,
                 is_suppressed: false,
+                voice_frequency: 0,
             })
             .collect(),
         user_capabilities: vec![],
@@ -1024,6 +1025,53 @@ fn hotkey_actions_route(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fake.sent.borrow().last().unwrap(), &("REJECT", "c1".into(), 9));
     assert_eq!(status(&model, cx), CallStatus::Idle);
+}
+
+#[gpui::test]
+fn channel_frequency_smart_join_and_wrapping_hotkeys(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    let cues = cues(&model, cx);
+    let presence_freqs = |channel: &str, members: &[(Uid, u8)]| {
+        CoreEvent::VoicePresenceUpdated(VoicePresenceUpdatedPayload {
+            server_id: "1".into(),
+            channel_id: channel.into(),
+            participants: members.iter().map(|(u, _)| format!("u{u}")).collect(),
+            participant_uids: members.iter().map(|(u, _)| *u).collect(),
+            user_states: members
+                .iter()
+                .map(|(u, f)| VoiceUserStatePayload {
+                    username: format!("u{u}"),
+                    uid: *u,
+                    is_muted: false,
+                    is_deafened: false,
+                    is_server_muted: false,
+                    is_server_deafened: false,
+                    is_suppressed: false,
+                    voice_frequency: *f,
+                })
+                .collect(),
+            user_capabilities: vec![],
+            active_duration_ms: None,
+        })
+    };
+
+    // Smart join default: all existing peers on frequency 4 -> join on 4.
+    deliver(&model, cx, [presence_freqs("lounge", &[(20, 4), (21, 4)])]);
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, (ServerId::from_wire("1"), ChannelId::from("lounge")), true, false, cx));
+    assert_eq!(cx.read(|cx| model.live.voice.session.read(cx).frequency), 4);
+
+    // Mixed frequencies -> join on 0.
+    deliver(&model, cx, [presence_freqs("squad", &[(30, 2), (31, 5)])]);
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, (ServerId::from_wire("1"), ChannelId::from("squad")), true, false, cx));
+    assert_eq!(cx.read(|cx| model.live.voice.session.read(cx).frequency), 0);
+
+    // Hotkeys wrap 0 -> 9 and 9 -> 0, and play the frequency switch cue.
+    let hk = |action, pressed| CoreEvent::HotkeyAction(HotkeyActionPayload { action, pressed });
+    deliver(&model, cx, [hk(Action::FrequencyDown, true)]);
+    assert_eq!(cx.read(|cx| model.live.voice.session.read(cx).frequency), 9);
+    deliver(&model, cx, [hk(Action::FrequencyUp, true)]);
+    assert_eq!(cx.read(|cx| model.live.voice.session.read(cx).frequency), 0);
+    assert_eq!(*cues.borrow(), vec![Cue::Play(Sound::FrequencySwitch), Cue::Play(Sound::FrequencySwitch)]);
 }
 
 #[gpui::test]

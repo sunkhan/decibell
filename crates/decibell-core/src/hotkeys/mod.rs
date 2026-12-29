@@ -49,6 +49,8 @@ pub enum Action {
     HoldOverlayInteract,
     ToggleOverlayVisible,
     SaveClip,
+    FrequencyUp,
+    FrequencyDown,
 }
 
 impl Action {
@@ -83,6 +85,8 @@ impl Action {
             Action::HoldOverlayInteract => "Hold to interact with overlay",
             Action::ToggleOverlayVisible => "Toggle overlay visibility",
             Action::SaveClip => "Save clip",
+            Action::FrequencyUp => "Next frequency",
+            Action::FrequencyDown => "Previous frequency",
         }
     }
 }
@@ -531,6 +535,9 @@ mod tests {
             Action::ToggleOverlayLock,
             Action::HoldOverlayInteract,
             Action::ToggleOverlayVisible,
+            Action::SaveClip,
+            Action::FrequencyUp,
+            Action::FrequencyDown,
         ] {
             let name = serde_json::to_value(a).unwrap();
             assert_eq!(Action::parse(name.as_str().unwrap()), Some(a));

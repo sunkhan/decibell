@@ -391,6 +391,48 @@ pub async fn set_whisper_targets(args: SetWhisperTargetsArgs) -> Result<(), Core
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetVoiceFrequencyArgs {
+    pub frequency: u8,
+}
+
+/// Switch the local user's active voice channel frequency (0..=9) on the
+/// connected community server without touching the MLS group or audio pipeline.
+pub async fn set_voice_frequency(args: SetVoiceFrequencyArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let freq = args.frequency.min(9);
+        let state_arc = state::shared();
+        let send_pair = {
+            let s = state_arc.lock().await;
+            let in_community_voice =
+                s.connected_voice_server.is_some() && s.connected_voice_channel.is_some();
+            if !in_community_voice {
+                None
+            } else {
+                s.connected_voice_server
+                    .as_ref()
+                    .and_then(|sid| s.communities.get(sid))
+                    .and_then(|c| c.connection_write_tx())
+                    .map(|tx| {
+                        let data = build_packet(
+                            packet::Type::VoiceFrequencyUpdate,
+                            packet::Payload::VoiceFrequencyUpdate(VoiceFrequencyUpdate {
+                                frequency: freq as u32,
+                            }),
+                            None,
+                        );
+                        (tx, data)
+                    })
+            }
+        };
+        if let Some((tx, data)) = send_pair {
+            let _ = send_raw(&tx, data).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct SetVoiceMuteArgs {
     pub muted: bool,
 }

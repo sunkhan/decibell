@@ -80,6 +80,11 @@ pub struct VoiceSession {
     pub e2ee: Option<VoiceE2ee>,
     pub muted: bool,
     pub deafened: bool,
+    /// Our active voice channel frequency (`0..=9`, default `0`).
+    pub frequency: u8,
+    /// Pending optimistic frequency switch `(target, expiry)` so an in-flight older
+    /// presence broadcast doesn't briefly bounce the UI back before the server echoes.
+    pending_frequency: Option<(u8, std::time::Instant)>,
     /// Local speech detected while muted (drives the "You're muted" speech bubble).
     pub muted_speaking: bool,
     /// The engine runs Music / Studio Mode (`voice_studio_mode`): what the user panel's STUDIO
@@ -332,16 +337,49 @@ impl VoiceSession {
         }
     }
 
+    /// Optimistically switch our local frequency (`0..=9`) while the server echo is in flight.
+    pub(crate) fn set_frequency_optimistic(&mut self, freq: u8, now: std::time::Instant, cx: &mut Context<Self>) -> bool {
+        let freq = freq.min(9);
+        if self.frequency == freq && self.pending_frequency.is_none() {
+            return false;
+        }
+        self.frequency = freq;
+        self.pending_frequency = Some((freq, now + std::time::Duration::from_secs(3)));
+        cx.notify();
+        true
+    }
+
+    /// Reconcile our local frequency with the server's authoritative `VoiceUserState`.
+    pub(crate) fn sync_server_frequency(&mut self, server_freq: u8, now: std::time::Instant, cx: &mut Context<Self>) {
+        let server_freq = server_freq.min(9);
+        if let Some((want, until)) = self.pending_frequency {
+            if server_freq == want || now >= until {
+                self.pending_frequency = None;
+                if self.frequency != server_freq {
+                    self.frequency = server_freq;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.frequency != server_freq {
+            self.frequency = server_freq;
+            cx.notify();
+        }
+    }
+
     /// Make `key` the connected channel (a join, a switch, a moderator's move). A real
     /// change drops the old channel's MLS state. Who sends in Studio Mode stays: it is the
     /// engine's, and a moderator's move keeps the engine (a join's new engine replaces it when
     /// it starts: `voice_engine_state`; F1).
-    pub(crate) fn enter(&mut self, key: &VoiceKey, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn enter(&mut self, key: &VoiceKey, join_frequency: u8, cx: &mut Context<Self>) -> bool {
         let changed = self.connected().as_ref() != Some(key);
         self.server = Some(key.0);
         self.channel = Some(key.1.clone());
         if changed {
             self.e2ee = None;
+            self.frequency = join_frequency.min(9);
+            self.pending_frequency = None;
             self.spatial.forget();
         }
         cx.notify();
@@ -355,6 +393,8 @@ impl VoiceSession {
         self.channel = None;
         self.call_peer = Some(peer);
         self.e2ee = None;
+        self.frequency = 0;
+        self.pending_frequency = None;
         self.spatial.forget();
         self.prev_participants = None;
         self.prev_stream_owners = None;
@@ -368,6 +408,8 @@ impl VoiceSession {
         self.channel = None;
         self.call_peer = None;
         self.e2ee = None;
+        self.frequency = 0;
+        self.pending_frequency = None;
         self.muted_speaking = false;
         self.studio_active = false;
         self.studio.leave();

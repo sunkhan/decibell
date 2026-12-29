@@ -48,6 +48,9 @@ pub struct VoiceUserState {
     pub server_deafened: bool,
     /// No SPEAK in this channel: the relay drops their voice (the "No speak" badge).
     pub suppressed: bool,
+    /// Active voice channel frequency (`0..=9`, default `0`).
+    #[serde(default)]
+    pub frequency: u8,
 }
 
 impl From<&VoiceUserStatePayload> for VoiceUserState {
@@ -58,6 +61,7 @@ impl From<&VoiceUserStatePayload> for VoiceUserState {
             server_muted: s.is_server_muted,
             server_deafened: s.is_server_deafened,
             suppressed: s.is_suppressed,
+            frequency: s.voice_frequency.min(9),
         }
     }
 }
@@ -454,6 +458,7 @@ mod tests {
             is_server_muted: false,
             is_server_deafened: false,
             is_suppressed: false,
+            voice_frequency: 0,
         }
     }
 

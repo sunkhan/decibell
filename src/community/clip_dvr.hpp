@@ -131,6 +131,9 @@ class ClipDvrManager {
 public:
     static constexpr const char kMagic[8] = {'D', 'C', 'D', 'V', 'R', '1', '\0', '\0'};
     static constexpr uint8_t kPktTypeAnnotationSealed = 22; // 0x16: MLS-sealed STREAM_ANNOTATION record
+    // Voice DVR records on frequency 1..=9 encode pkt_type as (kPktTypeAudioSealedFreqBase + freq)
+    // (33..=41), while frequency 0 keeps standard AUDIO_SEALED (7) for zero-overhead back-compat.
+    static constexpr uint8_t kPktTypeAudioSealedFreqBase = 32;
     static constexpr size_t kMaxQueueItems = 16384;
     static constexpr size_t kMaxQueueBytes = 24 * 1024 * 1024;
     static constexpr size_t kMaxDatagramBytes = 1400;

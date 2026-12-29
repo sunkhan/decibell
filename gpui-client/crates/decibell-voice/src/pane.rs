@@ -41,7 +41,10 @@ use crate::layout::{self, Mode, Stage, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
 use crate::scrim::black;
 use crate::state::VoiceUi;
-use crate::tiles::{HiddenStreamData, PersonData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
+use crate::tiles::{
+    HiddenStreamData, OtherFreqData, OtherFreqPeer, OtherFreqTile, PersonData, StreamData, StreamOverflowData,
+    StreamOverflowTile, StreamTile,
+};
 use crate::volume::VolumeControl;
 
 /// Padding of the stage's scroll box (`p-6`): the measured content box is inside it.
@@ -89,6 +92,7 @@ struct LeavingTile {
 struct Shown {
     stage: Stage,
     people: Vec<Uid>,
+    has_other_freq: bool,
     streams: Vec<Uid>,
     hidden_streams: Vec<Uid>,
     channel_name: SharedString,
@@ -122,6 +126,7 @@ pub struct VoicePane {
     size: (f32, f32),
     shown: Shown,
     people: People,
+    other_freq_tile: Option<Entity<OtherFreqTile>>,
     stream_tiles: HashMap<Uid, Entity<StreamTile>>,
     stream_overflow: Option<Entity<StreamOverflowTile>>,
     stats: Entity<HeaderStats>,
@@ -218,6 +223,7 @@ impl VoicePane {
             shown: Shown {
                 stage: layout::stage(0, 0, 0., 0.),
                 people: Vec::new(),
+                has_other_freq: false,
                 streams: Vec::new(),
                 hidden_streams: Vec::new(),
                 channel_name: "Voice".into(),
@@ -231,6 +237,7 @@ impl VoicePane {
                 connected: false,
             },
             people: People::new(),
+            other_freq_tile: None,
             stream_tiles: HashMap::new(),
             stream_overflow: None,
             stats,
@@ -268,12 +275,27 @@ impl VoicePane {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
         let me = model.auth.read(cx).uid;
-        let (connected, self_muted, self_deafened, e2ee) = {
+        let (connected, self_muted, self_deafened, e2ee, my_frequency) = {
             let s = voice.session.read(cx);
-            (s.connected(), s.muted, s.deafened, s.e2ee.clone())
+            (s.connected(), s.muted, s.deafened, s.e2ee.clone(), s.frequency)
         };
         self.follow_channels(connected.as_ref().map(|k| k.0), cx);
-        let participants: Vec<Participant> = voice.participants.read(cx).list().to_vec();
+        let all_participants: Vec<Participant> = voice.participants.read(cx).list().to_vec();
+        let mut participants: Vec<Participant> = Vec::with_capacity(all_participants.len());
+        let mut other_freq_peers: Vec<OtherFreqPeer> = Vec::new();
+        for p in &all_participants {
+            if p.uid == me || p.state.frequency == my_frequency {
+                participants.push(p.clone());
+            } else {
+                other_freq_peers.push(OtherFreqPeer {
+                    uid: p.uid,
+                    name: p.name.clone(),
+                    frequency: p.state.frequency,
+                });
+            }
+        }
+        other_freq_peers.sort_by_key(|p| (p.frequency, p.uid));
+        let has_other_freq = !other_freq_peers.is_empty();
         let streams: Vec<StreamInfo> = voice.streams.read(cx).session(connected.as_ref(), false);
         let watching = voice.watching.read(cx).clone();
         let decode = voice.codecs.read(cx).decode.clone();
@@ -299,7 +321,7 @@ impl VoicePane {
             None => ("Voice".into(), "the server".into(), false, false),
         };
         let (w, h) = self.size;
-        let n = participants.len();
+        let n = participants.len() + usize::from(has_other_freq);
         let stage = layout::stage(n, streams.len(), w, h);
         let tile_w = match stage.mode {
             Mode::Alone { tile_w } => tile_w,
@@ -320,7 +342,7 @@ impl VoicePane {
         if !same_channel || focused.is_some() || cx.reduce_motion() {
             self.leaving_tiles.clear();
         } else {
-            let current_uids: HashSet<Uid> = participants.iter().map(|p| p.uid).collect();
+            let current_uids: HashSet<Uid> = all_participants.iter().map(|p| p.uid).collect();
             self.leaving_tiles.retain(|t| !current_uids.contains(&t.uid));
             if self.shown.focused.is_none() {
                 let now = Instant::now();
@@ -344,7 +366,26 @@ impl VoicePane {
         }
         self.connected_channel = connected.clone();
 
-        let placed = self.people.place(stage.slots, pinned, &tcx, cx);
+        let people_slots = if has_other_freq && stage.slots >= 2 {
+            stage.slots - 1
+        } else {
+            stage.slots
+        };
+        let placed = self.people.place(people_slots, pinned, &tcx, cx);
+        if has_other_freq && focused.is_none() {
+            let data = OtherFreqData {
+                peers: other_freq_peers,
+                width: tile_w,
+                server: tcx.server,
+                channel_name: channel_name.clone(),
+            };
+            match &self.other_freq_tile {
+                Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
+                None => self.other_freq_tile = Some(cx.new(|cx| OtherFreqTile::new(data, cx))),
+            }
+        } else {
+            self.other_freq_tile = None;
+        }
         let alone = matches!(stage.mode, Mode::Alone { .. }).then(|| participants.first().map(|p| p.uid).unwrap_or(me));
         // Alone with nobody listed yet: our own tile stands in (the renderer's `roster[0] ?? ownUid`).
         if let Some(uid) = alone
@@ -463,6 +504,7 @@ impl VoicePane {
         let shown = Shown {
             stage,
             people: placed.shown,
+            has_other_freq,
             streams: visible_streams,
             hidden_streams,
             channel_name,
@@ -1173,6 +1215,11 @@ impl VoicePane {
         );
         if let Some(overflow) = &self.people.overflow {
             tiles.push(overflow.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element());
+        }
+        if s.has_other_freq
+            && let Some(other) = &self.other_freq_tile
+        {
+            tiles.push(other.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element());
         }
         rows(tiles, s.stage.cols)
     }

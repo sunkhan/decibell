@@ -488,6 +488,7 @@ pub struct ClipTrimmerOverlay {
     include_stream_audio: bool,
     include_voice: bool,
     muted_speakers: HashSet<i64>,
+    excluded_frequencies: HashSet<u8>,
     include_annotations: bool,
     hidden_annotators: HashSet<i64>,
     annotation_preview: Entity<ClipAnnotationPreviewLayer>,
@@ -567,6 +568,7 @@ impl ClipTrimmerOverlay {
             include_stream_audio: true,
             include_voice: true,
             muted_speakers: HashSet::new(),
+            excluded_frequencies: HashSet::new(),
             include_annotations: false,
             hidden_annotators: HashSet::new(),
             annotation_preview,
@@ -630,6 +632,7 @@ impl ClipTrimmerOverlay {
         self.include_stream_audio = info.has_stream_audio;
         self.include_voice = info.include_voice_default;
         self.muted_speakers.clear();
+        self.excluded_frequencies.clear();
         let raw_annotations = clip_actions::recent_clip_annotations(clip_id);
         let ann_timeline = AnnotationTimeline::from_events(&raw_annotations);
         self.include_annotations = !info.annotators.is_empty() && !ann_timeline.is_empty();
@@ -983,10 +986,12 @@ impl ClipTrimmerOverlay {
         let clip_id = clip.clip_id;
         let include_stream = self.include_stream_audio && clip.has_stream_audio;
         let has_unmuted_voice = self.include_voice
-            && clip
-                .speakers
-                .iter()
-                .any(|s| !s.opted_out && !self.muted_speakers.contains(&s.uid));
+            && clip.speakers.iter().any(|s| {
+                !s.opted_out
+                    && !self.muted_speakers.contains(&s.uid)
+                    && (s.frequencies.is_empty()
+                        || s.frequencies.iter().any(|f| !self.excluded_frequencies.contains(f)))
+            });
 
         // Fast path 1: all audio sources muted — silence player directly, no WAV needed.
         if !include_stream && !has_unmuted_voice {
@@ -1013,7 +1018,7 @@ impl ClipTrimmerOverlay {
         let matches_native = !dual_needs_custom_preview
             && include_stream == clip.has_stream_audio
             && has_unmuted_voice == clip_has_voice
-            && (!has_unmuted_voice || self.muted_speakers.is_empty());
+            && (!has_unmuted_voice || (self.muted_speakers.is_empty() && self.excluded_frequencies.is_empty()));
         if matches_native {
             self.latest_preview_gen.fetch_add(1, Ordering::AcqRel);
             self.preview_audio = None;
@@ -1030,6 +1035,7 @@ impl ClipTrimmerOverlay {
 
         let include_voice = self.include_voice;
         let muted: Vec<i64> = self.muted_speakers.iter().copied().collect();
+        let excluded_freqs: Vec<u8> = self.excluded_frequencies.iter().copied().collect();
         self.preview_mix_dirty = true;
         self.preview_mix_all_muted = false;
         self.preview_mix_rendering = true;
@@ -1044,6 +1050,7 @@ impl ClipTrimmerOverlay {
                 include_stream,
                 include_voice,
                 muted,
+                excluded_freqs,
             )
             .await;
             if latest_gen.load(Ordering::Acquire) != mix_gen {
@@ -1328,6 +1335,7 @@ impl ClipTrimmerOverlay {
             include_stream_audio: self.include_stream_audio,
             include_voice: self.include_voice,
             muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            excluded_frequencies: self.excluded_frequencies.iter().copied().collect(),
             include_annotations: self.include_annotations,
             hidden_annotator_uids: self.hidden_annotators.iter().copied().collect(),
             export_tracks: if for_share {
@@ -1563,6 +1571,7 @@ impl ClipTrimmerOverlay {
             include_stream_audio: self.include_stream_audio,
             include_voice: self.include_voice,
             muted_speaker_uids: self.muted_speakers.iter().copied().collect(),
+            excluded_frequencies: self.excluded_frequencies.iter().copied().collect(),
             include_annotations: self.include_annotations,
             hidden_annotator_uids: self.hidden_annotators.iter().copied().collect(),
             export_tracks: ClipExportTracks::Single,
@@ -2328,8 +2337,19 @@ impl Render for ClipTrimmerOverlay {
                             .into_any_element(),
                     );
                 } else {
-                    let muted = !self.include_voice || self.muted_speakers.contains(&uid);
+                    let freq_excluded = !sp.frequencies.is_empty()
+                        && sp.frequencies.iter().all(|f| self.excluded_frequencies.contains(f));
+                    let muted = !self.include_voice || self.muted_speakers.contains(&uid) || freq_excluded;
                     let col = speaker_color(uid);
+                    let freq_tag = (clip.frequencies.len() > 1 || sp.frequencies.iter().any(|&f| f > 0))
+                        .then(|| {
+                            sp.frequencies
+                                .iter()
+                                .map(|f| format!("F{f}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .filter(|s| !s.is_empty());
                     speaker_chips.push(
                         div()
                             .id(("trimmer-sp", uid as usize))
@@ -2357,24 +2377,37 @@ impl Render for ClipTrimmerOverlay {
                             } else {
                                 "Click to remove this speaker from the clip"
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy {
-                                    return;
-                                }
-                                if !this.include_voice {
-                                    this.include_voice = true;
-                                    this.muted_speakers.clear();
-                                    if let Some(clip) = this.clip.as_ref() {
-                                        for sp in &clip.speakers {
-                                            if !sp.opted_out && sp.uid != uid {
-                                                this.muted_speakers.insert(sp.uid);
+                            .on_click(cx.listener({
+                                let sp_freqs = sp.frequencies.clone();
+                                move |this, _, _, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    if !this.include_voice {
+                                        this.include_voice = true;
+                                        this.muted_speakers.clear();
+                                        for &f in &sp_freqs {
+                                            this.excluded_frequencies.remove(&f);
+                                        }
+                                        if let Some(clip) = this.clip.as_ref() {
+                                            for sp in &clip.speakers {
+                                                if !sp.opted_out && sp.uid != uid {
+                                                    this.muted_speakers.insert(sp.uid);
+                                                }
                                             }
                                         }
+                                    } else if !sp_freqs.is_empty()
+                                        && sp_freqs.iter().all(|f| this.excluded_frequencies.contains(f))
+                                    {
+                                        for &f in &sp_freqs {
+                                            this.excluded_frequencies.remove(&f);
+                                        }
+                                        this.muted_speakers.remove(&uid);
+                                    } else if !this.muted_speakers.remove(&uid) {
+                                        this.muted_speakers.insert(uid);
                                     }
-                                } else if !this.muted_speakers.remove(&uid) {
-                                    this.muted_speakers.insert(uid);
+                                    this.rebuild_custom_audio_preview(cx);
                                 }
-                                this.rebuild_custom_audio_preview(cx);
                             }))
                             .child(
                                 div()
@@ -2391,6 +2424,15 @@ impl Render for ClipTrimmerOverlay {
                                         theme.color_text_primary
                                     }),
                             )
+                            .when_some(freq_tag, |this, tag| {
+                                this.child(
+                                    Label::new(SharedString::from(tag))
+                                        .font(FontRole::Meta)
+                                        .size(10.)
+                                        .weight(600.)
+                                        .color(theme.color_text_muted),
+                                )
+                            })
                             .child(
                                 Icon::new(if muted {
                                     IconName::StageMicOff
@@ -2546,6 +2588,134 @@ impl Render for ClipTrimmerOverlay {
                                         )
                                 }),
                         ),
+                )
+                .when(
+                    !clip.frequencies.is_empty()
+                        && (self.publish_target(cx).is_some()
+                            || clip.frequencies.len() > 1
+                            || clip.frequencies.iter().any(|&f| f > 0)),
+                    |panel| {
+                        let all_on = self.excluded_frequencies.is_empty();
+                        let mut freq_chips: Vec<AnyElement> = Vec::with_capacity(clip.frequencies.len() + 1);
+                        freq_chips.push(
+                            div()
+                                .id("trimmer-freq-all")
+                                .flex()
+                                .items_center()
+                                .rounded(theme.radius_sm)
+                                .border_1()
+                                .border_color(if all_on {
+                                    theme.color_accent.opacity(0.55)
+                                } else {
+                                    theme.color_border_divider
+                                })
+                                .bg(if all_on {
+                                    theme.color_accent.opacity(0.14)
+                                } else {
+                                    theme.color_bg_secondary
+                                })
+                                .hover(|s| s.bg(theme.color_surface_hover))
+                                .px_2()
+                                .py_0p5()
+                                .cursor_pointer()
+                                .tooltip(title_tooltip("Include voice audio from all frequencies"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.busy || this.excluded_frequencies.is_empty() {
+                                        return;
+                                    }
+                                    this.excluded_frequencies.clear();
+                                    this.rebuild_custom_audio_preview(cx);
+                                }))
+                                .child(
+                                    Label::new("All")
+                                        .font(FontRole::Meta)
+                                        .size(11.)
+                                        .weight(600.)
+                                        .color(if all_on {
+                                            theme.color_accent_bright
+                                        } else {
+                                            theme.color_text_muted
+                                        }),
+                                )
+                                .into_any_element(),
+                        );
+                        for &freq in &clip.frequencies {
+                            let included = self.include_voice && !self.excluded_frequencies.contains(&freq);
+                            freq_chips.push(
+                                div()
+                                    .id(("trimmer-freq", freq as usize))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(theme.radius_sm)
+                                    .border_1()
+                                    .border_color(if included {
+                                        theme.color_accent.opacity(0.55)
+                                    } else {
+                                        theme.color_border_divider
+                                    })
+                                    .bg(if included {
+                                        theme.color_accent.opacity(0.14)
+                                    } else {
+                                        theme.color_bg_secondary
+                                    })
+                                    .hover(|s| s.bg(theme.color_surface_hover))
+                                    .px_2()
+                                    .py_0p5()
+                                    .cursor_pointer()
+                                    .tooltip(title_tooltip(SharedString::from(if included {
+                                        format!("Click to exclude Frequency {freq} voices")
+                                    } else {
+                                        format!("Click to include Frequency {freq} voices")
+                                    })))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
+                                        if !this.include_voice {
+                                            this.include_voice = true;
+                                            this.excluded_frequencies.clear();
+                                            if let Some(clip) = this.clip.as_ref() {
+                                                for &f in &clip.frequencies {
+                                                    if f != freq {
+                                                        this.excluded_frequencies.insert(f);
+                                                    }
+                                                }
+                                            }
+                                        } else if !this.excluded_frequencies.remove(&freq) {
+                                            this.excluded_frequencies.insert(freq);
+                                        }
+                                        this.rebuild_custom_audio_preview(cx);
+                                    }))
+                                    .child(
+                                        Label::new(SharedString::from(format!("Freq {freq}")))
+                                            .font(FontRole::Meta)
+                                            .size(11.)
+                                            .weight(600.)
+                                            .color(if included {
+                                                theme.color_text_primary
+                                            } else {
+                                                theme.color_text_muted
+                                            }),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        panel.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Label::new("FREQUENCIES")
+                                        .size(10.)
+                                        .weight(600.)
+                                        .tracking(0.06)
+                                        .color(theme.color_text_muted),
+                                )
+                                .children(freq_chips),
+                        )
+                    },
                 )
                 .child(if speaker_chips.is_empty() {
                     Label::new("No voice chat speakers detected during this clip.")

@@ -705,8 +705,16 @@ pub async fn render_preview_audio_wav(
     include_stream_audio: bool,
     include_voice: bool,
     muted_speaker_uids: Vec<i64>,
+    excluded_frequencies: Vec<u8>,
 ) -> Result<std::path::PathBuf, decibell_core::api::CoreError> {
-    core_clips::render_preview_audio_wav(clip_id, include_stream_audio, include_voice, muted_speaker_uids).await
+    core_clips::render_preview_audio_wav(
+        clip_id,
+        include_stream_audio,
+        include_voice,
+        muted_speaker_uids,
+        excluded_frequencies,
+    )
+    .await
 }
 
 // ── Settings mutators ────────────────────────────────────────────────────────────────────────

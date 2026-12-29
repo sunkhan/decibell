@@ -101,6 +101,7 @@ fn wav_bytes(sound: Sound) -> &'static [u8] {
         Sound::PttDeactivate => file!("ptt_deactivate"),
         Sound::WhisperActivate => file!("whisper_activate"),
         Sound::WhisperDeactivate => file!("whisper_deactivate"),
+        Sound::FrequencySwitch => file!("frequency_switch"),
         Sound::StreamStart => file!("stream_start"),
         Sound::StreamStop => file!("stream_stop"),
         Sound::CallRing => file!("call_ring"),

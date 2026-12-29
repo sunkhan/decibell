@@ -96,6 +96,7 @@ pub async fn render_preview_audio_wav(
     include_stream_audio: bool,
     include_voice: bool,
     muted_speaker_uids: Vec<i64>,
+    excluded_frequencies: Vec<u8>,
 ) -> Result<PathBuf, CoreError> {
     crate::rt::run(async move {
         crate::rt::spawn_blocking(move || {
@@ -104,6 +105,7 @@ pub async fn render_preview_audio_wav(
                 include_stream_audio,
                 include_voice,
                 &muted_speaker_uids,
+                &excluded_frequencies,
             )
         })
         .await

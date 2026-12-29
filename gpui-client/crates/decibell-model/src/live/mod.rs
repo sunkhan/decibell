@@ -78,6 +78,7 @@ pub enum Sound {
     PttDeactivate,
     WhisperActivate,
     WhisperDeactivate,
+    FrequencySwitch,
     StreamStart,
     StreamStop,
     CallRing,
@@ -85,7 +86,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
 
     pub const ALL: [Sound; Self::COUNT] = [
         Sound::Message,
@@ -104,6 +105,7 @@ impl Sound {
         Sound::PttDeactivate,
         Sound::WhisperActivate,
         Sound::WhisperDeactivate,
+        Sound::FrequencySwitch,
         Sound::StreamStart,
         Sound::StreamStop,
         Sound::CallRing,
@@ -129,6 +131,7 @@ impl Sound {
             Sound::PttDeactivate => "ptt_deactivate",
             Sound::WhisperActivate => "whisper_activate",
             Sound::WhisperDeactivate => "whisper_deactivate",
+            Sound::FrequencySwitch => "frequency_switch",
             Sound::StreamStart => "stream_start",
             Sound::StreamStop => "stream_stop",
             Sound::CallRing => "call_ring",
@@ -154,6 +157,7 @@ impl Sound {
             Sound::PttDeactivate => "Push-to-Talk Release",
             Sound::WhisperActivate => "Push-to-Whisper Press",
             Sound::WhisperDeactivate => "Push-to-Whisper Release",
+            Sound::FrequencySwitch => "Frequency Switch",
             Sound::StreamStart => "Stream Start",
             Sound::StreamStop => "Stream Stop",
             Sound::CallRing => "Call Ring",
@@ -179,6 +183,7 @@ impl Sound {
             Sound::PttDeactivate => "Push-to-talk or push-to-mute key released",
             Sound::WhisperActivate => "Push-to-whisper key pressed",
             Sound::WhisperDeactivate => "Push-to-whisper key released",
+            Sound::FrequencySwitch => "Switched voice channel frequency",
             Sound::StreamStart => "Started screen sharing",
             Sound::StreamStop => "Stopped screen sharing",
             Sound::CallRing => "Incoming or outgoing call ringtone",
@@ -199,7 +204,8 @@ impl Sound {
             | Sound::PttActivate
             | Sound::PttDeactivate
             | Sound::WhisperActivate
-            | Sound::WhisperDeactivate => {
+            | Sound::WhisperDeactivate
+            | Sound::FrequencySwitch => {
                 SoundCategory::Toggles
             }
             Sound::StreamStart | Sound::StreamStop => SoundCategory::Streams,
@@ -225,6 +231,7 @@ impl Sound {
             Sound::PttDeactivate => "sounds/ptt_deactivate.wav",
             Sound::WhisperActivate => "sounds/whisper_activate.wav",
             Sound::WhisperDeactivate => "sounds/whisper_deactivate.wav",
+            Sound::FrequencySwitch => "sounds/frequency_switch.wav",
             Sound::StreamStart => "sounds/stream_start.wav",
             Sound::StreamStop => "sounds/stream_stop.wav",
             Sound::CallRing => "sounds/call_ring.wav",

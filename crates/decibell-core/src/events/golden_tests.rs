@@ -653,6 +653,7 @@ fn emit_samples() {
             is_server_muted: false,
             is_server_deafened: false,
             is_suppressed: true,
+            voice_frequency: 0,
         }],
         user_capabilities: vec![caps(), ClientCapabilitiesPayload::default()],
         active_duration_ms: None,

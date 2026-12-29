@@ -86,6 +86,7 @@ fn state(name: &str, uid: i64, muted: bool, deafened: bool, server_muted: bool) 
         is_server_muted: server_muted,
         is_server_deafened: false,
         is_suppressed: false,
+        voice_frequency: 0,
     }
 }
 

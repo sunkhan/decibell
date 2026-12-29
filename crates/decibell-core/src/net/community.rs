@@ -1710,6 +1710,7 @@ impl CommunityClient {
                             is_server_muted: s.is_server_muted,
                             is_server_deafened: s.is_server_deafened,
                             is_suppressed: s.is_suppressed,
+                            voice_frequency: s.voice_frequency.min(9) as u8,
                         })
                         .collect();
 

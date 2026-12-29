@@ -755,6 +755,7 @@ public:
     void broadcast_clip_deleted(int64_t clip_id, bool was_published, int64_t owner_uid);
     bool relay_soundboard_play(const std::string& channel_id,
                                int64_t uid,
+                               uint8_t sender_freq,
                                const chatproj::DbSoundboardSound& sound,
                                std::string& reject_reason);
     // Voice moderation on every live session of `uid`. Returns the
@@ -1535,6 +1536,11 @@ public:
     bool has_whisper_targets() const { return !whisper_targets_.empty(); }
     bool is_whisper_target(int64_t uid) const {
         return std::binary_search(whisper_targets_.begin(), whisper_targets_.end(), uid);
+    }
+    static constexpr uint8_t kMaxVoiceFrequency = 9;
+    uint8_t voice_frequency() const { return voice_frequency_; }
+    void set_voice_frequency(uint8_t freq) {
+        voice_frequency_ = (freq <= kMaxVoiceFrequency) ? freq : 0;
     }
 
 private:
@@ -2653,6 +2659,20 @@ private:
         else if (packet.type() == chatproj::Packet::WHISPER_LIST_UPDATE) {
             if (!current_voice_channel_.empty()) {
                 set_whisper_targets(packet.whisper_list_update().target_uids());
+            }
+        }
+
+        // --- VOICE FREQUENCY UPDATE (0..=9 subchannel frequency within voice channel) ---
+        else if (packet.type() == chatproj::Packet::VOICE_FREQUENCY_UPDATE) {
+            if (!current_voice_channel_.empty()) {
+                const uint32_t raw_freq = packet.voice_frequency_update().frequency();
+                if (raw_freq <= Session::kMaxVoiceFrequency) {
+                    const uint8_t next = static_cast<uint8_t>(raw_freq);
+                    if (voice_frequency_ != next) {
+                        voice_frequency_ = next;
+                        manager_.broadcast_voice_presence(current_voice_channel_);
+                    }
+                }
             }
         }
 
@@ -5221,7 +5241,7 @@ private:
                 return;
             }
             std::string reason;
-            if (!manager_.relay_soundboard_play(current_voice_channel_, uid_, *sound, reason)) {
+            if (!manager_.relay_soundboard_play(current_voice_channel_, uid_, voice_frequency_, *sound, reason)) {
                 reject(reason);
             }
         }
@@ -6487,6 +6507,7 @@ private:
             case T::JOIN_VOICE_REQ:
             case T::VOICE_STATE_NOTIFY:
             case T::WHISPER_LIST_UPDATE:
+            case T::VOICE_FREQUENCY_UPDATE:
             case T::UPDATE_CAPABILITIES_REQ:
             case T::START_STREAM_REQ:
             case T::WATCH_STREAM_REQ:
@@ -6909,6 +6930,7 @@ private:
     bool server_muted_ = false;
     bool can_speak_ = true;
     bool server_deafened_ = false;
+    uint8_t voice_frequency_ = 0;
     std::vector<int64_t> whisper_targets_;
     std::deque<std::shared_ptr<std::vector<uint8_t>>> write_queue_;
     // Under write_mutex_: bytes in write_queue_; the backlog overflowed
@@ -7352,6 +7374,29 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
                 if (streamers.empty()) stream_watchers_.erase(ch_it);
             }
         }
+        // Smart join default: if existing members in new_channel are ALL on the
+        // same frequency, join on that frequency; otherwise default to 0.
+        uint8_t join_freq = 0;
+        if (auto it = voice_channels_.find(new_channel); it != voice_channels_.end() && !it->second.empty()) {
+            bool any_other = false;
+            bool all_same = true;
+            uint8_t common_freq = 0;
+            for (const auto& peer : it->second) {
+                if (peer == session) continue;
+                const uint8_t pf = peer->voice_frequency();
+                if (!any_other) {
+                    any_other = true;
+                    common_freq = pf;
+                } else if (pf != common_freq) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (any_other && all_same) {
+                join_freq = common_freq;
+            }
+        }
+        session->set_voice_frequency(join_freq);
         voice_channels_[new_channel].insert(session);
         if (voice_channel_started_at_.find(new_channel) == voice_channel_started_at_.end()) {
             voice_channel_started_at_.emplace(new_channel, std::chrono::steady_clock::now());
@@ -7375,6 +7420,7 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
 
 void SessionManager::leave_voice_channel(std::shared_ptr<Session> session, const std::string& current_channel) {
     session->clear_whisper_targets();
+    session->set_voice_frequency(0);
     // Plan C: collect (channel, streamer) pairs we need to notify AFTER
     // releasing the lock — notify_streamer_of_watcher takes its own lock.
     std::vector<int64_t> streamers_to_notify;
@@ -7939,6 +7985,7 @@ void SessionManager::broadcast_clip_deleted(int64_t clip_id, bool was_published,
 
 bool SessionManager::relay_soundboard_play(const std::string& channel_id,
                                            int64_t uid,
+                                           uint8_t sender_freq,
                                            const chatproj::DbSoundboardSound& sound,
                                            std::string& reject_reason) {
     if (!db_) { reject_reason = "Server misconfigured."; return false; }
@@ -7982,7 +8029,9 @@ bool SessionManager::relay_soundboard_play(const std::string& channel_id,
         }
         recipients.reserve(vc_it->second.size());
         for (const auto& s : vc_it->second) {
-            if (!s->is_server_deafened()) recipients.push_back(s);
+            if (!s->is_server_deafened() && s->voice_frequency() == sender_freq) {
+                recipients.push_back(s);
+            }
         }
     }
 
@@ -8736,17 +8785,16 @@ void SessionManager::broadcast_to_voice_channel(const char* data, size_t length,
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = voice_channels_.find(channel_id);
         if (it == voice_channels_.end()) return;
+        const uint8_t sender_freq = sender->voice_frequency();
         targets.reserve(it->second.size());
         for (auto& session : it->second) {
-            // Skip the sender, endpoints we haven't learned yet, and
-            // deafened listeners — a deafened user has muted all incoming
-            // audio client-side, so relaying to them is pure waste. Their
-            // endpoint is still refreshed from their own keepalive packets,
-            // so audio resumes the instant they un-deafen.
+            // Skip the sender, endpoints we haven't learned yet, deafened
+            // listeners, and members on a different channel frequency.
             if (session != sender
                 && session->get_udp_endpoint().port() != 0
                 && !session->is_deafened()
-                && !session->is_server_deafened()) {
+                && !session->is_server_deafened()
+                && session->voice_frequency() == sender_freq) {
                 targets.push_back(session->get_udp_endpoint());
             }
         }
@@ -9313,6 +9361,7 @@ void SessionManager::broadcast_voice_presence(const std::string& channel_id) {
                 state->set_is_server_muted(session->is_server_muted());
                 state->set_is_server_deafened(session->is_server_deafened());
                 state->set_is_suppressed(!session->can_speak());
+                state->set_voice_frequency(session->voice_frequency());
                 // Parallel array: user_capabilities[i] belongs to active_users[i].
                 // Plan A Group 7: ship per-user caps so peers can drive the
                 // LCD picker, watch-button gating, and codec badge locally.
@@ -9378,6 +9427,7 @@ void SessionManager::send_initial_voice_presences(std::shared_ptr<Session> sessi
             state->set_is_server_muted(s->is_server_muted());
             state->set_is_server_deafened(s->is_server_deafened());
             state->set_is_suppressed(!s->can_speak());
+            state->set_voice_frequency(s->voice_frequency());
             *update->add_user_capabilities() = s->get_capabilities();
         }
         if (auto ts_it = voice_channel_started_at_.find(channel_id);
@@ -10112,8 +10162,13 @@ private:
                                             manager_.broadcast_to_voice_channel(
                                                 udp_buffer_, bytes_recvd, channel, session, udp_socket_);
                                             if (!session->clip_opt_out()) {
+                                                const uint8_t freq = session->voice_frequency();
+                                                const uint8_t dvr_pkt_type =
+                                                    (packet_type == chatproj::UdpPacketType::AUDIO_SEALED && freq > 0)
+                                                        ? static_cast<uint8_t>(chatproj::ClipDvrManager::kPktTypeAudioSealedFreqBase + freq)
+                                                        : packet_type;
                                                 manager_.dvr_record_voice_audio(
-                                                    channel, session->get_uid(), packet_type, udp_buffer_, bytes_recvd);
+                                                    channel, session->get_uid(), dvr_pkt_type, udp_buffer_, bytes_recvd);
                                             }
                                         }
                                     } else if (is_whisper) {

@@ -1692,6 +1692,9 @@ pub struct VoiceUserStatePayload {
     pub is_server_deafened: bool,
     /// No SPEAK in this channel: the relay drops their voice audio.
     pub is_suppressed: bool,
+    /// Active voice channel frequency (0..=9).
+    #[serde(default)]
+    pub voice_frequency: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]

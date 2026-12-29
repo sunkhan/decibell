@@ -44,6 +44,14 @@ pub fn voice_presence_updated(model: &Model, p: &VoicePresenceUpdatedPayload, cx
     if voice.session.read(cx).connected().as_ref() != Some(&key) {
         return;
     }
+    if me > 0
+        && let Some(my_state) = p.user_states.iter().find(|s| s.uid == me)
+    {
+        let now = cx.background_executor().now();
+        voice.session.update(cx, |s, cx| {
+            s.sync_server_frequency(my_state.voice_frequency, now, cx);
+        });
+    }
     let current: HashSet<Uid> = shown.roster.iter().copied().collect();
     if let Some(prev) = voice.session.read(cx).prev_participants.clone() {
         for _ in shown.roster.iter().filter(|u| !prev.contains(u) && **u != me) {

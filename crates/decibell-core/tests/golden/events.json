@@ -1093,7 +1093,8 @@
           "isServerMuted": false,
           "isSuppressed": true,
           "uid": 1001,
-          "username": "alice"
+          "username": "alice",
+          "voiceFrequency": 0
         }
       ]
     }
