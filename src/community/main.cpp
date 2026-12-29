@@ -483,6 +483,7 @@ void fill_channel_info(chatproj::ChannelInfo* info, const chatproj::DbChannel& c
     info->set_default_forum_sort(ch.default_forum_sort);
     info->set_require_forum_tag(ch.require_forum_tag);
     info->set_last_message_id(ch.last_message_id);
+    info->set_voice_user_limit(ch.voice_user_limit);
     if (ch.type == 3 && db) {
         for (const auto& tag : db->list_forum_tags(ch.id)) {
             fill_forum_tag(info->add_forum_tags(), tag);
@@ -765,6 +766,9 @@ public:
     size_t disconnect_from_voice(int64_t uid, int64_t actor_uid, const std::string& actor);
     // First voice channel any of the user's sessions is in ("" = none).
     std::string voice_channel_of(int64_t uid);
+    // True when `channel_id` has reached or exceeded `limit` distinct users,
+    // excluding `uid` if they are already in the channel.
+    bool is_voice_channel_full_for(const std::string& channel_id, int32_t limit, int64_t uid);
     // Ends the user's voice pass for `channel_id` once none of their
     // sessions is in it any more, and re-sends their channel list (v3).
     void release_voice_pass_if_left(int64_t uid, const std::string& channel_id);
@@ -1990,6 +1994,22 @@ private:
                                     username_, "voice");
                 return;
             }
+            // User limit: 0 = unlimited. Members with MOVE_MEMBERS (incl. owner
+            // and ADMINISTRATOR) bypass the limit, matching Discord.
+            if (ch->voice_user_limit > 0) {
+                const bool bypass_limit =
+                    (manager_.authz().channel_permissions(uid_, target_channel)
+                     & chatproj::perms::kMoveMembers) != 0;
+                if (!bypass_limit &&
+                    manager_.is_voice_channel_full_for(target_channel, ch->voice_user_limit, uid_)) {
+                    std::cout << "[Community] Rejected JOIN_VOICE_REQ from " << username_
+                              << ": voice channel '" << target_channel << "' is full ("
+                              << ch->voice_user_limit << ")\n";
+                    send_simple_mod_res(chatproj::Packet::MOD_ACTION_RES, false,
+                                        "This voice channel is full.", username_, "voice");
+                    return;
+                }
+            }
             // Capture client capabilities (Plan A Group 7). Empty when sent
             // by a legacy client; treated downstream as "H.264 only".
             if (jvr.has_capabilities()) {
@@ -3092,6 +3112,12 @@ private:
                 if (kbps < 0) kbps = 0;
                 if (kbps > 320) kbps = 320;
                 db->set_channel_voice_bitrate(req.channel_id(), kbps);
+            }
+            if (ok && req.has_voice_user_limit()) {
+                int32_t limit = req.voice_user_limit();
+                if (limit < 0) limit = 0;
+                if (limit > 100) limit = 100;
+                db->set_channel_voice_user_limit(req.channel_id(), limit);
             }
             if (ok && req.has_slowmode_seconds()) {
                 db->set_channel_slowmode(req.channel_id(), req.slowmode_seconds());
@@ -4404,6 +4430,9 @@ private:
             int32_t bitrate = req.voice_bitrate_kbps();
             if (bitrate < 0) bitrate = 0;
             if (bitrate > 320) bitrate = 320;
+            int32_t user_limit = req.voice_user_limit();
+            if (user_limit < 0) user_limit = 0;
+            if (user_limit > 100) user_limit = 100;
             // Placement target must be a real category when given
             // (create_channel re-checks under its lock; this gives the
             // clearer error message).
@@ -4416,7 +4445,7 @@ private:
             }
             const bool encrypted = type == 0 && req.encrypted();
             auto created = db->create_channel(name, type, bitrate,
-                                              type == 2 ? "" : req.category_id(), encrypted);
+                                              type == 2 ? "" : req.category_id(), encrypted, user_limit);
             if (!created) { fail("Failed to create channel."); return; }
             res->set_success(true);
             fill_channel_info(res->mutable_channel(), *created, db);
@@ -8083,6 +8112,19 @@ std::string SessionManager::voice_channel_of(int64_t uid) {
         if (!ch.empty()) return ch;
     }
     return std::string();
+}
+
+bool SessionManager::is_voice_channel_full_for(const std::string& channel_id, int32_t limit, int64_t uid) {
+    if (limit <= 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = voice_channels_.find(channel_id);
+    if (it == voice_channels_.end()) return false;
+    std::set<int64_t> uids;
+    for (const auto& s : it->second) {
+        if (s->get_uid() == uid) return false;
+        uids.insert(s->get_uid());
+    }
+    return static_cast<int32_t>(uids.size()) >= limit;
 }
 
 void SessionManager::release_voice_pass_if_left(int64_t uid, const std::string& channel_id) {

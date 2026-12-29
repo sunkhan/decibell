@@ -188,6 +188,9 @@ pub struct UpdateChannelRetentionArgs {
     /// None/undefined = leave unchanged (the wire field has explicit
     /// presence, so retention-only updates can't reset it).
     pub voice_bitrate_kbps: Option<i32>,
+    /// Voice channels only: maximum user limit (0 = unlimited, 1..=100).
+    /// None = leave unchanged.
+    pub voice_user_limit: Option<i32>,
     /// Text channels: slowmode seconds (0 = off). None = leave unchanged.
     pub slowmode_seconds: Option<i32>,
     /// Text / Forum channels: the topic or forum guidelines ("" clears it). None = leave unchanged.
@@ -214,6 +217,7 @@ pub async fn update_channel_retention(args: UpdateChannelRetentionArgs) -> Resul
             retention_days_document,
             retention_days_audio,
             voice_bitrate_kbps,
+            voice_user_limit,
             slowmode_seconds,
             topic,
             default_auto_archive_minutes,
@@ -231,6 +235,7 @@ pub async fn update_channel_retention(args: UpdateChannelRetentionArgs) -> Resul
                 retention_days_document,
                 retention_days_audio,
                 voice_bitrate_kbps,
+                voice_user_limit,
                 slowmode_seconds,
                 topic,
                 default_auto_archive_minutes,
@@ -522,6 +527,8 @@ pub struct CreateChannelArgs {
     pub channel_type: String,
     /// Voice channels only. 0 = client default.
     pub voice_bitrate_kbps: i32,
+    /// Voice channels only. 0 = unlimited, 1..=100.
+    pub voice_user_limit: Option<i32>,
     /// Category to create the channel inside (end of its block).
     /// None/empty = end of the uncategorized area. Ignored for
     /// categories, which always append at the very end.
@@ -538,6 +545,7 @@ pub async fn create_channel(args: CreateChannelArgs) -> Result<(), CoreError> {
             name,
             channel_type,
             voice_bitrate_kbps,
+            voice_user_limit,
             category_id,
             encrypted,
         } = args;
@@ -554,6 +562,7 @@ pub async fn create_channel(args: CreateChannelArgs) -> Result<(), CoreError> {
                 name,
                 r#type: r#type as i32,
                 voice_bitrate_kbps,
+                voice_user_limit: voice_user_limit.unwrap_or(0),
                 category_id: category_id.unwrap_or_default(),
                 encrypted: encrypted.unwrap_or(false),
             }),

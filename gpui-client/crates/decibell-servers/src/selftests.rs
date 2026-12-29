@@ -769,6 +769,7 @@ async fn api_create(cx: &TestCx, server: ServerId, name: &str, kind: &str, categ
         name: name.to_string(),
         channel_type: kind.to_string(),
         voice_bitrate_kbps: 0,
+        voice_user_limit: None,
         category_id: category.map(|c| c.to_string()),
         encrypted: Some(false),
     };

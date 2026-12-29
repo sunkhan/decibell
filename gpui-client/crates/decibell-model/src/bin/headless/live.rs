@@ -458,6 +458,7 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
                 retention_days_document: channel.retention_days_document,
                 retention_days_audio: channel.retention_days_audio,
                 voice_bitrate_kbps: Some(*kbps),
+                voice_user_limit: None,
                 slowmode_seconds: None,
                 topic: None,
                 default_auto_archive_minutes: None,

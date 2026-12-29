@@ -1225,6 +1225,9 @@ message ChannelInfo {
   bool require_forum_tag = 19;
   // Newest stored message id in this channel (0 when empty or non-text).
   int64 last_message_id = 20;
+  // Voice channels only: maximum number of users allowed (0 = unlimited, 1..=100).
+  // Members with MOVE_MEMBERS bypass this limit.
+  int32 voice_user_limit = 21;
 }
 
 message CommunityAuthRequest {
@@ -1431,6 +1434,8 @@ message ChannelCreateRequest {
   // Text channels: end-to-end encrypted for good (ChannelInfo.encrypted).
   // Ignored for voice channels and categories.
   bool encrypted = 5;
+  // Voice channels only. 0 = unlimited, clamped to [0, 100].
+  int32 voice_user_limit = 6;
 }
 
 message ChannelDeleteRequest {
@@ -1603,6 +1608,9 @@ message ChannelUpdateRequest {
   optional int32 default_forum_sort = 12;
   // Forum channels: require at least one tag per post. Absent = unchanged.
   optional bool require_forum_tag = 13;
+  // Voice channels only: maximum user limit (0 = unlimited, clamped to [0, 100]).
+  // Absent = leave unchanged.
+  optional int32 voice_user_limit = 14;
 }
 
 message ChannelUpdateResponse {

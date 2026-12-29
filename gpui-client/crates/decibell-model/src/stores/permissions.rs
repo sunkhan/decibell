@@ -136,7 +136,7 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 35] = {
         editable(perm::CREATE_CLIP, "Create Clip", "Save server-side clips from clippable streams in voice channels.", Voice),
         editable(perm::MUTE_MEMBERS, "Mute Members", "Server-mute lower-ranked members in voice.", Voice),
         editable(perm::DEAFEN_MEMBERS, "Deafen Members", "Server-deafen lower-ranked members in voice.", Voice),
-        editable(perm::MOVE_MEMBERS, "Move Members", "Move lower-ranked members to any voice channel they can see, or disconnect them.", Voice),
+        editable(perm::MOVE_MEMBERS, "Move Members", "Move lower-ranked members to any voice channel they can see, join full voice channels, or disconnect them.", Voice),
     ]
 };
 

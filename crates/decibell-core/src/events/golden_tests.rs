@@ -61,6 +61,7 @@ fn channel_info(id: &str, kind: &str) -> ChannelInfoPayload {
         default_forum_sort: 0,
         require_forum_tag: false,
         last_message_id: 0,
+        voice_user_limit: 0,
     }
 }
 

@@ -90,6 +90,7 @@ fn channel_info_payload(c: ChannelInfo) -> events::ChannelInfoPayload {
         default_forum_sort: c.default_forum_sort,
         require_forum_tag: c.require_forum_tag,
         last_message_id: c.last_message_id,
+        voice_user_limit: c.voice_user_limit,
     }
 }
 

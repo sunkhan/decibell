@@ -54,6 +54,7 @@ fn channel(id: &str, kind: &str, my_permissions: u64) -> ChannelInfoPayload {
         default_forum_sort: 0,
         require_forum_tag: false,
         last_message_id: 0,
+        voice_user_limit: 0,
     }
 }
 

@@ -413,15 +413,24 @@ impl ProfileModal {
                 button("profile-watch-stream", "Watch", look, !can).on_click(move |_: &ClickEvent, _, cx| {
                     ProfileModal::close(cx);
                     let model = Model::global(cx).clone();
+                    if model.live.voice.session.read(cx).connected().is_some_and(|(s, c)| s == server && c == channel) {
+                        model.nav.update(cx, |n, cx| {
+                            n.active_view = ActiveView::Server;
+                            n.active_server = Some(server);
+                            cx.notify();
+                        });
+                        actions::voice::focus_stream(uid, cx);
+                        return;
+                    }
+                    if let Err(msg) = actions::voice::check_voice_join(&model, server, &channel, cx) {
+                        model.toasts.update(cx, |t, cx| t.error(msg, None, cx));
+                        return;
+                    }
                     model.nav.update(cx, |n, cx| {
                         n.active_view = ActiveView::Server;
                         n.active_server = Some(server);
                         cx.notify();
                     });
-                    if model.live.voice.session.read(cx).connected().is_some_and(|(s, c)| s == server && c == channel) {
-                        actions::voice::focus_stream(uid, cx);
-                        return;
-                    }
                     let task = actions::voice::join_voice_channel(server, channel.clone(), cx);
                     cx.spawn(async move |cx| {
                         if let Ok(()) = task.await {

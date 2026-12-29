@@ -1053,6 +1053,7 @@ mod tests {
             name: id.to_owned().into(),
             kind: ChannelKind::Voice,
             voice_bitrate_kbps: 0,
+            voice_user_limit: 0,
             retention_days_text: 0,
             retention_days_image: 0,
             retention_days_video: 0,

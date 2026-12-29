@@ -572,6 +572,9 @@ pub struct ChannelInfoPayload {
     pub require_forum_tag: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub last_message_id: i64,
+    /// Voice channels only: maximum user limit (0 = unlimited, 1..=100).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub voice_user_limit: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]

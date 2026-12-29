@@ -74,6 +74,7 @@ fn channel(id: &str, kind: &str) -> ChannelInfoPayload {
         default_forum_sort: 0,
         require_forum_tag: false,
         last_message_id: 0,
+        voice_user_limit: 0,
     }
 }
 
@@ -412,6 +413,69 @@ fn a_voice_channel_without_connect_is_refused_with_a_toast(cx: &mut TestAppConte
         toasts(&model, cx)
     );
     model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none() && !s.media_session_active()));
+}
+
+/// Full voice channels refuse regular members, while MOVE_MEMBERS holders and the server owner
+/// bypass the limit (matching Discord).
+#[gpui::test]
+fn voice_user_limit_blocks_regular_members_but_allows_move_members_and_owner(cx: &mut TestAppContext) {
+    use crate::stores::permissions::perm;
+    let model = signed_in(cx);
+    let mut limited = channel("limited", "voice");
+    limited.my_permissions = perm::VIEW_CHANNEL | perm::CONNECT_VOICE | perm::SPEAK;
+    limited.voice_user_limit = 2;
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels: vec![limited.clone()] }),
+            presence("limited", &[2, 3]),
+        ],
+    );
+    // Regular member: refused with toast, never enters voice.
+    cx.update(|cx| crate::actions::voice::click_voice_channel(gaming(), "limited".into(), cx));
+    cx.run_until_parked();
+    assert!(
+        toasts(&model, cx).iter().any(|t| t.0 == Severity::Error && t.1 == "This voice channel is full."),
+        "{:?}",
+        toasts(&model, cx)
+    );
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none()));
+
+    // With MOVE_MEMBERS: allowed even when full (and even over the limit).
+    let mut with_move = limited.clone();
+    with_move.my_permissions = perm::VIEW_CHANNEL | perm::CONNECT_VOICE | perm::SPEAK | perm::MOVE_MEMBERS;
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels: vec![with_move] }),
+            presence("limited", &[2, 3, 4]),
+        ],
+    );
+    let ok = cx.update(|cx| crate::actions::voice::check_voice_join(&model, gaming(), &"limited".into(), cx));
+    assert_eq!(ok, Ok(()));
+
+    // When a race causes the server to reject a join with MOD_ACTION_RES(action="voice"),
+    // the optimistic voice session is rolled back cleanly.
+    cx.update(|cx| {
+        crate::actions::voice::begin_join(&model, gaming(), "limited".into(), cx);
+        model.nav.update(cx, |n, cx| n.set_active_view(ActiveView::Voice, cx));
+    });
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::ModActionResponded(ModActionRespondedPayload {
+            server_id: "1".into(),
+            action: "voice".into(),
+            success: false,
+            message: "This voice channel is full.".into(),
+            username: "perf2".into(),
+            uid: ME,
+        })],
+    );
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none()));
+    assert_ne!(model.nav.read_with(cx, |n, _| n.active_view), ActiveView::Voice);
 }
 
 /// A join the core fails puts us back out of voice and is only logged (the renderer's

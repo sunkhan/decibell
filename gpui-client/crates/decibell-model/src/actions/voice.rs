@@ -210,18 +210,58 @@ pub fn disconnect(model: &Model, cx: &mut App) {
     voice.rosters.update(cx, |r, _| r.clear_capabilities());
 }
 
+/// True when `channel` has reached its user limit and the local user cannot bypass it
+/// (neither the server owner nor holding `MOVE_MEMBERS` in the channel, and not already connected).
+pub fn is_voice_channel_full_for_me(model: &Model, server: ServerId, channel: &ChannelId, cx: &App) -> bool {
+    let Some(ch) = model.community(server, cx).and_then(|c| c.channels.read(cx).get(channel).cloned()) else {
+        return false;
+    };
+    if ch.voice_user_limit <= 0 {
+        return false;
+    }
+    if model.live.voice.session.read(cx).is_connected_to(server, channel) {
+        return false;
+    }
+    if model.is_owner(server, cx) || has_bits(ch.my_permissions, perm::MOVE_MEMBERS) {
+        return false;
+    }
+    let me = model.auth.read(cx).uid;
+    let count = model
+        .live
+        .voice
+        .rosters
+        .read(cx)
+        .roster(&(server, channel.clone()))
+        .iter()
+        .filter(|&&uid| uid != me)
+        .count();
+    count >= ch.voice_user_limit as usize
+}
+
+/// Permission and user-limit gate before joining a voice channel.
+pub fn check_voice_join(model: &Model, server: ServerId, channel: &ChannelId, cx: &App) -> Result<(), &'static str> {
+    let my_permissions = model.community(server, cx).and_then(|c| c.channels.read(cx).get(channel).map(|c| c.my_permissions));
+    if my_permissions.is_some_and(|p| p != 0 && !has_bits(p, perm::CONNECT_VOICE)) {
+        return Err("You don't have permission to join this voice channel.");
+    }
+    if is_voice_channel_full_for_me(model, server, channel, cx) {
+        return Err("This voice channel is full.");
+    }
+    Ok(())
+}
+
 /// Sidebar: a voice channel clicked (`handleVoiceChannelClick`). The one we're in just
 /// shows the voice view; without CONNECT_VOICE (the server's resolved bits; none sent =
-/// no gate) it's refused with a toast; otherwise join and show the voice view at once.
+/// no gate) or when the channel is full without MOVE_MEMBERS it's refused with a toast;
+/// otherwise join and show the voice view at once.
 pub fn click_voice_channel(server: ServerId, channel: ChannelId, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     if model.live.voice.session.read(cx).is_connected_to(server, &channel) {
         model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
         return;
     }
-    let my_permissions = model.community(server, cx).and_then(|c| c.channels.read(cx).get(&channel).map(|c| c.my_permissions));
-    if my_permissions.is_some_and(|p| p != 0 && !has_bits(p, perm::CONNECT_VOICE)) {
-        model.toasts.update(cx, |t, cx| t.error("You don't have permission to join this voice channel.", None, cx));
+    if let Err(msg) = check_voice_join(&model, server, &channel, cx) {
+        model.toasts.update(cx, |t, cx| t.error(msg, None, cx));
         return;
     }
     join_voice_channel(server, channel, cx).detach();
@@ -1264,9 +1304,8 @@ pub fn join_and_watch_stream(uid: Uid, server: ServerId, channel: ChannelId, cx:
         focus_stream(uid, cx);
         return;
     }
-    let my_permissions = model.community(server, cx).and_then(|c| c.channels.read(cx).get(&channel).map(|c| c.my_permissions));
-    if my_permissions.is_some_and(|p| p != 0 && !has_bits(p, perm::CONNECT_VOICE)) {
-        model.toasts.update(cx, |t, cx| t.error("You don't have permission to join this voice channel.", None, cx));
+    if let Err(msg) = check_voice_join(&model, server, &channel, cx) {
+        model.toasts.update(cx, |t, cx| t.error(msg, None, cx));
         return;
     }
     model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));

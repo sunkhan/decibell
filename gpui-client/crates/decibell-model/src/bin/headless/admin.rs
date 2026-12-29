@@ -138,6 +138,7 @@ pub async fn run(step: &AdminStep, model: &Model, timeout: Duration, cx: &mut As
                 name: name.clone(),
                 channel_type: kind.clone(),
                 voice_bitrate_kbps: 0,
+                voice_user_limit: None,
                 category_id: None,
                 encrypted: None,
             })

@@ -470,6 +470,21 @@ pub fn mod_action_responded(model: &Model, p: &ModActionRespondedPayload, cx: &m
             model.connections.update(cx, |c, cx| c.end_leaving(server, cx));
             actions::servers::close_leave_dialog(model, cx);
         }
+        // A refused voice join (e.g. full channel race or revoked CONNECT_VOICE): roll back
+        // the optimistic voice session and stop the local audio engine.
+        if p.action == "voice" {
+            let server = ServerId::from_wire(&p.server_id);
+            if model.live.voice.session.read(cx).server == Some(server) {
+                actions::voice::disconnect(model, cx);
+                if model.nav.read(cx).active_view == ActiveView::Voice {
+                    model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Server, cx));
+                }
+                cx.spawn(async move |_| {
+                    let _ = actions::voice::core(decibell_core::api::voice::leave_voice_channel()).await;
+                })
+                .detach();
+            }
+        }
         // The community denied the kick / ban / leave: say so instead of leaving the
         // member silently in the list.
         model.toasts.update(cx, |t, cx| t.error(or_fallback(&p.message, "Action failed"), None, cx));

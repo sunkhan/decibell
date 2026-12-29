@@ -343,11 +343,17 @@ impl ProfilePopup {
     fn join_and_watch(uid: Uid, server: ServerId, channel: decibell_model::ChannelId, cx: &mut App) {
         let model = Model::global(cx).clone();
         model.overlays.update(cx, |o, cx| o.close_profile_popup(cx));
+        let connected = model.live.voice.session.read(cx).is_connected_to(server, &channel);
+        if !connected {
+            if let Err(msg) = actions::voice::check_voice_join(&model, server, &channel, cx) {
+                model.toasts.update(cx, |t, cx| t.error(msg, None, cx));
+                return;
+            }
+        }
         if model.nav.read(cx).active_server != Some(server) {
             actions::servers::open_server(server, cx);
         }
         model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
-        let connected = model.live.voice.session.read(cx).is_connected_to(server, &channel);
         if connected {
             actions::voice::focus_stream(uid, cx);
             return;

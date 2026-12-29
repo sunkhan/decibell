@@ -50,8 +50,17 @@ pub const BITRATE_MIN: i32 = 16;
 pub const BITRATE_MAX: i32 = 320;
 pub const BITRATE_DEFAULT: i32 = 64;
 
+/// Reference ticks on the voice user-limit slider. 0 (leftmost) = ∞ (no limit).
+pub const USER_LIMIT_MARKS: [i32; 3] = [25, 50, 75];
+pub const USER_LIMIT_MIN: i32 = 0;
+pub const USER_LIMIT_MAX: i32 = 100;
+
 fn frac(k: i32) -> f32 {
     (k - BITRATE_MIN) as f32 / (BITRATE_MAX - BITRATE_MIN) as f32
+}
+
+fn user_limit_frac(k: i32) -> f32 {
+    (k - USER_LIMIT_MIN) as f32 / (USER_LIMIT_MAX - USER_LIMIT_MIN) as f32
 }
 
 impl ChannelSettingsWindow {
@@ -479,6 +488,97 @@ impl ChannelSettingsWindow {
                         ),
                     )
                 });
+
+            let user_limit = draft.user_limit.clamp(USER_LIMIT_MIN, USER_LIMIT_MAX);
+            let limit_control = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .when(user_limit > 0 && editable, |this| {
+                    let (muted, primary, hover) = (theme.color_text_muted, theme.color_text_primary, theme.color_surface_hover);
+                    this.child(
+                        div()
+                            .id("user-limit-reset")
+                            .relative()
+                            .children(decibell_harness::probes::probe("user-limit-reset"))
+                            .rounded(theme.radius_sm)
+                            .px_2()
+                            .py_1()
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover).text_color(primary))
+                            .child(Label::new("Reset").size(12.).weight(600.))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.change(cx, |d| d.user_limit = 0))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .h_8()
+                        .min_w(px(96.))
+                        .items_baseline()
+                        .justify_center()
+                        .gap_1()
+                        .rounded(theme.radius_md)
+                        .border_1()
+                        .border_color(theme.color_border_divider)
+                        .bg(theme.color_bg_lighter)
+                        .px_2p5()
+                        .pt_1p5()
+                        .when(user_limit == 0, |this| {
+                            this.child(Label::new("∞").font(FontRole::Meta).size(15.).weight(600.).color(theme.color_text_primary))
+                                .child(Label::new("no limit").font(FontRole::Meta).size(12.).color(theme.color_text_muted))
+                        })
+                        .when(user_limit > 0, |this| {
+                            this.child(Label::new(user_limit.to_string()).font(FontRole::Meta).tabular().size(14.).weight(600.).color(theme.color_text_primary))
+                                .child(Label::new(if user_limit == 1 { "user" } else { "users" }).font(FontRole::Meta).size(12.).color(theme.color_text_muted))
+                        }),
+                );
+            let mut limit_labels = div().absolute().top_0().bottom_0().left(px(7.)).right(px(7.));
+            for k in USER_LIMIT_MARKS {
+                limit_labels = limit_labels.child(label_at(k, user_limit_frac(k), false));
+            }
+            let limit_below = div()
+                .mt_4()
+                .pl(px(50.))
+                .when(!editable, |this| this.opacity(0.6))
+                .child(
+                    Slider::new("user-limit", user_limit as f32, USER_LIMIT_MIN as f32, USER_LIMIT_MAX as f32)
+                        .step(1.)
+                        .fill()
+                        .ticks(USER_LIMIT_MARKS.map(|k| k as f32))
+                        .disabled(!editable)
+                        .on_change(cx.listener(|this, v: &f32, _, cx| {
+                            let v = (v.round() as i32).clamp(USER_LIMIT_MIN, USER_LIMIT_MAX);
+                            this.change(cx, |d| d.user_limit = v);
+                        })),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .mt_2()
+                        .h(px(14.))
+                        .child(
+                            div().absolute().left_0().child(
+                                Label::new("∞")
+                                    .font(FontRole::Meta)
+                                    .size(13.)
+                                    .line_height(11.)
+                                    .weight(if user_limit == 0 { 600. } else { 400. })
+                                    .color(if user_limit == 0 { theme.color_text_secondary } else { theme.color_text_muted }),
+                            ),
+                        )
+                        .child(limit_labels)
+                        .child(div().absolute().right_0().child(Label::new(USER_LIMIT_MAX.to_string()).font(FontRole::Meta).size(11.).line_height(11.).color(theme.color_text_muted))),
+                )
+                .when(user_limit == 0, |this| {
+                    this.child(
+                        div().mt_3().child(
+                            Label::new("No limit. Drag right to cap how many users can connect at once.").size(12.).color(theme.color_text_muted),
+                        ),
+                    )
+                });
             out = out.child(group(
                 "Voice",
                 None,
@@ -490,6 +590,16 @@ impl ChannelSettingsWindow {
                         Some(description("Higher sounds better and uses more bandwidth for everyone listening. Connected members retune right away.", cx)),
                         Some(control.into_any_element()),
                         Some(below.into_any_element()),
+                        cx,
+                    )
+                    .into_any_element(),
+                    row(
+                        Some(IconName::SettingsUsers),
+                        Tone::Neutral,
+                        "User limit",
+                        Some(description("Limits the number of users that can connect to this voice channel. Members with Move Members ignore this limit and can move others into full channels.", cx)),
+                        Some(limit_control.into_any_element()),
+                        Some(limit_below.into_any_element()),
                         cx,
                     )
                     .into_any_element(),

@@ -83,6 +83,8 @@ pub struct ChannelDraft {
     pub slowmode: i32,
     /// kbps; 0 = the client default.
     pub bitrate: i32,
+    /// Voice channels: max users (0 = unlimited, 1..=100).
+    pub user_limit: i32,
     /// Text, image, video, document, audio.
     pub retention: [i32; 5],
     /// Text / Forum: default thread auto-archive duration in minutes.
@@ -100,6 +102,7 @@ impl ChannelDraft {
             topic: c.topic.to_string(),
             slowmode: c.slowmode_seconds,
             bitrate: c.voice_bitrate_kbps,
+            user_limit: c.voice_user_limit.clamp(0, 100),
             retention: [
                 c.retention_days_text.max(0),
                 c.retention_days_image.max(0),
@@ -126,6 +129,7 @@ pub struct Changes {
     pub topic: bool,
     pub slowmode: bool,
     pub bitrate: bool,
+    pub user_limit: bool,
     pub retention: bool,
     pub thread_settings: bool,
 }
@@ -141,6 +145,7 @@ impl Changes {
             topic: text_or_forum && d.topic.trim() != s.topic,
             slowmode: text_or_forum && d.slowmode != s.slowmode,
             bitrate: c.kind == ChannelKind::Voice && d.bitrate != s.bitrate,
+            user_limit: c.kind == ChannelKind::Voice && d.user_limit != s.user_limit,
             retention: text && d.retention != s.retention,
             thread_settings: (text_or_forum && d.auto_archive_minutes != s.auto_archive_minutes)
                 || (forum && (d.forum_sort != s.forum_sort || d.require_forum_tag != s.require_forum_tag)),
@@ -148,7 +153,7 @@ impl Changes {
     }
 
     pub fn any(self) -> bool {
-        self.name || self.topic || self.slowmode || self.bitrate || self.retention || self.thread_settings
+        self.name || self.topic || self.slowmode || self.bitrate || self.user_limit || self.retention || self.thread_settings
     }
 }
 
@@ -470,7 +475,7 @@ impl ChannelSettingsWindow {
             out.push(Request::RenameChannel { server, channel: id.clone(), name: fields.name.trim().to_string() });
         }
         if settings_dirty
-            && (changes.retention || changes.topic || changes.bitrate || changes.slowmode || changes.thread_settings)
+            && (changes.retention || changes.topic || changes.bitrate || changes.user_limit || changes.slowmode || changes.thread_settings)
         {
             out.push(Request::UpdateChannel {
                 server,
@@ -478,6 +483,7 @@ impl ChannelSettingsWindow {
                 retention: fields.retention,
                 // Explicit presence on the wire: none = leave unchanged.
                 voice_bitrate_kbps: (channel.kind == ChannelKind::Voice).then_some(fields.bitrate),
+                voice_user_limit: (channel.kind == ChannelKind::Voice).then_some(fields.user_limit),
                 slowmode_seconds: changes.slowmode.then_some(fields.slowmode),
                 topic: changes.topic.then(|| fields.topic.trim().to_string()),
                 default_auto_archive_minutes: changes.thread_settings.then_some(fields.auto_archive_minutes),
@@ -727,5 +733,58 @@ impl Render for ChannelSettingsWindow {
                     }
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_channel(kind: ChannelKind, user_limit: i32) -> Channel {
+        Channel {
+            id: "voice-1".into(),
+            name: "Lounge".into(),
+            kind,
+            voice_bitrate_kbps: 64,
+            voice_user_limit: user_limit,
+            retention_days_text: 0,
+            retention_days_image: 0,
+            retention_days_video: 0,
+            retention_days_document: 0,
+            retention_days_audio: 0,
+            my_permissions: perm::ALL,
+            slowmode_seconds: 0,
+            encrypted: false,
+            permissions_synced: false,
+            category_sync: false,
+            topic: "".into(),
+            forum_tags: vec![],
+            default_auto_archive_minutes: 1440,
+            default_forum_sort: 0,
+            require_forum_tag: false,
+            last_message_id: 0,
+        }
+    }
+
+    #[test]
+    fn voice_user_limit_draft_and_changes() {
+        let voice = sample_channel(ChannelKind::Voice, 0);
+        let mut draft = ChannelDraft::of(&voice);
+        assert_eq!(draft.user_limit, 0);
+        assert!(!Changes::of(&voice, &draft).any());
+
+        draft.user_limit = 5;
+        let ch = Changes::of(&voice, &draft);
+        assert!(ch.user_limit && ch.any());
+
+        // Text channels ignore voice user limits.
+        let text = sample_channel(ChannelKind::Text, 0);
+        let mut tdraft = ChannelDraft::of(&text);
+        tdraft.user_limit = 10;
+        assert!(!Changes::of(&text, &tdraft).user_limit);
+
+        // Out-of-range stored values are clamped into [0, 100].
+        assert_eq!(ChannelDraft::of(&sample_channel(ChannelKind::Voice, 250)).user_limit, 100);
+        assert_eq!(ChannelDraft::of(&sample_channel(ChannelKind::Voice, -5)).user_limit, 0);
     }
 }

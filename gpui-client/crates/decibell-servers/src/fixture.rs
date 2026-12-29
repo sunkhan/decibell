@@ -278,6 +278,7 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, encrypted: bool, sync: 
         default_forum_sort: 0,
         require_forum_tag: false,
         last_message_id: 0,
+        voice_user_limit: 0,
     }
 }
 

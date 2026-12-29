@@ -4471,6 +4471,93 @@ def test_v3_voice_split_and_passes():
     mox.close(); nox.close(); owner.close()
 
 
+def test_voice_user_limit():
+    print("[voice] user limits: clamping, enforcement, MOVE_MEMBERS join & move bypass, unlimited reset")
+    owner = Client("alice"); assert auth_ok(owner)[0]
+    u1 = join("vlim1", owner); u2 = join("vlim2", owner); mover = join("vmover", owner)
+    mover_role = create_role(owner, "VoiceMover", pb.PERM_MOVE_MEMBERS)
+    assign_roles(owner, "vmover", [mover_role.id])
+
+    limited = create_channel(owner, "limited", pb.ChannelInfo.VOICE).id
+    # Setting over 100 clamps to 100.
+    owner.send(pb.Packet.CHANNEL_UPDATE_REQ, channel_update_req=pb.ChannelUpdateRequest(
+        channel_id=limited, voice_user_limit=250))
+    upd = owner.wait(pb.Packet.CHANNEL_UPDATE_RES, timeout=3)
+    check("user limit > 100 clamps to 100", upd is not None and upd.channel_update_res.success
+          and upd.channel_update_res.channel.voice_user_limit == 100)
+
+    # Set limit to 1.
+    owner.send(pb.Packet.CHANNEL_UPDATE_REQ, channel_update_req=pb.ChannelUpdateRequest(
+        channel_id=limited, voice_user_limit=1))
+    upd = owner.wait(pb.Packet.CHANNEL_UPDATE_RES, timeout=3)
+    check("user limit set to 1", upd is not None and upd.channel_update_res.success
+          and upd.channel_update_res.channel.voice_user_limit == 1)
+
+    u1.flush(0.3); u2.flush(0.3); mover.flush(0.3)
+    # First regular user joins fine.
+    u1.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=limited))
+    vp = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                    pred=lambda p: p.voice_presence_update.channel_id == limited
+                    and "vlim1" in p.voice_presence_update.active_users)
+    check("first user joins 1-limit channel", vp is not None)
+
+    # Second regular user is rejected because channel is full.
+    u2.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=limited))
+    r = mod_res(u2, "voice")
+    check("second regular user rejected when channel is full",
+          r is not None and not r.mod_action_res.success and "full" in r.mod_action_res.message.lower(),
+          r.mod_action_res.message if r else None)
+
+    # User with MOVE_MEMBERS joins the full channel without issues.
+    mover.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=limited))
+    vp = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                    pred=lambda p: p.voice_presence_update.channel_id == limited
+                    and "vmover" in p.voice_presence_update.active_users)
+    check("MOVE_MEMBERS holder joins full channel", vp is not None)
+
+    # Regular user u2 joins another channel, then mover moves u2 into the already-full channel.
+    u2.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id="voice-lounge"))
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+               pred=lambda p: p.voice_presence_update.channel_id == "voice-lounge"
+               and "vlim2" in p.voice_presence_update.active_users)
+    u2.flush(0.2); mover.flush(0.2)
+    check("MOVE_MEMBERS holder moves another member into full channel",
+          mod_ok(voice_mod(mover, "vlim2", pb.VoiceModRequest.MOVE, limited)))
+    fn = u2.wait(pb.Packet.VOICE_FORCE_NOTIFY, timeout=3)
+    check("moved member receives MOVED notify for full channel",
+          fn is not None and fn.voice_force_notify.action == pb.VoiceForceNotify.MOVED
+          and fn.voice_force_notify.channel_id == limited)
+
+    # Leave and reset limit to 0 (unlimited): both regular users can join.
+    for c in (u1, u2, mover):
+        c.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+               pred=lambda p: p.voice_presence_update.channel_id == limited
+               and len(p.voice_presence_update.active_users) == 0)
+    owner.send(pb.Packet.CHANNEL_UPDATE_REQ, channel_update_req=pb.ChannelUpdateRequest(
+        channel_id=limited, voice_user_limit=0))
+    upd = owner.wait(pb.Packet.CHANNEL_UPDATE_RES, timeout=3)
+    check("user limit reset to 0 (unlimited)", upd is not None and upd.channel_update_res.success
+          and upd.channel_update_res.channel.voice_user_limit == 0)
+    u1.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=limited))
+    u2.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=limited))
+    vp = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                    pred=lambda p: p.voice_presence_update.channel_id == limited
+                    and "vlim1" in p.voice_presence_update.active_users
+                    and "vlim2" in p.voice_presence_update.active_users)
+    check("both regular users join once limit is reset to unlimited", vp is not None)
+
+    for c in (u1, u2):
+        c.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+               pred=lambda p: p.voice_presence_update.channel_id == limited
+               and len(p.voice_presence_update.active_users) == 0)
+    owner.send(pb.Packet.CHANNEL_DELETE_REQ, channel_delete_req=pb.ChannelDeleteRequest(channel_id=limited))
+    owner.wait(pb.Packet.CHANNEL_ACTION_RES, pred=lambda p: p.channel_action_res.action == "delete")
+    delete_role(owner, mover_role.id)
+    u1.close(); u2.close(); mover.close(); owner.close()
+
+
 def test_v3_speak():
     print("[v3] SPEAK: suppressed in presence, audio dropped at the relay")
     owner = Client("alice"); assert auth_ok(owner)[0]
@@ -5580,6 +5667,7 @@ if __name__ == "__main__":
         test_v3_invites_and_nicknames()
         test_v3_peer_management()
         test_v3_voice_split_and_passes()
+        test_voice_user_limit()
         test_v3_speak()
         test_v3_embed_links()
         test_v3_thumbnail_scope()

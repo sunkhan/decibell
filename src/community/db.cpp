@@ -301,6 +301,9 @@ void CommunityDb::init_schema_() {
 
     // --- v22: community server-side clipping & clips gallery ---
     migrate_to_v22_clips_();
+
+    // --- v23: voice channel user limits ---
+    migrate_to_v23_voice_user_limit_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -2776,7 +2779,8 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
         "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag, "
-        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0) "
+        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0), "
+        "  voice_user_limit "
         "FROM channels ORDER BY position ASC, id ASC;");
     if (!q.s) return out;
     while (q.step() == SQLITE_ROW) {
@@ -2800,6 +2804,7 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         c.default_forum_sort      = q.col_int(16);
         c.require_forum_tag       = q.col_int(17) != 0;
         c.last_message_id         = q.col_int64(18);
+        c.voice_user_limit        = q.col_int(19);
         out.push_back(std::move(c));
     }
     return out;
@@ -2812,7 +2817,8 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
         "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag, "
-        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0) "
+        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0), "
+        "  voice_user_limit "
         "FROM channels WHERE id=?;");
     if (!q.s) return std::nullopt;
     q.bind_text(1, channel_id);
@@ -2837,6 +2843,7 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
     c.default_forum_sort      = q.col_int(16);
     c.require_forum_tag       = q.col_int(17) != 0;
     c.last_message_id         = q.col_int64(18);
+    c.voice_user_limit        = q.col_int(19);
     return c;
 }
 
@@ -2873,9 +2880,11 @@ std::optional<DbChannel> CommunityDb::create_channel(const std::string& raw_name
                                                      int32_t type,
                                                      int32_t voice_bitrate_kbps,
                                                      const std::string& category_id,
-                                                     bool encrypted) {
+                                                     bool encrypted,
+                                                     int32_t voice_user_limit) {
     const std::string name = clamp_utf8(raw_name, kMaxChannelNameBytes);
     if (name.empty() || (type != 0 && type != 1 && type != 2 && type != 3)) return std::nullopt;
+    const int32_t clamped_user_limit = type == 1 ? std::clamp(voice_user_limit, 0, 100) : 0;
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Unique id: the slug, or slug-2, slug-3... on collision (at most
@@ -2953,8 +2962,8 @@ std::optional<DbChannel> CommunityDb::create_channel(const std::string& raw_name
     const bool start_synced = type != 2 && cat_sync != category_sync_of_.end() && cat_sync->second;
     if (ok) {
         Stmt ins(db_,
-            "INSERT INTO channels(id, name, type, position, voice_bitrate_kbps, perm_synced, encrypted) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?);");
+            "INSERT INTO channels(id, name, type, position, voice_bitrate_kbps, perm_synced, encrypted, voice_user_limit) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?);");
         ok = ins.s != nullptr;
         if (ok) {
             ins.bind_text(1, id);
@@ -2965,6 +2974,7 @@ std::optional<DbChannel> CommunityDb::create_channel(const std::string& raw_name
             ins.bind_int(6, start_synced ? 1 : 0);
             // Text channels only; fixed for the channel's life.
             ins.bind_int(7, type == 0 && encrypted ? 1 : 0);
+            ins.bind_int(8, clamped_user_limit);
             ok = ins.step() == SQLITE_DONE;
         }
     }
@@ -2985,6 +2995,7 @@ std::optional<DbChannel> CommunityDb::create_channel(const std::string& raw_name
     c.type = type;
     c.position = static_cast<int32_t>(idx);
     c.voice_bitrate_kbps = type == 1 ? voice_bitrate_kbps : 0;
+    c.voice_user_limit = clamped_user_limit;
     c.perm_synced = start_synced;
     c.encrypted = type == 0 && encrypted;
     return c;
@@ -3302,6 +3313,19 @@ bool CommunityDb::set_channel_voice_bitrate(const std::string& channel_id,
         "UPDATE channels SET voice_bitrate_kbps=? WHERE id=? AND type=1;");
     if (!q.s) return false;
     q.bind_int(1, kbps);
+    q.bind_text(2, channel_id);
+    if (q.step() != SQLITE_DONE) return false;
+    return sqlite3_changes(db_) > 0;
+}
+
+bool CommunityDb::set_channel_voice_user_limit(const std::string& channel_id,
+                                               int32_t limit) {
+    limit = std::clamp(limit, 0, 100);
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_,
+        "UPDATE channels SET voice_user_limit=? WHERE id=? AND type=1;");
+    if (!q.s) return false;
+    q.bind_int(1, limit);
     q.bind_text(2, channel_id);
     if (q.step() != SQLITE_DONE) return false;
     return sqlite3_changes(db_) > 0;
@@ -6545,6 +6569,16 @@ void CommunityDb::migrate_to_v22_clips_() {
         set_meta_("clip_perms_seeded_v22", "1");
     }
     set_meta_("schema_version", "22");
+}
+
+void CommunityDb::migrate_to_v23_voice_user_limit_() {
+    if (!column_exists(db_, "channels", "voice_user_limit")) {
+        if (!exec_sql(db_, "ALTER TABLE channels ADD COLUMN voice_user_limit INTEGER NOT NULL DEFAULT 0;")) {
+            std::cerr << "[DB] v23 (channels.voice_user_limit) migration failed\n";
+            return;
+        }
+    }
+    set_meta_("schema_version", "23");
 }
 
 static DbClipConfig clamp_clip_config(const DbClipConfig& in) {

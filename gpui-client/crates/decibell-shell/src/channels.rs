@@ -766,10 +766,40 @@ impl Render for ChannelSidebar {
             let Some(server) = server else { return };
             let is_connected = connected.as_deref() == Some(&*c.id);
             let active_voice = is_connected && view == ActiveView::Voice;
+
+            // Who is in it: the live participants when we are, else the community's roster.
+            let mut list: Vec<(Uid, SharedString, VoiceUserState)> = if is_connected {
+                participants
+                    .iter()
+                    .map(|p| {
+                        let state = if p.uid == me {
+                            let s = voice.session.read(cx);
+                            VoiceUserState { muted: s.muted, deafened: s.deafened, ..p.state }
+                        } else {
+                            p.state
+                        };
+                        (p.uid, p.name.clone(), state)
+                    })
+                    .collect()
+            } else {
+                let key = (server, c.id.clone());
+                match rosters.channel(&key) {
+                    Some(roster) => roster.roster.iter().map(|uid| (*uid, SharedString::default(), roster.state(*uid))).collect(),
+                    None => Vec::new(),
+                }
+            };
+            let user_count = list.len();
+            let user_limit = c.voice_user_limit;
+            let is_full = user_limit > 0 && user_count >= user_limit as usize;
+            let can_bypass_limit = is_owner || has_bits(c.my_permissions, perm::MOVE_MEMBERS);
+            let blocked_full = is_full && !is_connected && !can_bypass_limit;
+
             let (bg, fg, icon, weight) = if active_voice {
                 (Some(t.color_surface_active), t.color_text_bright, t.color_accent, 600.)
             } else if is_connected {
                 (None, t.color_success, t.color_success, 600.)
+            } else if blocked_full {
+                (None, t.color_text_muted, t.color_text_muted, 400.)
             } else {
                 (None, t.color_text_secondary, t.color_text_muted, 400.)
             };
@@ -786,6 +816,7 @@ impl Render for ChannelSidebar {
             };
             let row = channel_row(gpui::ElementId::Name(c.id.clone()), scale, &t)
                 .group(group.clone())
+                .when(blocked_full && !drop_open, |this| this.cursor_not_allowed())
                 .when_some(bg, |this, bg| this.bg(bg))
                 .when(bg.is_none(), |this| this.hover(|s| s.bg(t.color_surface_hover)))
                 .when(active_voice, |this| {
@@ -832,9 +863,10 @@ impl Render for ChannelSidebar {
                 .child(channel_icon(text_channel, icon, ChannelKind::Voice))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .text_color(fg)
-                        .when(!active_voice && !is_connected && !drop_open, |this| {
+                        .when(!active_voice && !is_connected && !drop_open && !blocked_full, |this| {
                             let primary = t.color_text_primary;
                             this.group_hover(group.clone(), move |s| s.text_color(primary))
                         })
@@ -842,30 +874,21 @@ impl Render for ChannelSidebar {
                             Label::new(c.name.clone()).font(FontRole::Channel).size(text_channel).weight(weight).truncate(),
                         ),
                 )
-                .when(manageable, |this| this.child(settings_gear(&group, channel_id.clone(), &t)));
+                .when(user_limit > 0, |this| {
+                    this.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(manageable, |this| this.child(settings_gear_inline(&group, channel_id.clone(), &t)))
+                            .child(voice_limit_badge(&c.id, user_count, user_limit, is_full, can_bypass_limit, &t)),
+                    )
+                })
+                .when(user_limit <= 0 && manageable, |this| this.child(settings_gear(&group, channel_id.clone(), &t)));
             rows.push(row.into_any_element());
 
-            // Who is in it: the live participants when we are, else the community's roster.
-            let mut list: Vec<(Uid, SharedString, VoiceUserState)> = if is_connected {
-                participants
-                    .iter()
-                    .map(|p| {
-                        let state = if p.uid == me {
-                            let s = voice.session.read(cx);
-                            VoiceUserState { muted: s.muted, deafened: s.deafened, ..p.state }
-                        } else {
-                            p.state
-                        };
-                        (p.uid, p.name.clone(), state)
-                    })
-                    .collect()
-            } else {
-                let key = (server, c.id.clone());
-                match rosters.channel(&key) {
-                    Some(roster) => roster.roster.iter().map(|uid| (*uid, SharedString::default(), roster.state(*uid))).collect(),
-                    None => Vec::new(),
-                }
-            };
             // Float streaming users to the top of the voice channel list while preserving relative order.
             list.sort_by_key(|(uid, _, _)| !streams.of_user(*uid).is_some_and(|l| l.server == server && l.channel == c.id));
             // Drop leaving ghosts for anyone who rejoined this channel, and record newly departed members.
@@ -2187,10 +2210,13 @@ impl Render for ChannelSidebar {
 
 /// The hover gear of a channel row a member may manage (opens its channel settings).
 fn settings_gear(row_group: &SharedString, channel: ChannelId, t: &Ink) -> impl IntoElement + use<> {
+    settings_gear_inline(row_group, channel, t).ml_auto()
+}
+
+fn settings_gear_inline(row_group: &SharedString, channel: ChannelId, t: &Ink) -> gpui::Stateful<gpui::Div> {
     div()
         .id("channel-gear")
         .group("channel-gear")
-        .ml_auto()
         .flex_none()
         .rounded(t.radius_sm)
         .p_0p5()
@@ -2203,6 +2229,51 @@ fn settings_gear(row_group: &SharedString, channel: ChannelId, t: &Ink) -> impl 
             overlays.update(cx, |o, cx| o.open_channel_settings(channel.clone(), cx));
         })
         .child(Icon::new(IconName::SettingsGear).size(px(14.)).color(t.color_text_muted).group_hover("channel-gear", t.color_text_primary))
+}
+
+/// The `{current}/{limit}` counter badge on a voice channel with a user limit.
+fn voice_limit_badge(
+    channel_id: &ChannelId,
+    count: usize,
+    limit: i32,
+    full: bool,
+    can_bypass: bool,
+    t: &Ink,
+) -> impl IntoElement + use<> {
+    let text = format!("{count}/{limit}");
+    let tip: SharedString = if full && !can_bypass {
+        "Channel is full".into()
+    } else if full {
+        "Channel is full (you can join with Move Members)".into()
+    } else {
+        format!("{count} / {limit} users").into()
+    };
+    let (bg, border, fg) = if full {
+        (t.color_error.opacity(0.14), t.color_error.opacity(0.32), t.color_error)
+    } else {
+        (t.color_bg_light, t.color_border_divider, t.color_text_muted)
+    };
+    div()
+        .id(gpui::ElementId::Name(format!("voice-limit-{channel_id}").into()))
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(t.radius_sm)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .px_1p5()
+        .py(px(1.))
+        .tooltip(title_tooltip(tip))
+        .child(
+            Label::new(text)
+                .font(FontRole::Meta)
+                .tabular()
+                .size(11.)
+                .line_height(13.)
+                .weight(600.)
+                .color(fg),
+        )
 }
 
 /// The server menu under the header (`ServerActionsDropdown`): Server Settings, Invites (with

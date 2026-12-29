@@ -101,6 +101,7 @@ impl CreateChannelOverlay {
             name: self.name.read(cx).value().trim().to_string(),
             channel_type: kind_name(self.kind).to_string(),
             voice_bitrate_kbps: 0,
+            voice_user_limit: None,
             category_id: if category { None } else { request.category.as_ref().map(|c| c.to_string()) },
             encrypted: Some(self.kind == ChannelKind::Text && self.encrypted),
         };

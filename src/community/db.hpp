@@ -48,6 +48,7 @@ struct DbChannel {
     int32_t type = 0; // matches chatproj::ChannelInfo::Type
     int32_t position = 0;
     int32_t voice_bitrate_kbps = 0;
+    int32_t voice_user_limit = 0; // voice channels; 0 = unlimited, 1..=100
     // Per-channel retention in days. 0 = forever.
     int32_t retention_days_text = 0;
     int32_t retention_days_image = 0;
@@ -942,7 +943,8 @@ public:
                                             int32_t type,
                                             int32_t voice_bitrate_kbps,
                                             const std::string& category_id,
-                                            bool encrypted = false);
+                                            bool encrypted = false,
+                                            int32_t voice_user_limit = 0);
     // Rewrites positions to match `ordered_ids` (0..N-1) in one
     // transaction. Fails without touching anything unless the id set
     // exactly matches the current channels table. The stored order is
@@ -977,6 +979,9 @@ public:
     // Clamped to [0, 512]. Returns false if the channel doesn't exist,
     // isn't a voice channel, or on DB error.
     bool set_channel_voice_bitrate(const std::string& channel_id, int32_t kbps);
+    // Set a voice channel's user limit (0 = unlimited, clamped to [0, 100]).
+    // Returns false if the channel doesn't exist, isn't a voice channel, or on DB error.
+    bool set_channel_voice_user_limit(const std::string& channel_id, int32_t limit);
     // Fetch a single channel with retention populated. nullopt if unknown.
     std::optional<DbChannel> get_channel(const std::string& channel_id) const;
     // Forum / Thread channel defaults (auto_archive_minutes, forum_sort, require_forum_tag).
@@ -1457,6 +1462,7 @@ private:
     void migrate_to_v20_reactions_();
     void migrate_to_v21_soundboard_();
     void migrate_to_v22_clips_();
+    void migrate_to_v23_voice_user_limit_();
     void hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const;
     void hydrate_reactions_unlocked_(std::vector<DbMessage>& msgs, int64_t viewer_uid) const;
     int32_t count_unread_mentions_unlocked_(int64_t uid,
