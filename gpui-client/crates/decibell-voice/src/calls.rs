@@ -310,6 +310,8 @@ pub struct CallStage {
     streams: Vec<(Uid, Entity<StreamTile>)>,
     focused: Option<(Uid, Viewer)>,
     overlay: bool,
+    dock_hovered: bool,
+    controls_hovered: bool,
     window_hovered: bool,
     hide_timer: Option<Task<()>>,
     duration_timer: Option<Task<()>>,
@@ -400,6 +402,8 @@ impl CallStage {
             streams: Vec::new(),
             focused: None,
             overlay: true,
+            dock_hovered: false,
+            controls_hovered: false,
             window_hovered: false,
             hide_timer: None,
             duration_timer: None,
@@ -445,6 +449,8 @@ impl CallStage {
             self.tiles.clear();
             self.streams.clear();
             self.zoom.reset_immediate();
+            self.dock_hovered = false;
+            self.controls_hovered = false;
             self.hide_timer = None;
             self.duration_timer = None;
             self.stats_timer = None;
@@ -548,6 +554,8 @@ impl CallStage {
                     self.start_stats_timer(cx);
                 }
             } else {
+                self.dock_hovered = false;
+                self.controls_hovered = false;
                 self.hide_timer = None;
                 self.stats_timer = None;
             }
@@ -573,6 +581,28 @@ impl CallStage {
         cx.notify();
     }
 
+    fn overlay_visible(&self) -> bool {
+        call_overlay_visible(self.overlay, self.window_hovered, self.dock_hovered, self.controls_hovered)
+    }
+
+    fn set_dock_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        let hovered = hovered && win_hovered;
+        if self.dock_hovered != hovered {
+            self.dock_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn set_controls_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        let hovered = hovered && win_hovered;
+        if self.controls_hovered != hovered {
+            self.controls_hovered = hovered;
+            cx.notify();
+        }
+    }
+
     fn poke(&mut self, cx: &mut Context<Self>) {
         crate::trace("CallStage poke");
         if !self.overlay {
@@ -583,7 +613,9 @@ impl CallStage {
             cx.background_executor().timer(crate::focus::OVERLAY_HIDE).await;
             let _ = this.update(cx, |this, cx| {
                 this.overlay = false;
-                crate::focus::rest_cursor(cx);
+                if !this.dock_hovered && !this.controls_hovered {
+                    crate::focus::rest_cursor(cx);
+                }
                 cx.notify();
             });
         }));
@@ -867,6 +899,12 @@ impl Render for CallStage {
             div()
                 .id(if over_video { "call-dock-video" } else { "call-dock" })
                 .occlude()
+                .when(over_video, |this| {
+                    this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            this.set_dock_hovered(*hovered, window.is_window_hovered(), cx);
+                        }))
+                })
                 .flex()
                 .items_center()
                 .rounded(theme.radius_lg)
@@ -943,21 +981,25 @@ impl Render for CallStage {
             let owner_name = info.as_ref().map(|i| user_name(uid, &i.owner_name, cx)).unwrap_or_default();
             let label: SharedString = if own { "Your screen".into() } else { format!("{owner_name}'s screen").into() };
             let win_hovered = window.is_window_hovered();
-            if !win_hovered && self.window_hovered {
-                self.hide_timer = None;
-                self.overlay = false;
-                self.plugin_hover.clear();
+            if !win_hovered {
+                if self.window_hovered {
+                    self.hide_timer = None;
+                    self.overlay = false;
+                    self.plugin_hover.clear();
+                }
+                self.dock_hovered = false;
+                self.controls_hovered = false;
             }
             self.window_hovered = win_hovered;
             // The overlays fade in and out in 150 ms (`transition-opacity duration-150`: frames
-            // only while they move) and take no clicks while hidden (`pointer-events-none`). They go
-            // 2.5 s after the pointer last moved, also when it rests on a control: in the renderer
-            // the control's `mousemove` reaches the video's `onMouseMove` after its `onMouseEnter`
-            // hold, so the hide timer is armed again.
-            let t = decibell_ui::motion::transition_flag(window, cx, "call-overlay", self.overlay, decibell_ui::motion::Transition::TAILWIND);
-            decibell_shell::probes::flag("call-overlay", self.overlay);
+            // only while they move) and take no clicks while hidden (`pointer-events-none`). They
+            // stay visible while the pointer hovers the dock or top-right controls (which occlude
+            // `#call-video`), and hide 2.5 s after the pointer stops moving over the video.
+            let overlay_visible = self.overlay_visible();
+            let t = decibell_ui::motion::transition_flag(window, cx, "call-overlay", overlay_visible, decibell_ui::motion::Transition::TAILWIND);
+            decibell_shell::probes::flag("call-overlay", overlay_visible);
             if crate::tracing() {
-                crate::trace(&format!("CallStage overlay {} t {t:.3} mouse {:?}", self.overlay, window.mouse_position()));
+                crate::trace(&format!("CallStage overlay {} t {t:.3} mouse {:?}", overlay_visible, window.mouse_position()));
             }
             let me_entity = cx.entity().downgrade();
             let volume = (!own).then(|| {
@@ -1416,7 +1458,7 @@ impl Render for CallStage {
                         cx.notify();
                     }
                 }))
-                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
                     crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
                     if this.annotations.is_dragging() {
                         // Handled window-wide at Capture phase by `ann_drag_guard`.
@@ -1434,7 +1476,11 @@ impl Render for CallStage {
                     ) {
                         cx.notify();
                     }
-                    this.poke(cx)
+                    let win_hovered = window.is_window_hovered();
+                    this.window_hovered = win_hovered;
+                    if win_hovered {
+                        this.poke(cx);
+                    }
                 }))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if !*hovered {
@@ -1492,6 +1538,9 @@ impl Render for CallStage {
                         .items_center()
                         .gap_1p5()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            this.set_controls_hovered(*hovered, window.is_window_hovered(), cx);
+                        }))
                         .opacity(t)
                         .when(t == 0., |this| this.invisible())
                         .when(fullscreen, |this| this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)))))
@@ -1947,4 +1996,27 @@ pub fn host_stage_in_dm_stand_in(cx: &mut App) {
         let stage = decibell_shell::build_slot(decibell_shell::Slot::DmCallStage, window, cx);
         cx.new(|_| DmStandIn { stage }).into()
     });
+}
+
+fn call_overlay_visible(overlay: bool, window_hovered: bool, dock_hovered: bool, controls_hovered: bool) -> bool {
+    overlay || (window_hovered && (dock_hovered || controls_hovered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::call_overlay_visible;
+
+    #[test]
+    fn dm_call_overlay_stays_visible_while_hovering_occluding_dock_or_controls() {
+        // Moving from `#call-video` onto the occluding `#call-dock-video` triggers
+        // `#call-video`'s `on_hover(false)` (`overlay = false`) while `dock_hovered = true`.
+        assert!(call_overlay_visible(false, true, true, false));
+        assert!(call_overlay_visible(false, true, false, true));
+        // Leaving the video and dock (or leaving the window) hides the overlay cleanly.
+        assert!(!call_overlay_visible(false, true, false, false));
+        assert!(!call_overlay_visible(false, false, true, false));
+        assert!(!call_overlay_visible(false, false, false, true));
+        // Active pointer movement over the video shows the overlay.
+        assert!(call_overlay_visible(true, true, false, false));
+    }
 }

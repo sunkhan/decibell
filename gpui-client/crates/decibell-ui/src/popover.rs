@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, Decorations, Display, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position,
+    AlignItems, Animation, AnimationExt as _, AnyElement, App, Bounds, Decorations, Display, Element, ElementId,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position,
     RenderOnce, Size, Style, Window, div, point, prelude::*, px, size,
 };
 
@@ -182,6 +182,10 @@ impl Element for Placed {
         let mut style = Style {
             position: Position::Absolute,
             display: Display::Flex,
+            // Lay children out at their own intrinsic height even when `inset: 0` matches a
+            // short anchor (e.g. a 32 px title-bar button): default `Stretch` would clamp an
+            // auto-height floating callout to the trigger's height and crush its vertical padding.
+            align_items: Some(AlignItems::FlexStart),
             ..Style::default()
         };
         if matches!(self.placement, Placement::Attached { .. } | Placement::AboveCentered { .. }) {

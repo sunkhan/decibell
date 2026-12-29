@@ -115,6 +115,12 @@ impl Client {
         }
     }
 
+    pub fn with_timeouts(mut self, connect_timeout: Duration, io_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.io_timeout = io_timeout;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn trust(mut self, root: rustls::pki_types::CertificateDer<'static>) -> Client {
         self.extra_root = Some(root);

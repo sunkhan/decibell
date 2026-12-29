@@ -532,7 +532,9 @@ impl VoicePane {
         let hovered = hovered && win_hovered;
         if self.pane_hovered != hovered {
             self.pane_hovered = hovered;
-            if !hovered && self.shown.fullscreen {
+            // Only clear fullscreen awake state when the pointer actually left the window — not
+            // when an occluding child (#voice-dock / #focus-utility-dock) took hover inside it.
+            if !win_hovered && self.shown.fullscreen {
                 self.fs_hide_timer = None;
                 self.fs_chrome_awake = false;
             }
@@ -542,9 +544,7 @@ impl VoicePane {
 
     fn set_header_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
         self.window_hovered = win_hovered;
-        // Ignore hover-enter fired while the chrome is already sliding away (e.g. a sliding bar
-        // sweeping across a stationary or frozen off-window pointer position).
-        let hovered = hovered && win_hovered && self.chrome_visible(cx);
+        let hovered = accept_chrome_hover(hovered, win_hovered, self.shown.fullscreen, self.chrome_visible(cx));
         if self.header_hovered != hovered {
             self.header_hovered = hovered;
             if !hovered && self.shown.fullscreen && win_hovered {
@@ -556,7 +556,7 @@ impl VoicePane {
 
     fn set_dock_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
         self.window_hovered = win_hovered;
-        let hovered = hovered && win_hovered && self.chrome_visible(cx);
+        let hovered = accept_chrome_hover(hovered, win_hovered, self.shown.fullscreen, self.chrome_visible(cx));
         if self.dock_hovered != hovered {
             self.dock_hovered = hovered;
             if !hovered && self.shown.fullscreen && win_hovered {
@@ -568,7 +568,7 @@ impl VoicePane {
 
     fn set_utility_dock_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
         self.window_hovered = win_hovered;
-        let hovered = hovered && win_hovered && self.chrome_visible(cx);
+        let hovered = accept_chrome_hover(hovered, win_hovered, self.shown.fullscreen, self.chrome_visible(cx));
         if self.utility_dock_hovered != hovered {
             self.utility_dock_hovered = hovered;
             if !hovered && self.shown.fullscreen && win_hovered {
@@ -1256,6 +1256,22 @@ impl VoicePane {
     }
 }
 
+/// Whether a floating chrome element (`#voice-header-overlay`, `#voice-dock`, `#focus-utility-dock`)
+/// should accept hover.
+///
+/// - When `!win_hovered` (pointer left the window, e.g. onto a stacked monitor below), hover is
+///   always rejected so a sliding-out bar cannot re-trigger itself at a frozen cursor position.
+/// - In fullscreen, hover-enter is also ignored once `chrome_visible` is already `false`, so a
+///   bar sliding away after the 2.5 s idle timeout cannot re-wake itself over a stationary cursor
+///   parked in the bottom margin.
+/// - In non-fullscreen, hover is accepted whenever `win_hovered` is true: when the cursor enters
+///   from the bottom and the sliding `.occlude()` dock sweeps under it, GPUI fires
+///   `pane.on_hover(false)` before `dock.on_hover(true)` in the same frame — gating on
+///   `chrome_visible` here would reject the handoff and bounce the dock in and out.
+fn accept_chrome_hover(hovered: bool, win_hovered: bool, fullscreen: bool, chrome_visible: bool) -> bool {
+    hovered && win_hovered && (!fullscreen || chrome_visible)
+}
+
 /// Whether the main bottom dock should glide to the left edge to avoid crowding or overlapping the
 /// right utility island. Uses hysteresis once seeded so resizing near the breakpoint never flickers.
 fn resolve_dock_align_left(current: bool, seeded: bool, bar_w: f32, dock_w: f32, util_w: f32) -> bool {
@@ -1619,5 +1635,21 @@ mod dock_bar_tests {
             u
         );
         assert!((f32::from(u.right()) - 820.).abs() <= 1., "expected right-pinned at 820, got {:?}", u);
+    }
+
+    #[test]
+    fn chrome_hover_handoff_works_in_windowed_mode_and_stays_guarded_in_fullscreen() {
+        // Windowed mode: entering from the bottom causes pane.on_hover(false) before
+        // dock.on_hover(true), so chrome_visible is momentarily false while win_hovered is true.
+        assert!(accept_chrome_hover(true, true, false, false));
+        assert!(accept_chrome_hover(true, true, false, true));
+        assert!(!accept_chrome_hover(true, false, false, true));
+        assert!(!accept_chrome_hover(false, true, false, true));
+
+        // Fullscreen mode: rejects hover when off-window (stacked monitor) or when chrome is
+        // already sliding away after the idle timeout, while accepting active hover onto the dock.
+        assert!(!accept_chrome_hover(true, false, true, true));
+        assert!(!accept_chrome_hover(true, true, true, false));
+        assert!(accept_chrome_hover(true, true, true, true));
     }
 }

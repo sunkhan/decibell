@@ -278,21 +278,17 @@ fn arm(after: Duration, cx: &mut App) {
     installed.timer = Some(task);
 }
 
-/// The timer fired: a check, unless a self-update download is already waiting for Restart (rule 5:
-/// keeps the chip steady; "Check now" still checks) or the machine slept through the deadline (the
-/// check waits for the network: [`Schedule::timer_fired`]).
+/// The timer fired: check for updates (even when a download already waits for Restart, so a newer
+/// release in the same channel supersedes it cleanly) unless the machine slept through the
+/// deadline (the check waits for the network: [`Schedule::timer_fired`]).
 fn timed_check(cx: &mut App) {
-    let Some(installed) = cx.try_global::<Installed>() else { return };
-    let downloaded =
-        installed.updater.mode() == Mode::SelfUpdate && matches!(installed.store.read(cx).status, UpdateStatus::Downloaded { .. });
-    match cx.global_mut::<Installed>().schedule.timer_fired(SystemTime::now(), downloaded) {
+    if !cx.has_global::<Installed>() {
+        return;
+    }
+    match cx.global_mut::<Installed>().schedule.timer_fired(SystemTime::now()) {
         TimerFired::Check => check_from(Origin::Timer, cx),
         TimerFired::Rearm(after) => {
-            if downloaded {
-                log::info!("[update] an update waits for Restart: no check; the next in {} s", after.as_secs());
-            } else {
-                log::info!("[update] the timer fired long past its deadline (asleep): checking in {} s", after.as_secs());
-            }
+            log::info!("[update] the timer fired long past its deadline (asleep): checking in {} s", after.as_secs());
             arm(after, cx)
         }
     }
@@ -321,17 +317,23 @@ fn check(cx: &mut App) {
 }
 
 /// What a check's state does to the store: `None` leaves what it shows. An automatic check doesn't
-/// replace a result already shown with "Checking…" (About would flicker every 6 hours), and its error
-/// doesn't hide an update already found (rule 6: the error is only logged). The person's own check
-/// shows everything, and so does the first check after the start (About shows nothing yet).
+/// replace a result already shown with "Checking…" (About would flicker on every check), keeps an
+/// already-downloaded update steady while silently downloading a newer one in the background, and
+/// its error doesn't hide an update already found (rule 6: the error is only logged). The person's
+/// own check shows everything, and so does the first check after the start (About shows nothing yet).
 fn shown(origin: Origin, previous: &UpdateStatus, status: UpdateStatus) -> Option<UpdateStatus> {
     if origin == Origin::User {
         return Some(status);
     }
-    let found = matches!(previous, UpdateStatus::Available { .. } | UpdateStatus::Downloaded { .. });
+    let downloaded = matches!(previous, UpdateStatus::Downloaded { .. });
+    let found = downloaded || matches!(previous, UpdateStatus::Available { .. });
     let settled = found || matches!(previous, UpdateStatus::NotAvailable { .. } | UpdateStatus::Error { .. });
     match status {
         UpdateStatus::Checking if settled => None,
+        // Keep the "Update ready" UI steady while a background check fetches a newer version;
+        // transition only once the newer version is verified and staged (and skip no-op repeats).
+        UpdateStatus::Available { .. } | UpdateStatus::Downloading { .. } if downloaded => None,
+        UpdateStatus::Downloaded { .. } if &status == previous => None,
         UpdateStatus::Error { message } if found => {
             log::warn!("[update] scheduled check failed: {message}");
             None
@@ -741,6 +743,7 @@ impl Render for UpdateTitleButton {
                 .occlude()
                 .relative()
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(11.))
@@ -906,6 +909,9 @@ impl Render for UpdateTitleButton {
 }
 
 /// A staged, verified update to apply at this start (self-updating installs only).
+/// Before applying, checks the active channel feed for an even newer release so restarts and fresh
+/// launches jump straight to the latest version in that channel instead of stepping through an
+/// older staged download first.
 pub fn staged_to_apply(profile: &Path) -> Option<Staged> {
     if update::mode() != Mode::SelfUpdate {
         return None;
@@ -916,6 +922,16 @@ pub fn staged_to_apply(profile: &Path) -> Option<Staged> {
         Staged::clear(&dir);
         return None;
     }
+    if !staged.verify(&dir) {
+        log::warn!("[update] the staged {} no longer matches its checksum; dropped", staged.version);
+        Staged::clear(&dir);
+        return None;
+    }
+    let channel = decibell_release::version::Version::parse(crate::VERSION)
+        .map(|v| Channel::for_profile(profile, &v))
+        .unwrap_or(Channel::Stable);
+    let settings = Settings::for_profile_channel(profile, channel);
+    let staged = update::refresh_staged(&settings, staged);
     if !staged.verify(&dir) {
         log::warn!("[update] the staged {} no longer matches its checksum; dropped", staged.version);
         Staged::clear(&dir);
@@ -1033,8 +1049,16 @@ mod tests {
             assert_eq!(shown(Origin::User, &previous, UpdateStatus::Checking), Some(UpdateStatus::Checking), "{previous:?}");
         }
         assert_eq!(shown(Origin::Timer, &UpdateStatus::Idle, UpdateStatus::Checking), Some(UpdateStatus::Checking));
-        // A download the check starts shows its progress.
+        // A download the check starts shows its progress when nothing is downloaded yet.
         let downloading = UpdateStatus::Downloading { pct: 10., version: "9.9.10".into() };
-        assert_eq!(shown(Origin::Timer, &UpdateStatus::NotAvailable { checked_at: 1 }, downloading.clone()), Some(downloading));
+        assert_eq!(shown(Origin::Timer, &UpdateStatus::NotAvailable { checked_at: 1 }, downloading.clone()), Some(downloading.clone()));
+        // While a downloaded update already waits for Restart, a background upgrade stays steady
+        // during Available/Downloading and switches cleanly once the newer version is Downloaded.
+        let downloaded = UpdateStatus::Downloaded { version: "9.9.9".into() };
+        assert_eq!(shown(Origin::Timer, &downloaded, UpdateStatus::Available { version: "9.9.10".into() }), None);
+        assert_eq!(shown(Origin::Timer, &downloaded, downloading), None);
+        assert_eq!(shown(Origin::Timer, &downloaded, downloaded.clone()), None);
+        let newer_downloaded = UpdateStatus::Downloaded { version: "9.9.10".into() };
+        assert_eq!(shown(Origin::Timer, &downloaded, newer_downloaded.clone()), Some(newer_downloaded));
     }
 }

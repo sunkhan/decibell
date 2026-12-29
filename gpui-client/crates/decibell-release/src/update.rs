@@ -135,15 +135,11 @@ impl Schedule {
         self.wake_used = false;
     }
 
-    /// The timer fired at `now`. Rule 5: while a downloaded update waits for Restart, nothing is
-    /// fetched and the timer goes again in an interval. A timer far past its deadline means the
-    /// machine slept through it (a wake, whether or not its notice has come): the check waits the
-    /// wake delay, for the network to come back.
-    pub fn timer_fired(&mut self, now: SystemTime, downloaded: bool) -> TimerFired {
+    /// The timer fired at `now`. A timer far past its deadline means the machine slept through it
+    /// (a wake, whether or not its notice has come): the check waits the wake delay, for the
+    /// network to come back.
+    pub fn timer_fired(&mut self, now: SystemTime) -> TimerFired {
         let due = self.due.take();
-        if downloaded {
-            return TimerFired::Rearm(self.every);
-        }
         if due.and_then(|due| now.duration_since(due).ok()).is_some_and(|late| late > LATE_TIMER) {
             self.wake_at(now);
             return TimerFired::Rearm(self.wake_delay);
@@ -238,6 +234,26 @@ impl Channel {
             Self::Stable => env!("DECIBELL_UPDATE_CHANNEL"),
             Self::Beta => env!("DECIBELL_UPDATE_BETA_CHANNEL"),
         }
+    }
+
+    /// Reads the persisted `settings.update_channel` from `<profile>/config.json`, falling back
+    /// to [`Self::default_for_version`] when missing or invalid.
+    pub fn for_profile(profile: &Path, current: &Version) -> Self {
+        #[derive(Deserialize)]
+        struct PartialSettings {
+            update_channel: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct PartialConfig {
+            settings: Option<PartialSettings>,
+        }
+        std::fs::read(profile.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PartialConfig>(crate::install::strip_bom(&bytes)).ok())
+            .and_then(|cfg| cfg.settings)
+            .and_then(|s| s.update_channel)
+            .and_then(|s| Self::parse(&s))
+            .unwrap_or_else(|| Self::default_for_version(current))
     }
 }
 
@@ -510,21 +526,32 @@ fn fetch_and_verify_feed(
     Ok(Some(feed_bytes))
 }
 
-/// Returns the last state (reported by the caller); intermediate ones go to `report`.
-fn run(
+/// Fast feed-check timeouts before applying a staged update at startup / restart, so an offline
+/// or unreachable feed falls back quickly to the already-staged download.
+const REFRESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const REFRESH_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fetches and verifies the active channel feed (honoring any signed server-migration override
+/// and one-hop `feed_url` handoff). Returns `Ok(None)` when the channel has no release yet (404).
+fn fetch_latest_feed(
     settings: &Settings,
-    page: &Mutex<String>,
-    notes_slot: &Mutex<Option<String>>,
-    report: &dyn Fn(Status),
-) -> Result<Status, String> {
-    let ua = format!("Decibell/{} ({})", crate::VERSION, install::platform());
-    let baked_client = Client::new(settings.rule.clone(), ua.clone());
+    ua: &str,
+    timeouts: Option<(Duration, Duration)>,
+) -> Result<Option<(feed::Feed, Version, Option<Artifact>)>, String> {
+    let make_client = |rule: Rule| {
+        let client = Client::new(rule, ua);
+        match timeouts {
+            Some((connect, io)) => client.with_timeouts(connect, io),
+            None => client,
+        }
+    };
+    let baked_client = make_client(settings.rule.clone());
     let verified = settings.key.is_some();
 
     // If a previous Ed25519-verified feed migrated this channel to a new origin,
     // check it first and gracefully fall back to the baked URL if unreachable.
-    let (mut active_feed_url, mut feed_bytes) = if let Some(override_url) = read_feed_override(settings) {
-        let migrated_client = Client::new(settings.rule.any_https(), ua.clone());
+    let (mut active_feed_url, feed_bytes) = if let Some(override_url) = read_feed_override(settings) {
+        let migrated_client = make_client(settings.rule.any_https());
         let override_sig = sig_url_for(&override_url).ok_or("the migrated feed URL is malformed")?;
         match fetch_and_verify_feed(&migrated_client, &override_url, &override_sig, settings.key.as_ref()) {
             Ok(Some(bytes)) => (override_url, bytes),
@@ -534,7 +561,7 @@ fn run(
                     Some(bytes) => (settings.feed.clone(), bytes),
                     None => {
                         log::info!("[update] no native release has been published yet ({})", settings.feed);
-                        return Ok(Status::NotAvailable { checked_at: now_ms() });
+                        return Ok(None);
                     }
                 }
             }
@@ -544,7 +571,7 @@ fn run(
             Some(bytes) => (settings.feed.clone(), bytes),
             None => {
                 log::info!("[update] no native release has been published yet ({})", settings.feed);
-                return Ok(Status::NotAvailable { checked_at: now_ms() });
+                return Ok(None);
             }
         }
     };
@@ -559,19 +586,85 @@ fn run(
     {
         write_feed_override(settings, &next_url);
         if let Some(next_sig) = sig_url_for(&next_url) {
-            let migrated_client = Client::new(settings.rule.any_https(), ua.clone());
+            let migrated_client = make_client(settings.rule.any_https());
             if let Ok(Some(next_bytes)) = fetch_and_verify_feed(&migrated_client, &next_url, &next_sig, settings.key.as_ref())
                 && let Ok(parsed) = feed::parse(&next_bytes, &settings.repo, &settings.hosts, true)
             {
                 active_feed_url = next_url;
-                feed_bytes = next_bytes;
-                let _ = (&active_feed_url, &feed_bytes);
+                let _ = &active_feed_url;
                 feed = parsed.0;
                 version = parsed.1;
                 artifact = parsed.2;
             }
         }
     }
+
+    Ok(Some((feed, version, artifact)))
+}
+
+/// Before applying `staged`, checks the channel feed for a strictly newer release and, if one is
+/// available and verifies, downloads and stages it so the client jumps straight to the latest
+/// version in that channel instead of stepping through an older staged release first.
+///
+/// Falls back to `staged` on any network, verification, or download error so offline restarts
+/// still apply the already-verified download.
+pub fn refresh_staged(settings: &Settings, staged: Staged) -> Staged {
+    if settings.mode != Mode::SelfUpdate {
+        return staged;
+    }
+    let Some(staged_ver) = Version::parse(&staged.version) else {
+        return staged;
+    };
+    let ua = format!("Decibell/{} ({})", crate::VERSION, install::platform());
+    let feed = match fetch_latest_feed(settings, &ua, Some((REFRESH_CONNECT_TIMEOUT, REFRESH_IO_TIMEOUT))) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return staged,
+        Err(e) => {
+            log::info!("[update] pre-apply feed check skipped ({e}); applying staged {}", staged.version);
+            return staged;
+        }
+    };
+    let (_, version, artifact) = feed;
+    let text = version.to_string();
+    if version <= staged_ver || Failed::is(&settings.dir, &text) {
+        return staged;
+    }
+    let Some(artifact) = artifact else {
+        return staged;
+    };
+    log::info!(
+        "[update] newer version {text} is available (superseding staged {}); downloading before apply",
+        staged.version
+    );
+    let download_client = if settings.key.is_some() {
+        Client::new(settings.rule.any_https(), ua)
+    } else {
+        Client::new(settings.rule.clone(), ua)
+    };
+    match download(&download_client, settings, &text, &artifact, &|_| {}) {
+        Ok(newer) => newer,
+        Err(e) => {
+            log::warn!(
+                "[update] couldn't fetch newer {text} before apply ({e}); applying staged {}",
+                staged.version
+            );
+            staged
+        }
+    }
+}
+
+/// Returns the last state (reported by the caller); intermediate ones go to `report`.
+fn run(
+    settings: &Settings,
+    page: &Mutex<String>,
+    notes_slot: &Mutex<Option<String>>,
+    report: &dyn Fn(Status),
+) -> Result<Status, String> {
+    let ua = format!("Decibell/{} ({})", crate::VERSION, install::platform());
+    let verified = settings.key.is_some();
+    let Some((feed, version, artifact)) = fetch_latest_feed(settings, &ua, None)? else {
+        return Ok(Status::NotAvailable { checked_at: now_ms() });
+    };
 
     if let Ok(mut p) = page.lock() {
         *p = feed::release_page(&feed, &settings.repo, verified);
@@ -583,15 +676,25 @@ fn run(
     if version <= settings.current || Failed::is(&settings.dir, &text) {
         return Ok(Status::NotAvailable { checked_at: now_ms() });
     }
-    report(Status::Available { version: text.clone() });
     if settings.mode != Mode::SelfUpdate {
+        report(Status::Available { version: text.clone() });
         return Ok(Status::Available { version: text });
     }
     let artifact = artifact.ok_or("this update has no package for this system")?;
+    // Already staged and verified for this exact version and hash: return Downloaded directly
+    // without emitting an intermediate Available state (keeps periodic re-checks flicker-free).
+    if let Some(staged) = Staged::read(&settings.dir)
+        && staged.version == text
+        && staged.sha512 == artifact.sha512
+        && staged.verify(&settings.dir)
+    {
+        return Ok(Status::Downloaded { version: text });
+    }
+    report(Status::Available { version: text.clone() });
     let download_client = if verified {
         Client::new(settings.rule.any_https(), ua)
     } else {
-        baked_client
+        Client::new(settings.rule.clone(), ua)
     };
     download(&download_client, settings, &text, &artifact, report)?;
     Ok(Status::Downloaded { version: text })
@@ -626,21 +729,23 @@ fn file_name(artifact: &Artifact) -> Result<String, String> {
 }
 
 /// Downloads (resuming a partial download of the same file), checks size and SHA-512, stages it.
-fn download(client: &Client, settings: &Settings, version: &str, artifact: &Artifact, report: &dyn Fn(Status)) -> Result<(), String> {
+fn download(client: &Client, settings: &Settings, version: &str, artifact: &Artifact, report: &dyn Fn(Status)) -> Result<Staged, String> {
     let dir = &settings.dir;
     std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
     let name = file_name(artifact)?;
     let expected = feed::sha512(artifact)?;
 
     // Already here from an earlier check (electron-updater's cached download)?
-    if let Some(staged) = Staged::read(dir)
+    let previous_staged = Staged::read(dir);
+    if let Some(staged) = &previous_staged
         && staged.version == version
         && staged.sha512 == artifact.sha512
         && staged.verify(dir)
     {
-        return Ok(());
+        return Ok(staged.clone());
     }
-    Staged::clear(dir);
+    // Keep any previously staged version intact until the newer download verifies, so a failed
+    // or interrupted download never wipes an update that was already ready to install.
 
     let partial = dir.join(format!("{name}.partial"));
     let record = dir.join(format!("{name}.partial.json"));
@@ -677,10 +782,15 @@ fn download(client: &Client, settings: &Settings, version: &str, artifact: &Arti
     let landed = dir.join(&name);
     std::fs::rename(&partial, &landed).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&record);
-    Staged { version: version.to_string(), file: name, sha512: artifact.sha512.clone(), timeouts: 0 }
-        .write(dir)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let staged = Staged { version: version.to_string(), file: name.clone(), sha512: artifact.sha512.clone(), timeouts: 0 };
+    staged.write(dir).map_err(|e| e.to_string())?;
+    if let Some(prev) = previous_staged
+        && prev.file != name
+        && !prev.file.contains(['/', '\\'])
+    {
+        let _ = std::fs::remove_file(dir.join(&prev.file));
+    }
+    Ok(staged)
 }
 
 /// One request for what `partial` lacks, appended to it.
@@ -1180,7 +1290,7 @@ mod tests {
         assert_eq!(s.check_ended(at(30, 62), false), 6 * HOUR);
         // A timer that fired long past its deadline is a wake too (its notice may not come first).
         s.armed(at(30, 62), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(50, 0), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        assert_eq!(s.timer_fired(at(50, 0)), TimerFired::Rearm(WAKE_CHECK_DELAY));
         s.check_started(at(50, 30));
         assert_eq!(s.check_ended(at(50, 31), true), WAKE_CHECK_DELAY);
         s.check_started(at(50, 61));
@@ -1249,17 +1359,17 @@ mod tests {
         assert!(next[1..].iter().all(|n| *n == 6 * HOUR), "{next:?}");
     }
 
-    /// Rule 5: the timer that fires while a downloaded update waits for Restart fetches nothing and
-    /// is armed again for an interval, late or not.
+    /// Automatic checks keep running on schedule even when an update is already downloaded, so a
+    /// newer release in the same channel supersedes the staged download cleanly.
     #[test]
-    fn the_timer_is_skipped_and_armed_again_while_an_update_waits() {
+    fn the_timer_checks_on_schedule_and_waits_wake_delay_when_late() {
         let mut s = schedule();
         s.armed(at(0, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(6, 0), true), TimerFired::Rearm(6 * HOUR));
+        assert_eq!(s.timer_fired(at(6, 0)), TimerFired::Check);
         s.armed(at(6, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(20, 0), true), TimerFired::Rearm(6 * HOUR));
-        s.armed(at(20, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(26, 0), false), TimerFired::Check);
+        assert_eq!(s.timer_fired(at(20, 0)), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        s.armed(at(20, 0), WAKE_CHECK_DELAY);
+        assert_eq!(s.timer_fired(at(20, 30)), TimerFired::Check);
     }
 
     /// A wake counts from the last check's end by the wall clock (the timer underneath may not
@@ -1287,21 +1397,21 @@ mod tests {
     fn a_timer_that_fires_long_after_its_deadline_waits_the_wake_delay() {
         let mut s = schedule();
         s.armed(at(0, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(6, 2), false), TimerFired::Check);
+        assert_eq!(s.timer_fired(at(6, 2)), TimerFired::Check);
         s.armed(at(0, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(6, 0) + LATE_TIMER + Duration::from_secs(1), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        assert_eq!(s.timer_fired(at(6, 0) + LATE_TIMER + Duration::from_secs(1)), TimerFired::Rearm(WAKE_CHECK_DELAY));
         s.armed(at(0, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(14, 0), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        assert_eq!(s.timer_fired(at(14, 0)), TimerFired::Rearm(WAKE_CHECK_DELAY));
         // Its own timer then fires on time: the check.
         s.armed(at(14, 0), WAKE_CHECK_DELAY);
-        assert_eq!(s.timer_fired(at(14, 30), false), TimerFired::Check);
+        assert_eq!(s.timer_fired(at(14, 30)), TimerFired::Check);
         s.armed(at(10, 0), 6 * HOUR);
-        assert_eq!(s.timer_fired(at(15, 0), false), TimerFired::Check, "the clock went back an hour");
+        assert_eq!(s.timer_fired(at(15, 0)), TimerFired::Check, "the clock went back an hour");
         // A check drops the pending deadline: a timer that fires anyway is not taken as late.
         s.armed(at(0, 0), 6 * HOUR);
         s.check_started(at(0, 0));
         s.check_ended(at(0, 1), false);
-        assert_eq!(s.timer_fired(at(30, 0), false), TimerFired::Check);
+        assert_eq!(s.timer_fired(at(30, 0)), TimerFired::Check);
     }
 
     /// An automatic check that could not start: behind one under way, that one arms the timer; when
@@ -1388,5 +1498,88 @@ mod tests {
         let (_, second) = statuses(&updater);
         assert_eq!(second, Status::Downloaded { version: "9.9.9".into() });
         assert_eq!(old_hits.load(Ordering::SeqCst), 1, "persisted override bypassed old GitHub");
+    }
+
+    #[test]
+    fn recheck_supersedes_staged_version_and_preserves_old_staged_on_download_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1_payload = b"decibell-99.1.0-installer".to_vec();
+        let v3_payload = b"decibell-99.3.0-installer-latest".to_vec();
+        let rel = Arc::new(Mutex::new(release("", "99.1.0", v1_payload.clone(), &v1_payload)));
+        let (fixture, downloads) = github(rel.clone(), 0, 0);
+        *rel.lock().unwrap() = release(&fixture.base, "99.1.0", v1_payload.clone(), &v1_payload);
+
+        let updater = Updater::new(settings(&fixture.base, dir.path(), Mode::SelfUpdate, true));
+        let (_, first) = statuses(&updater);
+        assert_eq!(first, Status::Downloaded { version: "99.1.0".into() });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // Re-checking while feed is still 99.1.0 emits no Available flicker and downloads nothing.
+        let (seen, second) = statuses(&updater);
+        assert_eq!(seen, vec![Status::Checking]);
+        assert_eq!(second, Status::Downloaded { version: "99.1.0".into() });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // If 99.3.0 has a bad checksum, the already-staged 99.1.0 stays intact on disk.
+        *rel.lock().unwrap() = release(&fixture.base, "99.3.0", b"corrupt".to_vec(), &v3_payload);
+        let (_, failed) = statuses(&updater);
+        assert!(matches!(failed, Status::Error { .. }), "{failed:?}");
+        let kept = Staged::read(dir.path()).expect("previous staged version preserved");
+        assert_eq!(kept.version, "99.1.0");
+        assert!(kept.verify(dir.path()));
+
+        // Once 99.3.0 verifies cleanly, it atomically supersedes 99.1.0 (skipping 99.2.0) and
+        // deletes the superseded installer file.
+        *rel.lock().unwrap() = release(&fixture.base, "99.3.0", v3_payload.clone(), &v3_payload);
+        let (_, upgraded) = statuses(&updater);
+        assert_eq!(upgraded, Status::Downloaded { version: "99.3.0".into() });
+        let staged = Staged::read(dir.path()).expect("newer staged version");
+        assert_eq!(staged.version, "99.3.0");
+        assert!(staged.verify(dir.path()));
+        assert!(!dir.path().join("Decibell-99.1.0.bin").exists(), "old staged file removed");
+    }
+
+    #[test]
+    fn refresh_staged_jumps_to_latest_and_falls_back_when_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1_payload = b"staged-99.1.0".to_vec();
+        let v5_payload = b"latest-99.5.0".to_vec();
+        let rel = Arc::new(Mutex::new(release("", "99.1.0", v1_payload.clone(), &v1_payload)));
+        let (fixture, _) = github(rel.clone(), 0, 0);
+        *rel.lock().unwrap() = release(&fixture.base, "99.1.0", v1_payload.clone(), &v1_payload);
+
+        let cfg = settings(&fixture.base, dir.path(), Mode::SelfUpdate, true);
+        let updater = Updater::new(cfg.clone());
+        assert_eq!(statuses(&updater).1, Status::Downloaded { version: "99.1.0".into() });
+        let staged_v1 = Staged::read(dir.path()).unwrap();
+
+        // Feed still at 99.1.0: refresh_staged keeps 99.1.0 untouched.
+        assert_eq!(refresh_staged(&cfg, staged_v1.clone()), staged_v1);
+
+        // Feed jumps straight to 99.5.0: refresh_staged downloads 99.5.0 before apply.
+        *rel.lock().unwrap() = release(&fixture.base, "99.5.0", v5_payload.clone(), &v5_payload);
+        let refreshed = refresh_staged(&cfg, staged_v1.clone());
+        assert_eq!(refreshed.version, "99.5.0");
+        assert!(refreshed.verify(dir.path()));
+        assert!(!dir.path().join("Decibell-99.1.0.bin").exists());
+
+        // Offline / unreachable feed: falls back immediately to the already-staged 99.5.0.
+        let offline = settings("http://127.0.0.1:9", dir.path(), Mode::SelfUpdate, true);
+        assert_eq!(refresh_staged(&offline, refreshed.clone()), refreshed);
+    }
+
+    #[test]
+    fn channel_for_profile_reads_config_json_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let stable = Version::parse("0.9.20").unwrap();
+        let rc = Version::parse("0.9.20-rc.1").unwrap();
+        assert_eq!(Channel::for_profile(dir.path(), &stable), Channel::Stable);
+        assert_eq!(Channel::for_profile(dir.path(), &rc), Channel::Beta);
+
+        std::fs::write(dir.path().join("config.json"), r#"{"settings":{"update_channel":"beta"}}"#).unwrap();
+        assert_eq!(Channel::for_profile(dir.path(), &stable), Channel::Beta);
+
+        std::fs::write(dir.path().join("config.json"), r#"{"settings":{"update_channel":"stable"}}"#).unwrap();
+        assert_eq!(Channel::for_profile(dir.path(), &rc), Channel::Stable);
     }
 }

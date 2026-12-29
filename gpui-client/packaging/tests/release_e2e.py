@@ -444,8 +444,9 @@ def updater_cases(binary, work, key, public):
           f"{len(times)} fetches, delay after wake {round(delay, 3)}s")
     gh.server.close()
 
-    # 12. Rule 5 (a24 (9), F5): while a downloaded update waits for Restart, the timer fetches
-    #     nothing and is armed again each time (the chip stays "Update ready").
+    # 12. While a downloaded update waits for Restart, automatic checks still poll the feed so a
+    #     newer release in the same channel supersedes it cleanly, without flickering UI when the
+    #     channel version hasn't changed.
     gh = FakeGitHub(key, "9.9.9", payload)
     profile, env = profile_env("recheck-downloaded")
     env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
@@ -455,17 +456,14 @@ def updater_cases(binary, work, key, public):
     def downloaded_and_waited(ls):
         if not downloaded_at and any(l == 'decibell: update Downloaded { version: "9.9.9" }' for l in ls):
             downloaded_at.append(time.monotonic())
-        return bool(downloaded_at) and time.monotonic() - downloaded_at[0] >= 4.2
+        return bool(downloaded_at) and len(gh.feed_times) >= 3 and time.monotonic() - downloaded_at[0] >= 3.2
 
     lines, _ = run_app(binary, profile, env, downloaded_and_waited)
-    s = states(lines)
     at = lines.index('decibell: update Downloaded { version: "9.9.9" }') if downloaded_at else len(lines)
-    timers = [l for l in lines[at:] if l.startswith("decibell: update-timer ")]
     after = [x for x in states(lines[at + 1:]) if not x.startswith(("relaunch", "notice"))]
-    check("updater: while a download waits for Restart the timer fetches nothing and goes again",
-          bool(downloaded_at) and len(gh.feed_times) == 1 and gh.downloads == 1 and after == []
-          and len(timers) >= 3 and all(t == "decibell: update-timer 1500 ms" for t in timers),
-          f"{len(gh.feed_times)} feed fetch(es), states after Downloaded {after}, timers after it {timers}")
+    check("updater: while a download waits for Restart the timer keeps polling without flickering or re-downloading",
+          bool(downloaded_at) and len(gh.feed_times) >= 3 and gh.downloads == 1 and after == [],
+          f"{len(gh.feed_times)} feed fetch(es), {gh.downloads} download(s), states after Downloaded {after}")
     gh.server.close()
 
     # 13. Rule 6 (F5): a package manager's install has found an update; the automatic checks after

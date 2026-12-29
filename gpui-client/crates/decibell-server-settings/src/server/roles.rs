@@ -13,7 +13,8 @@ use decibell_model::regional::Regional;
 use decibell_model::save_echo::EchoSave;
 use decibell_model::stores::community::{Member, Role};
 use decibell_model::stores::permissions::{
-    EDITABLE_PERMISSIONS, PERMISSION_GROUPS, compute_effective_permissions, has_bits, may_set_role, member_level, perm, toggle_bit,
+    EDITABLE_PERMISSIONS, EditablePermission, PERMISSION_GROUPS, compute_effective_permissions, has_bits, may_set_role,
+    member_level, perm, toggle_bit,
 };
 use decibell_model::{Model, ServerId, Uid};
 use decibell_text::input::{InputEvent, InputState};
@@ -98,6 +99,16 @@ impl Section {
 pub struct SentRole {
     pub role_id: Option<i64>,
     pub fields: RoleFields,
+}
+
+/// Server-wide label and description for a role permission (`VIEW_CHANNEL` applies to all channels
+/// by default at the role level, whereas per-channel overwrites target a single channel).
+fn role_perm_copy(p: &EditablePermission) -> (&'static str, &'static str) {
+    if p.bit == perm::VIEW_CHANNEL {
+        ("View Channels", "See channels by default (excluding private channels).")
+    } else {
+        (p.label, p.description)
+    }
 }
 
 fn perm_count(mask: u64) -> i64 {
@@ -1332,7 +1343,10 @@ impl RolesTab {
         let q = query.trim().to_lowercase();
         let matches = |label: &str, description: &str| q.is_empty() || label.to_lowercase().contains(&q) || description.to_lowercase().contains(&q);
         let admin = has_bits(fields.permissions, perm::ADMINISTRATOR);
-        let any_match = EDITABLE_PERMISSIONS.iter().any(|p| matches(p.label, p.description));
+        let any_match = EDITABLE_PERMISSIONS.iter().any(|p| {
+            let (label, desc) = role_perm_copy(p);
+            matches(label, desc)
+        });
         let theme = cx.theme();
         let mut out = div().flex().flex_col().gap_7().child(
             div()
@@ -1423,7 +1437,13 @@ impl RolesTab {
             out = out.child(div().child(div().mb_2p5().child(SectionLabel::new("Hierarchy"))).child(card));
         }
         for group in PERMISSION_GROUPS {
-            let rows: Vec<_> = EDITABLE_PERMISSIONS.iter().filter(|p| p.group == group && matches(p.label, p.description)).collect();
+            let rows: Vec<_> = EDITABLE_PERMISSIONS
+                .iter()
+                .filter(|p| {
+                    let (label, desc) = role_perm_copy(p);
+                    p.group == group && matches(label, desc)
+                })
+                .collect();
             if rows.is_empty() {
                 continue;
             }
@@ -1432,11 +1452,12 @@ impl RolesTab {
             for (i, p) in rows.into_iter().enumerate() {
                 let on = has_bits(fields.permissions, p.bit);
                 let bit = p.bit;
+                let (label, description) = role_perm_copy(p);
                 let weak = cx.weak_entity();
                 card = card.child(perm_row(
                     ("perm", bit),
-                    p.label,
-                    p.description,
+                    label,
+                    description,
                     on,
                     !editable,
                     move |_, cx| {
