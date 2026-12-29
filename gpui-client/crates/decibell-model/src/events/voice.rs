@@ -229,6 +229,8 @@ pub fn voice_force_notify(model: &Model, p: &VoiceForceNotifyPayload, cx: &mut A
         act::enter_channel(model, (server, channel.clone()), false, false, cx);
         let uids: Vec<Uid> = voice.participants.read(cx).uids().collect();
         act::apply_saved_gains(model, uids, cx);
+        // Plays even while deafened (cues bypass the deafen voice gate in OutputMix).
+        play(model, Sound::VoiceMoved, cx);
         let name = model
             .community(server, cx)
             .and_then(|c| c.channels.read(cx).get(&channel).map(|c| c.name.clone()))

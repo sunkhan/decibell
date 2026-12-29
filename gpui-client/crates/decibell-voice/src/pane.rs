@@ -188,8 +188,8 @@ impl VoicePane {
         let stats = cx.new(HeaderStats::new);
         let pane_weak = cx.weak_entity();
         let dock = cx.new(|cx| {
-            Dock::new(false, cx).with_on_hover(move |hovered, cx| {
-                let _ = pane_weak.update(cx, |this, cx| this.set_dock_hovered(hovered, cx));
+            Dock::new(false, cx).with_on_hover(move |hovered, win_hovered, cx| {
+                let _ = pane_weak.update(cx, |this, cx| this.set_dock_hovered(hovered, win_hovered, cx));
             })
         });
         // Posters are kept while the voice view shows; also clear voice-view fullscreen if this
@@ -514,7 +514,22 @@ impl VoicePane {
         }
     }
 
-    fn set_pane_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn chrome_visible(&self, cx: &App) -> bool {
+        let popover_open = self.chrome_popover_open(cx);
+        if self.shown.fullscreen {
+            self.fs_chrome_awake
+                || (self.window_hovered && (self.header_hovered || self.dock_hovered || self.utility_dock_hovered))
+                || popover_open
+        } else {
+            (self.window_hovered
+                && (self.pane_hovered || self.header_hovered || self.dock_hovered || self.utility_dock_hovered))
+                || popover_open
+        }
+    }
+
+    fn set_pane_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        let hovered = hovered && win_hovered;
         if self.pane_hovered != hovered {
             self.pane_hovered = hovered;
             if !hovered && self.shown.fullscreen {
@@ -525,30 +540,38 @@ impl VoicePane {
         }
     }
 
-    fn set_header_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn set_header_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        // Ignore hover-enter fired while the chrome is already sliding away (e.g. a sliding bar
+        // sweeping across a stationary or frozen off-window pointer position).
+        let hovered = hovered && win_hovered && self.chrome_visible(cx);
         if self.header_hovered != hovered {
             self.header_hovered = hovered;
-            if !hovered && self.shown.fullscreen && self.window_hovered {
+            if !hovered && self.shown.fullscreen && win_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
         }
     }
 
-    fn set_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn set_dock_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        let hovered = hovered && win_hovered && self.chrome_visible(cx);
         if self.dock_hovered != hovered {
             self.dock_hovered = hovered;
-            if !hovered && self.shown.fullscreen && self.window_hovered {
+            if !hovered && self.shown.fullscreen && win_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
         }
     }
 
-    fn set_utility_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn set_utility_dock_hovered(&mut self, hovered: bool, win_hovered: bool, cx: &mut Context<Self>) {
+        self.window_hovered = win_hovered;
+        let hovered = hovered && win_hovered && self.chrome_visible(cx);
         if self.utility_dock_hovered != hovered {
             self.utility_dock_hovered = hovered;
-            if !hovered && self.shown.fullscreen && self.window_hovered {
+            if !hovered && self.shown.fullscreen && win_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
@@ -667,9 +690,11 @@ impl Render for VoicePane {
         .size_full();
 
         let win_hovered = window.is_window_hovered();
-        if !win_hovered && self.window_hovered {
-            self.fs_hide_timer = None;
-            self.fs_chrome_awake = false;
+        if !win_hovered {
+            if self.window_hovered {
+                self.fs_hide_timer = None;
+                self.fs_chrome_awake = false;
+            }
             self.pane_hovered = false;
             self.header_hovered = false;
             self.dock_hovered = false;
@@ -677,12 +702,7 @@ impl Render for VoicePane {
         }
         self.window_hovered = win_hovered;
 
-        let popover_open = self.chrome_popover_open(cx);
-        let chrome_visible = if s.fullscreen {
-            self.fs_chrome_awake || self.header_hovered || self.dock_hovered || self.utility_dock_hovered || popover_open
-        } else {
-            self.pane_hovered || self.header_hovered || self.dock_hovered || self.utility_dock_hovered || popover_open
-        };
+        let chrome_visible = self.chrome_visible(cx);
         let chrome_t = motion::transition_flag(window, cx, "voice-chrome-hover", chrome_visible, CHROME_TRANSITION);
 
         // Smooth shrink animation when unfocusing a stream back to the grid. Rendered in-tree
@@ -811,7 +831,9 @@ impl Render for VoicePane {
                 .right_0()
                 .top(px(offset_y))
                 .opacity(chrome_t)
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_header_hovered(*hovered, cx)))
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_header_hovered(*hovered, window.is_window_hovered(), cx)
+                }))
                 .child(self.header(&s, cx))
         });
         let body: AnyElement = match (s.focused, &self.focus) {
@@ -926,8 +948,8 @@ impl Render for VoicePane {
             div()
                 .id("focus-utility-dock")
                 .occlude()
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.set_utility_dock_hovered(*hovered, cx)
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.set_utility_dock_hovered(*hovered, window.is_window_hovered(), cx)
                 }))
                 .flex()
                 .flex_none()
@@ -968,9 +990,12 @@ impl Render for VoicePane {
             .flex()
             .flex_col()
             .bg(pane_bg)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_pane_hovered(*hovered, cx)))
-            .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, cx| {
-                if !this.shown.fullscreen {
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.set_pane_hovered(*hovered, window.is_window_hovered(), cx)
+            }))
+            .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, window, cx| {
+                this.window_hovered = window.is_window_hovered();
+                if !this.shown.fullscreen || !this.window_hovered {
                     return;
                 }
                 let kbm_engaged = this.shown.focused.is_some_and(|uid| {

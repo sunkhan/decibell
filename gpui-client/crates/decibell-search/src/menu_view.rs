@@ -10,6 +10,7 @@ use std::time::Duration;
 use decibell_common::UserAvatar;
 use decibell_model::chat::search::{Day, HasKind};
 use decibell_model::regional::Regional;
+use decibell_model::stores::community::ChannelKind;
 use decibell_text::{Engine, FontSpec, TextStyle, Wrapping};
 use decibell_ui::popover::visible_window_bounds;
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, Switch, motion};
@@ -253,7 +254,13 @@ impl SearchBox {
                     .child(Icon::new(IconName::SettingsUsers).size(px(15.)).color(ink.accent))
                     .child(div().flex_1().child(Label::new("@everyone / @here").size(13.).weight(500.).color(ink.primary).nowrap())),
                 Row::Channel(c) => {
-                    let icon = if c.encrypted { IconName::SettingsLock } else { IconName::SettingsHash };
+                    let icon = if c.encrypted {
+                        IconName::SettingsLock
+                    } else if c.kind == ChannelKind::Forum {
+                        IconName::ChatForum
+                    } else {
+                        IconName::SettingsHash
+                    };
                     let side: AnyElement = if Some(&c.id) == self.channel.as_ref() {
                         Label::new("this channel").size(12.).color(ink.muted).nowrap().into_any_element()
                     } else {

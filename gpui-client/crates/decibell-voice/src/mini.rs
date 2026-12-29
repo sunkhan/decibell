@@ -22,7 +22,10 @@ use decibell_model::stores::layout::{PIP_WIDTH_MAX, PIP_WIDTH_MIN, PipCorner};
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, CubicBezier, Transition};
-use decibell_ui::{ActiveTheme as _, Icon, IconName, Label, Placed, Placement, title_tooltip};
+use decibell_ui::{
+    ActiveTheme as _, ContextMenu, DismissEvent, Icon, IconName, Label, MenuEntry, MenuItem, Placed, Placement, Toast,
+    Toasts, title_tooltip,
+};
 use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, IntoElement, MouseButton,
@@ -206,6 +209,8 @@ pub struct MiniPlayer {
     spring: Option<Spring>,
     resize: Option<Resize>,
     entrance: Option<(Instant, Bounds<Pixels>)>,
+    /// Right-click context menu anchor (window coordinates), when open.
+    context_menu: Option<Point<Pixels>>,
     /// The streamer's nickname in the voice session's community (the label).
     nickname: NicknameWatch,
     _subs: Vec<gpui::Subscription>,
@@ -261,6 +266,7 @@ impl MiniPlayer {
             spring: None,
             resize: None,
             entrance: None,
+            context_menu: None,
             nickname: NicknameWatch::default(),
             _subs: subs,
             _watch: watch,
@@ -311,6 +317,7 @@ impl MiniPlayer {
             self.spring = None;
             self.resize = None;
             self.entrance = None;
+            self.context_menu = None;
             if self.visible && !away_from_stream {
                 // Only arm the grow-out transition when returning to the stream view, not when dismissed.
                 if let Some(ui) = VoiceUi::try_global(cx) {
@@ -365,7 +372,25 @@ impl MiniPlayer {
     /// Dismisses the mini player without stopping the watched stream. Returning to the stream
     /// view and navigating away again brings it back.
     fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         VoiceUi::global(cx).update(cx, |u, cx| u.dismiss_mini(cx));
+        self.follow_now(cx);
+    }
+
+    /// Permanently turns off the mini player setting (same toggle as Settings → Codecs).
+    fn disable_permanently(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let settings = Model::global(cx).settings.clone();
+        settings.update(cx, |s, cx| s.change(|v| v.mini_player_enabled = false, cx));
+        Toasts::push(
+            cx,
+            Toast::info("Mini player turned off")
+                .body("Re-enable it anytime in Settings → Codecs.")
+                .action("Undo", |_, cx| {
+                    let settings = Model::global(cx).settings.clone();
+                    settings.update(cx, |s, cx| s.change(|v| v.mini_player_enabled = true, cx));
+                }),
+        );
         self.follow_now(cx);
     }
 
@@ -785,11 +810,47 @@ impl Render for MiniPlayer {
                     mini.spring = None;
                     mini.entrance = None;
                     mini.ghost_timer = None;
+                    mini.context_menu = None;
                     mini.resize = Some(Resize { width });
                     cx.notify();
                 }),
             )
             .child(l_indicator);
+
+        let context_menu = self.context_menu.map(|at| {
+            let mut menu = ContextMenu::new("mini-player-menu", at)
+                .on_dismiss(cx.listener(|mini, _: &DismissEvent, _, cx| {
+                    if mini.context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .entry(
+                    MenuItem::new("Return to stream")
+                        .icon(IconName::StageExpand)
+                        .on_click(|_: &ClickEvent, _, cx| MiniPlayer::expand(cx)),
+                );
+            if !own {
+                menu = menu.entry(
+                    MenuItem::new(if muted { "Unmute stream" } else { "Mute stream" })
+                        .icon(if muted { IconName::ContentVolume } else { IconName::ContentVolumeMuted })
+                        .on_click(|_: &ClickEvent, _, cx| {
+                            VoiceUi::global(cx).update(cx, |ui, cx| ui.toggle_stream_mute(cx));
+                        }),
+                );
+            }
+            menu.entry(
+                MenuItem::new("Hide for now")
+                    .icon(IconName::StageEyeOff)
+                    .on_click(cx.listener(|mini, _: &ClickEvent, _, cx| mini.dismiss(cx))),
+            )
+            .entry(MenuEntry::Separator)
+            .entry(
+                MenuItem::new("Turn off mini player")
+                    .icon(IconName::SettingsSlash)
+                    .danger()
+                    .on_click(cx.listener(|mini, _: &ClickEvent, _, cx| mini.disable_permanently(cx))),
+            )
+        });
 
         let border_color = if dragging { theme.color_accent.opacity(0.55) } else { white(0.13) };
         let mini = div()
@@ -812,8 +873,20 @@ impl Render for MiniPlayer {
                     let p = point(f32::from(e.position.x), f32::from(e.position.y));
                     mini.spring = None;
                     mini.entrance = None;
+                    mini.context_menu = None;
                     mini.drag = Some(Drag::new(point(p.x - snapped_pos.x, p.y - snapped_pos.y), p, snapped_pos));
                     mini.arm_ghost_timer(cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|mini, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    mini.drag = None;
+                    mini.ghost_timer = None;
+                    mini.resize = None;
+                    mini.context_menu = Some(e.position);
                     cx.notify();
                 }),
             )
@@ -839,7 +912,8 @@ impl Render for MiniPlayer {
             .children(rest_pill)
             .children(hover_bar)
             .child(grip)
-            .children(track);
+            .children(track)
+            .children(context_menu);
 
         let mini_layer = decibell_ui::layer(
             5,

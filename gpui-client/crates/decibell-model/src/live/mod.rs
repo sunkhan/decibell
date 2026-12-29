@@ -69,6 +69,7 @@ pub enum Sound {
     Disconnect,
     UserJoin,
     UserLeave,
+    VoiceMoved,
     Mute,
     Unmute,
     Deafen,
@@ -84,7 +85,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
 
     pub const ALL: [Sound; Self::COUNT] = [
         Sound::Message,
@@ -94,6 +95,7 @@ impl Sound {
         Sound::Disconnect,
         Sound::UserJoin,
         Sound::UserLeave,
+        Sound::VoiceMoved,
         Sound::Mute,
         Sound::Unmute,
         Sound::Deafen,
@@ -118,6 +120,7 @@ impl Sound {
             Sound::Disconnect => "disconnect",
             Sound::UserJoin => "user_join",
             Sound::UserLeave => "user_leave",
+            Sound::VoiceMoved => "voice_moved",
             Sound::Mute => "mute",
             Sound::Unmute => "unmute",
             Sound::Deafen => "deafen",
@@ -142,6 +145,7 @@ impl Sound {
             Sound::Disconnect => "Voice Disconnect",
             Sound::UserJoin => "User Joined",
             Sound::UserLeave => "User Left",
+            Sound::VoiceMoved => "Moved to Channel",
             Sound::Mute => "Mute",
             Sound::Unmute => "Unmute",
             Sound::Deafen => "Deafen",
@@ -166,6 +170,7 @@ impl Sound {
             Sound::Disconnect => "You left a voice channel",
             Sound::UserJoin => "Someone joined your voice channel",
             Sound::UserLeave => "Someone left your voice channel",
+            Sound::VoiceMoved => "Another user moved you to a different voice channel",
             Sound::Mute => "Microphone muted",
             Sound::Unmute => "Microphone unmuted",
             Sound::Deafen => "Audio deafened",
@@ -184,7 +189,9 @@ impl Sound {
     pub const fn category(self) -> SoundCategory {
         match self {
             Sound::Message | Sound::Mention | Sound::Dm => SoundCategory::Notifications,
-            Sound::Connect | Sound::Disconnect | Sound::UserJoin | Sound::UserLeave => SoundCategory::Voice,
+            Sound::Connect | Sound::Disconnect | Sound::UserJoin | Sound::UserLeave | Sound::VoiceMoved => {
+                SoundCategory::Voice
+            }
             Sound::Mute
             | Sound::Unmute
             | Sound::Deafen
@@ -209,6 +216,7 @@ impl Sound {
             Sound::Disconnect => "sounds/disconnect.wav",
             Sound::UserJoin => "sounds/user_join.wav",
             Sound::UserLeave => "sounds/user_leave.wav",
+            Sound::VoiceMoved => "sounds/voice_moved.wav",
             Sound::Mute => "sounds/mute.wav",
             Sound::Unmute => "sounds/unmute.wav",
             Sound::Deafen => "sounds/deafen.wav",

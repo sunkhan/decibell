@@ -122,9 +122,10 @@ struct Grow {
     from_tile: bool,
 }
 
-/// `transform 340ms cubic-bezier(0.34, 1.32, 0.64, 1)` (the mini-player's own entrance curve).
-const GROW: Duration = Duration::from_millis(340);
-const GROW_EASE: motion::CubicBezier = motion::CubicBezier::new(0.34, 1.32, 0.64, 1.);
+/// Smooth expand out of the mini-player: decelerates cleanly into the stage rect without
+/// overshoot (an overshoot curve pushes the card past `to.left()` over the channels sidebar).
+const GROW: Duration = Duration::from_millis(300);
+const GROW_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
 /// Smooth zoom-expand when clicking a stream tile in the voice grid.
 const TILE_FOCUS: Duration = Duration::from_millis(260);
 const TILE_FOCUS_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
@@ -1375,6 +1376,12 @@ impl Render for FocusView {
                                 .top(grow.from.top() - origin.y)
                                 .child(build_card(grow.from.size, fit, radius, cx)),
                         );
+                    } else {
+                        grow_layer = Some(decibell_ui::layer(
+                            5,
+                            decibell_ui::Placed::new(decibell_ui::Placement::At(grow.from.origin))
+                                .child(build_card(grow.from.size, Fit::Contain, radius, cx)),
+                        ));
                     }
                 }
                 Some(to) => {
@@ -1406,7 +1413,10 @@ impl Render for FocusView {
                                     .child(card),
                             );
                         } else {
-                            grow_layer = Some(decibell_ui::layer(5, gpui::anchored().position(at).child(card)));
+                            grow_layer = Some(decibell_ui::layer(
+                                5,
+                                decibell_ui::Placed::new(decibell_ui::Placement::At(at)).child(card),
+                            ));
                         }
                         window.request_animation_frame();
                     }

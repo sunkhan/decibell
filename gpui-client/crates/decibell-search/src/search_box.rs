@@ -254,7 +254,7 @@ impl SearchBox {
             .list()
             .iter()
             .filter(|c| is_searchable_channel(c, is_owner))
-            .map(|c: &Channel| ChannelRef { id: c.id.clone(), name: c.name.clone(), encrypted: c.encrypted })
+            .map(|c: &Channel| ChannelRef { id: c.id.clone(), name: c.name.clone(), encrypted: c.encrypted, kind: c.kind })
             .collect();
         let roster = community.roster.read(cx);
         let mut held: Vec<&Member> = roster.members().values().collect();
@@ -644,11 +644,15 @@ impl SearchBox {
             }
             SearchFilter::MentionsEveryone => ("mentions", "@everyone".into()),
             SearchFilter::In { channel } => {
-                let name = self
+                let found = self
                     .server
                     .and_then(|s| self.model.community(s, cx))
-                    .and_then(|c| c.channels.read(cx).get(channel).map(|c| c.name.clone()));
-                ("in", format!("#{}", name.as_deref().unwrap_or("deleted-channel")).into())
+                    .and_then(|c| c.channels.read(cx).get(channel).cloned());
+                match found {
+                    Some(c) if c.kind == decibell_model::stores::community::ChannelKind::Forum => ("in", c.name),
+                    Some(c) => ("in", format!("#{}", c.name).into()),
+                    None => ("in", "#deleted-channel".into()),
+                }
             }
             SearchFilter::Has(kind) => ("has", kind.label().to_lowercase().into()),
             SearchFilter::Inside => ("match", "inside words".into()),
@@ -723,8 +727,25 @@ impl Render for SearchBox {
         let has_content = !self.draft.text.is_empty() || !self.draft.filters.is_empty();
         let scrolled = self.chips_scroll.offset().x < px(0.);
 
-        let texts: Vec<(&'static str, SharedString)> = self.draft.filters.iter().map(|f| self.chip_text(f, cx)).collect();
-        let chips: Vec<gpui::AnyElement> = texts.into_iter().enumerate().map(|(index, (op, value))| chip(index, op, value, cx)).collect();
+        let chips: Vec<gpui::AnyElement> = self
+            .draft
+            .filters
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                let (op, value) = self.chip_text(f, cx);
+                let icon = match f {
+                    SearchFilter::In { channel } => self
+                        .server
+                        .and_then(|s| self.model.community(s, cx))
+                        .and_then(|c| c.channels.read(cx).get(channel).map(|c| c.kind))
+                        .filter(|&k| k == decibell_model::stores::community::ChannelKind::Forum)
+                        .map(|_| IconName::ChatForum),
+                    _ => None,
+                };
+                chip(index, op, icon, value, cx)
+            })
+            .collect();
 
         let menu_bounds = self.menu_bounds.clone();
         let box_ = div()
@@ -870,8 +891,8 @@ impl SearchBox {
     }
 }
 
-/// A chip (`Chip`): `op:` muted, the value, a remove button.
-fn chip(index: usize, op: &'static str, value: SharedString, cx: &Context<SearchBox>) -> gpui::AnyElement {
+/// A chip (`Chip`): `op:` muted, optional value icon, the value, a remove button.
+fn chip(index: usize, op: &'static str, icon: Option<IconName>, value: SharedString, cx: &Context<SearchBox>) -> gpui::AnyElement {
     let theme = cx.theme();
     let group: SharedString = format!("search-chip-x-{index}").into();
     div()
@@ -887,6 +908,9 @@ fn chip(index: usize, op: &'static str, value: SharedString, cx: &Context<Search
         .pl_1p5()
         .pr_0p5()
         .child(div().flex_none().child(Label::new(format!("{op}:")).size(12.).weight(500.).tracking(0.).color(theme.color_text_muted).nowrap()))
+        .when_some(icon, |this, icon| {
+            this.child(Icon::new(icon).size(px(11.)).color(theme.color_text_primary))
+        })
         .child(div().min_w_0().child(Label::new(value).size(12.).weight(500.).tracking(0.).color(theme.color_text_primary).truncate()))
         .child(
             div()

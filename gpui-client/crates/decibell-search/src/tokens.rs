@@ -94,12 +94,13 @@ pub struct MemberRef {
     pub nickname: SharedString,
 }
 
-/// A text channel an `in:` can name.
+/// A text or forum channel an `in:` can name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelRef {
     pub id: ChannelId,
     pub name: SharedString,
     pub encrypted: bool,
+    pub kind: ChannelKind,
 }
 
 /// A community role a `mentions:` filter can name.
@@ -310,9 +311,9 @@ mod tests {
                 RoleRef { id: 11, name: "Raiders".into(), color: 0xe74c3c },
             ],
             channels: vec![
-                ChannelRef { id: "general".into(), name: "general".into(), encrypted: false },
-                ChannelRef { id: "off-topic".into(), name: "off-topic".into(), encrypted: false },
-                ChannelRef { id: "vault".into(), name: "vault".into(), encrypted: true },
+                ChannelRef { id: "general".into(), name: "general".into(), encrypted: false, kind: ChannelKind::Text },
+                ChannelRef { id: "off-topic".into(), name: "off-topic".into(), encrypted: false, kind: ChannelKind::Text },
+                ChannelRef { id: "vault".into(), name: "vault".into(), encrypted: true, kind: ChannelKind::Text },
             ],
         }
     }

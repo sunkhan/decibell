@@ -734,13 +734,14 @@ pub(crate) mod tests {
     pub(crate) static ROUTER_TESTS: Mutex<()> = Mutex::new(());
 
     /// The native client's interface sound files (`gpui-client/assets/sounds`).
-    pub(crate) const FILES: [(&str, &[u8]); 14] = [
+    pub(crate) const FILES: [(&str, &[u8]); 15] = [
         ("mute", include_bytes!("../../../../gpui-client/assets/sounds/mute.wav")),
         ("unmute", include_bytes!("../../../../gpui-client/assets/sounds/unmute.wav")),
         ("deafen", include_bytes!("../../../../gpui-client/assets/sounds/deafen.wav")),
         ("undeafen", include_bytes!("../../../../gpui-client/assets/sounds/undeafen.wav")),
         ("user_join", include_bytes!("../../../../gpui-client/assets/sounds/user_join.wav")),
         ("user_leave", include_bytes!("../../../../gpui-client/assets/sounds/user_leave.wav")),
+        ("voice_moved", include_bytes!("../../../../gpui-client/assets/sounds/voice_moved.wav")),
         ("stream_start", include_bytes!("../../../../gpui-client/assets/sounds/stream_start.wav")),
         ("stream_stop", include_bytes!("../../../../gpui-client/assets/sounds/stream_stop.wav")),
         ("connect", include_bytes!("../../../../gpui-client/assets/sounds/connect.wav")),

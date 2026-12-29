@@ -1056,6 +1056,7 @@ fn heading(channel: &ChannelId, first: bool, rows: &Rc<Rows>, ink: &Ink) -> AnyE
     let found = rows.channels.iter().find(|c| c.id == *channel);
     let name: SharedString = found.map_or_else(|| "deleted-channel".into(), |c| c.name.clone());
     let encrypted = found.is_some_and(|c| c.encrypted);
+    let is_forum = found.is_some_and(|c| c.kind == decibell_model::stores::community::ChannelKind::Forum);
     let server = rows.server;
     let target = channel.clone();
     let hovered = rows.hovered.borrow().as_ref() == Some(channel);
@@ -1087,7 +1088,11 @@ fn heading(channel: &ChannelId, first: bool, rows: &Rc<Rows>, ink: &Ink) -> AnyE
                     }
                 })
                 .on_click(move |_, _, cx| actions::chat::go_to_message(server, target.clone(), 0, cx))
-                .child(div().flex_none().child(Label::new("#").size(12.).weight(600.).color(color).nowrap()))
+                .child(div().flex_none().child(if is_forum {
+                    Icon::new(IconName::ChatForum).size(px(12.)).color(color).into_any_element()
+                } else {
+                    Label::new("#").size(12.).weight(600.).color(color).nowrap().into_any_element()
+                }))
                 .child(div().min_w_0().child(Label::new(name).size(12.).weight(600.).color(color).truncate()))
                 .when(encrypted, |this| this.child(Icon::new(IconName::ChatLock).size(px(11.)).color(color))),
         )

@@ -8,7 +8,7 @@
 //! even if toggled off, `Cue::StartRing` → `start_ring_with_volume` with `Sound::CallRing`,
 //! `Cue::StopRing` → `stop_ring`.
 //!
-//! All 17 built-in Velvet Rhodes WAVs are embedded at 48 kHz mono 16-bit PCM (zero resampling
+//! All 20 built-in Velvet Rhodes WAVs are embedded at 48 kHz mono 16-bit PCM (zero resampling
 //! on PipeWire/WASAPI). Any cue can also be overridden with a custom audio file (WAV, MP3,
 //! OGG, Opus, FLAC, M4A, AAC), decoded off the UI thread via `decibell-media` and cached by path.
 //!
@@ -92,6 +92,7 @@ fn wav_bytes(sound: Sound) -> &'static [u8] {
         Sound::Disconnect => file!("disconnect"),
         Sound::UserJoin => file!("user_join"),
         Sound::UserLeave => file!("user_leave"),
+        Sound::VoiceMoved => file!("voice_moved"),
         Sound::Mute => file!("mute"),
         Sound::Unmute => file!("unmute"),
         Sound::Deafen => file!("deafen"),

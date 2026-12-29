@@ -550,18 +550,25 @@ impl RenderOnce for ActivityLine {
             .gap_1()
             .tooltip(decibell_ui::title_tooltip(tip))
             .child(icon_el)
-            .when(show_verb, |this| {
-                let mut verb_label = Label::new(SharedString::from(format!("{verb}\u{a0}")))
-                    .font(self.font)
-                    .size(self.size)
-                    .color(muted)
-                    .nowrap();
-                if let Some(lh) = self.line_height {
-                    verb_label = verb_label.line_height(lh);
-                }
-                this.child(div().flex_none().child(verb_label))
-            })
-            .child(div().min_w_0().flex_1().child(name_label))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .when(show_verb, |this| {
+                        let mut verb_label = Label::new(SharedString::from(format!("{verb}\u{a0}")))
+                            .font(self.font)
+                            .size(self.size)
+                            .color(muted)
+                            .nowrap();
+                        if let Some(lh) = self.line_height {
+                            verb_label = verb_label.line_height(lh);
+                        }
+                        this.child(div().flex_none().child(verb_label))
+                    })
+                    .child(div().min_w_0().flex_1().child(name_label)),
+            )
     }
 }
 

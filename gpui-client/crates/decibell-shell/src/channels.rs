@@ -831,9 +831,16 @@ impl Render for ChannelSidebar {
                 .on_drop::<MemberDrag>(member_drop(server, drop_target.clone()))
                 .child(channel_icon(text_channel, icon, ChannelKind::Voice))
                 .child(
-                    div().min_w_0().text_color(fg).child(
-                        Label::new(c.name.clone()).font(FontRole::Channel).size(text_channel).weight(weight).truncate(),
-                    ),
+                    div()
+                        .min_w_0()
+                        .text_color(fg)
+                        .when(!active_voice && !is_connected && !drop_open, |this| {
+                            let primary = t.color_text_primary;
+                            this.group_hover(group.clone(), move |s| s.text_color(primary))
+                        })
+                        .child(
+                            Label::new(c.name.clone()).font(FontRole::Channel).size(text_channel).weight(weight).truncate(),
+                        ),
                 )
                 .when(manageable, |this| this.child(settings_gear(&group, channel_id.clone(), &t)));
             rows.push(row.into_any_element());

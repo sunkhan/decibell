@@ -12,7 +12,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    WPARAM,
+    RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers,
@@ -40,13 +43,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible,
-    LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, ShowWindowAsync, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    GetMessageW, GetSystemMetrics, GetWindowPlacement, GetWindowRect, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON,
+    IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, SetWindowPlacement, SetWindowPos, ShowWindowAsync, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
+    WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -449,6 +453,136 @@ pub fn show_window(window: &gpui::Window) {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
     }
+}
+
+// ── Window placement (exact multi-monitor / mixed-DPI / Aero-snap persistence) ─────────────────
+
+/// True while the window is minimised to the taskbar or hidden (e.g. in the system tray).
+/// Used so transient minimised/hidden events never overwrite the saved visible window bounds.
+pub fn window_is_minimized_or_hidden(window: &gpui::Window) -> bool {
+    let Some(hwnd) = hwnd(window) else { return false };
+    // SAFETY: `hwnd` is this process's live top-level window.
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Captures the window's exact physical Win32 placement (`rcNormalPosition` + `GetWindowRect`)
+/// and maximised state (`IsZoomed`). Returns `None` while minimised or hidden.
+pub fn capture_window_placement(window: &gpui::Window) -> Option<(crate::window_state::WinPlacement, bool)> {
+    let hwnd = hwnd(window)?;
+    // SAFETY: `hwnd` is this process's live top-level window.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        let mut wr = RECT::default();
+        GetWindowRect(hwnd, &mut wr).ok()?;
+        let maximized = IsZoomed(hwnd).as_bool();
+        let mut nr = wp.rcNormalPosition;
+
+        // If the window is maximised on a monitor other than where `rcNormalPosition` currently
+        // sits (e.g. snapped onto a second monitor), rebase `normal_rect` onto the active monitor's
+        // workspace so `SetWindowPlacement(SW_SHOWMAXIMIZED)` reopens maximised on this monitor
+        // and un-maximising restores cleanly onto it.
+        if maximized {
+            let active_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !active_mon.is_invalid() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(active_mon, &mut info).as_bool() {
+                    let dx = info.rcWork.left - info.rcMonitor.left;
+                    let dy = info.rcWork.top - info.rcMonitor.top;
+                    let screen_nr = RECT {
+                        left: nr.left + dx,
+                        top: nr.top + dy,
+                        right: nr.right + dx,
+                        bottom: nr.bottom + dy,
+                    };
+                    let normal_mon = MonitorFromRect(&screen_nr, MONITOR_DEFAULTTONULL);
+                    if normal_mon != active_mon {
+                        let work_w = (info.rcWork.right - info.rcWork.left).max(1);
+                        let work_h = (info.rcWork.bottom - info.rcWork.top).max(1);
+                        let w = (nr.right - nr.left).clamp(1, work_w);
+                        let h = (nr.bottom - nr.top).clamp(1, work_h);
+                        let left = info.rcMonitor.left + (work_w - w) / 2;
+                        let top = info.rcMonitor.top + (work_h - h) / 2;
+                        nr = RECT { left, top, right: left + w, bottom: top + h };
+                    }
+                }
+            }
+        }
+
+        Some((
+            crate::window_state::WinPlacement {
+                normal_rect: [nr.left, nr.top, nr.right, nr.bottom],
+                window_rect: [wr.left, wr.top, wr.right, wr.bottom],
+            },
+            maximized,
+        ))
+    }
+}
+
+/// True when the saved physical placement intersects a currently connected monitor.
+pub fn placement_is_on_screen(wp: &crate::window_state::WinPlacement, maximized: bool) -> bool {
+    let raw = if maximized { wp.normal_rect } else { wp.window_rect };
+    if raw[2] <= raw[0] || raw[3] <= raw[1] {
+        return false;
+    }
+    let rect = RECT { left: raw[0], top: raw[1], right: raw[2], bottom: raw[3] };
+    // SAFETY: `rect` is a valid stack `RECT`.
+    let mon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    !mon.is_invalid()
+}
+
+/// Applies the saved physical Win32 placement to `window`, restoring the exact monitor, position,
+/// size, Aero-snap rect, and maximised state across mixed-DPI multi-monitor setups.
+pub fn restore_window_placement(
+    window: &gpui::Window,
+    wp: &crate::window_state::WinPlacement,
+    maximized: bool,
+) -> bool {
+    if !placement_is_on_screen(wp, maximized) {
+        return false;
+    }
+    let Some(hwnd) = hwnd(window) else { return false };
+    let nr = wp.normal_rect;
+    let wr = wp.window_rect;
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: if maximized { SW_SHOWMAXIMIZED.0 as u32 } else { SW_SHOWNORMAL.0 as u32 },
+        rcNormalPosition: RECT { left: nr[0], top: nr[1], right: nr[2], bottom: nr[3] },
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is this process's live top-level window and `placement` is initialised.
+    unsafe {
+        if SetWindowPlacement(hwnd, &placement).is_err() {
+            return false;
+        }
+        // Moving across monitors with different DPI on the first `SetWindowPlacement` can trigger
+        // `WM_DPICHANGED`; applying the exact rect a second time once on the target monitor's DPI
+        // locks in pixel-exact coordinates (and preserves Aero-snapped rects when not maximised).
+        if maximized {
+            placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+            let _ = SetWindowPlacement(hwnd, &placement);
+        } else if wr[2] > wr[0] && wr[3] > wr[1] {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                wr[0],
+                wr[1],
+                wr[2] - wr[0],
+                wr[3] - wr[1],
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    true
 }
 
 // ── System tray ────────────────────────────────────────────────────────────────────────────────

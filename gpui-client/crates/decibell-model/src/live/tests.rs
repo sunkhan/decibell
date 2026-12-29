@@ -207,7 +207,14 @@ fn voice_rosters_under_event_sequences(cx: &mut TestAppContext) {
     assert_eq!(cues.borrow().last(), Some(&Cue::Play(Sound::UserLeave)));
     assert!(!model.live.voice.rosters.read_with(cx, |r, _| r.has_pending_moves()));
 
-    // A moderator moves us to squad: its roster arrived first (with us in it).
+    // A moderator moves us to squad while we are deafened: its roster arrived first (with us
+    // in it), and the moved sound still plays even while deafened.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: true, is_deafened: true })],
+    );
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.deafened));
     deliver(
         &model,
         cx,
@@ -225,6 +232,7 @@ fn voice_rosters_under_event_sequences(cx: &mut TestAppContext) {
     );
     model.live.voice.session.read_with(cx, |s, _| assert_eq!(s.connected(), Some(key("squad"))));
     assert_eq!(participants(&model, cx), vec![3, ME]);
+    assert_eq!(cues.borrow().last(), Some(&Cue::Play(Sound::VoiceMoved)));
     assert!(toasts(&model, cx).contains(&(Severity::Info, "Moved".into(), Some("carol moved you to squad.".into()))));
 
     // Then disconnects us.

@@ -48,7 +48,7 @@ pub static FORWARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// What lives as long as the app (the subscriptions end with it).
 struct Installed {
     _subscriptions: Vec<Subscription>,
-    _window_state: Option<Entity<window_state::Tracker>>,
+    window_state: Option<Entity<window_state::Tracker>>,
     quit_guard: Entity<QuitGuard>,
     tray: Tray,
     autostart: autostart::Controller,
@@ -88,8 +88,15 @@ pub fn install(
     }
     apply(launch, window, false, cx);
     let view: AnyView = quit_guard.clone().into();
-    cx.set_global(Installed { _subscriptions: subscriptions, _window_state: window_state, quit_guard, tray, autostart });
+    cx.set_global(Installed { _subscriptions: subscriptions, window_state, quit_guard, tray, autostart });
     view
+}
+
+/// Flushes any pending window-bounds change to `window-state.json` (called before hiding to tray).
+pub(crate) fn flush_window_state(cx: &mut App) {
+    if let Some(tracker) = cx.try_global::<Installed>().and_then(|i| i.window_state.clone()) {
+        tracker.update(cx, |this, _| this.write_if_changed());
+    }
 }
 
 /// The quit guard, once [`install`] ran.

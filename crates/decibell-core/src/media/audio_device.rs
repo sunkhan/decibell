@@ -1767,6 +1767,29 @@ pub(crate) mod mix_tests {
         assert_eq!(rig.cues.busy(), 0);
     }
 
+    /// Even while deafened (`set_voice(false)` silences peer voices), the
+    /// `voice_moved` cue still renders sample-exact into the output mix.
+    #[test]
+    fn voice_moved_cue_plays_while_deafened() {
+        let mut rig = rig(2, true);
+        let v = tone_f32(180.0, 4_000.0, 48_000);
+        rig.voice.push_slice(&v);
+        rig.ctl.set_voice(false);
+        // Let the 5 ms deafen ramp reach 0.0.
+        let _ = render(&mut rig.mix, 2, 480);
+        let sound = file("voice_moved");
+        let pcm = sound.at_rate(48_000);
+        crate::media::cue::tests::play_on(&rig.cues, &sound);
+        let (during, _) = render(&mut rig.mix, 2, pcm.len() + 480);
+        let mut lim = PeakLimiter::new(48_000);
+        assert!(during.iter().any(|&s| s.abs() > 0.05), "voice_moved cue must be audible while deafened");
+        for i in 0..pcm.len() + 480 {
+            let c = pcm.get(i).copied().unwrap_or(0) as f32 / 32768.0;
+            assert_eq!(during[i], lim.process_mono(c), "frame {i}");
+        }
+        assert_eq!(rig.cues.busy(), 0);
+    }
+
     /// A stream that is about to be closed: everything fades to silence over
     /// 5 ms (no step larger than the tone's own slope plus the ramp's), the
     /// callback then writes silence, leaves the rings alone and reports how

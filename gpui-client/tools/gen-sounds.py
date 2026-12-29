@@ -338,6 +338,14 @@ def build_velvet_rhodes() -> list[tuple[str, float, float | None, np.ndarray]]:
             (0.000, synth_rhodes(note("A4"), 0.20, tau_ms=58, bark=0.30, tine=0.26, seed=17) * 0.85),
             (0.074, synth_rhodes(note("F4"), 0.28, tau_ms=80, bark=0.26, tine=0.20, seed=18)),
         ]), 0.16, 70)),
+        # Moved by moderator — lateral V-shaped "lift & settle" cadence (C5 -> G4 -> D5 + soft A5 shimmer)
+        ("voice_moved", -16.0, None, wet(place([
+            (0.000, synth_soft_switch(bright=False, pitch_hz=480.0, duration=0.040, seed=61) * 0.22),
+            (0.000, synth_rhodes(note("C5"), 0.17, tau_ms=52, bark=0.34, tine=0.34, seed=62) * 0.82),
+            (0.062, synth_rhodes(note("G4"), 0.17, tau_ms=54, bark=0.32, tine=0.30, seed=63) * 0.80),
+            (0.128, synth_rhodes(note("D5"), 0.34, tau_ms=102, bark=0.42, tine=0.42, seed=64)),
+            (0.132, synth_rhodes(note("A5"), 0.28, tau_ms=82, bark=0.24, tine=0.36, seed=65) * 0.26),
+        ]), 0.20, 85)),
 
         # Mic, Deafen & Push-to-Talk
         ("mute", -20.0, None, wet(place([

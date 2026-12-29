@@ -124,7 +124,7 @@ pub struct Dock {
     ann_focused_blocked: bool,
     audio_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
-    on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, &mut App)>>,
+    on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, bool, &mut App)>>,
     _watch: Watch,
 }
 
@@ -194,7 +194,7 @@ impl Dock {
 
     /// Observe pointer hover over the dock (needed because `#voice-dock` occludes mouse events
     /// from reaching its parent `VoicePane`).
-    pub fn with_on_hover(mut self, f: impl Fn(bool, &mut App) + 'static) -> Self {
+    pub fn with_on_hover(mut self, f: impl Fn(bool, bool, &mut App) + 'static) -> Self {
         self.on_hover_cb = Some(std::rc::Rc::new(f));
         self
     }
@@ -773,7 +773,7 @@ impl Render for Dock {
             .children(decibell_shell::probes::probe("voice-dock"))
             .occlude()
             .when_some(on_hover_cb, |this, cb| {
-                this.on_hover(move |hovered: &bool, _, cx| cb(*hovered, cx))
+                this.on_hover(move |hovered: &bool, window, cx| cb(*hovered, window.is_window_hovered(), cx))
             })
             .flex()
             .items_center()

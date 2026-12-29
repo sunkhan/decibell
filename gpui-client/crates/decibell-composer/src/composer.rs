@@ -1380,6 +1380,7 @@ impl Render for Composer {
         let input_style = TextField::input_style(FontRole::Sans, body_size, leading, cx);
         let input = ScrollArea::new("composer-input")
             .track_scroll(&self.input_scroll)
+            .without_keys()
             .flex_1()
             .min_w_0()
             .max_h(px(INPUT_MAX_HEIGHT))
@@ -1426,12 +1427,13 @@ impl Render for Composer {
                     cx.stop_propagation();
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_mention_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
-                    return;
                 }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if chrome::handle_format_shortcut(event, &this.input, cx) {
                     cx.stop_propagation();
                 }

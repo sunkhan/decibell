@@ -47,6 +47,7 @@ impl Tray {
         if !setting_on || !self.backend.is_available() {
             return false;
         }
+        crate::flush_window_state(cx);
         if hide_window(window) {
             self.hidden.set(true);
             crate::marker(format_args!("tray minimized"));

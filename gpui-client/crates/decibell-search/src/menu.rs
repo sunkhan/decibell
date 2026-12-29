@@ -138,7 +138,12 @@ mod tests {
     fn channels() -> Vec<ChannelRef> {
         ["welcome", "general", "clips", "off-topic"]
             .iter()
-            .map(|n| ChannelRef { id: (*n).into(), name: (*n).into(), encrypted: false })
+            .map(|n| ChannelRef {
+                id: (*n).into(),
+                name: (*n).into(),
+                encrypted: false,
+                kind: decibell_model::stores::community::ChannelKind::Text,
+            })
             .collect()
     }
 

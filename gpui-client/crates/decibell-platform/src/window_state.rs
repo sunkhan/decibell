@@ -19,13 +19,31 @@
 //!   made since the window last lost the focus.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use gpui::{App, AppContext as _, Bounds, DisplayId, Pixels, Point, Size, Subscription, Window, WindowBounds, point, px, size};
+use gpui::{
+    App, AppContext as _, Bounds, DisplayId, Pixels, Point, Size, Subscription, Task, Window, WindowBounds, point, px,
+    size,
+};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "window-state.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// One-shot settle delay before writing a move or resize to disk (zero timers at rest).
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Exact Win32 placement snapshot (physical pixels), saved alongside the logical fields so
+/// mixed-DPI multi-monitor setups, top/left taskbars, Aero-snapped windows, and maximised windows
+/// on secondary screens reopen at the exact same position, size, and screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinPlacement {
+    /// `WINDOWPLACEMENT.rcNormalPosition` (`[left, top, right, bottom]` in workspace physical px).
+    pub normal_rect: [i32; 4],
+    /// `GetWindowRect` (`[left, top, right, bottom]` in virtual-screen physical px).
+    pub window_rect: [i32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     /// The window's bounds as GPUI reports them (`Window::window_bounds`: the restored bounds of a
     /// maximised window), logical pixels, the client-side margin included where there is one.
@@ -37,6 +55,13 @@ pub struct Saved {
     pub y: Option<f32>,
     #[serde(default)]
     pub maximized: bool,
+    /// Monitor UUID (`PlatformDisplay::uuid`), disambiguating screens whose GPUI logical bounds
+    /// overlap on mixed-DPI multi-monitor setups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Exact Win32 placement snapshot (Windows only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_placement: Option<WinPlacement>,
 }
 
 /// Whether this platform lets the application place its window.
@@ -87,6 +112,18 @@ pub struct Restored {
 /// `minimum` is an outer size (the margin included); `place`: the platform places windows for the
 /// application ([`positions_windows`]).
 pub fn fit(saved: Saved, displays: &[Bounds<Pixels>], minimum: Size<Pixels>, place: bool) -> Restored {
+    fit_with_uuids(&saved, displays, &[], minimum, place)
+}
+
+/// Like [`fit`], preferring the screen whose UUID matches `saved.display` when its bounds also
+/// contain the window (disambiguating overlapping logical bounds on mixed-DPI multi-monitor setups).
+fn fit_with_uuids(
+    saved: &Saved,
+    displays: &[Bounds<Pixels>],
+    uuids: &[Option<String>],
+    minimum: Size<Pixels>,
+    place: bool,
+) -> Restored {
     let mut wanted = size(px(saved.width.max(f32::from(minimum.width))), px(saved.height.max(f32::from(minimum.height))));
     // Never larger than the largest screen.
     if let Some(largest) = displays.iter().max_by(|a, b| {
@@ -96,17 +133,20 @@ pub fn fit(saved: Saved, displays: &[Bounds<Pixels>], minimum: Size<Pixels>, pla
         wanted.height = wanted.height.min(largest.size.height.max(minimum.height));
     }
     let placed = match (saved.x, saved.y) {
-        (Some(x), Some(y)) if place => {
+        (Some(x), Some(y)) if place && x.is_finite() && y.is_finite() => {
             let bounds = Bounds::new(point(px(x), px(y)), wanted);
-            screen_of(bounds, displays).map(|display| (bounds.origin, display))
+            let preferred = saved
+                .display
+                .as_deref()
+                .and_then(|want| uuids.iter().position(|u| u.as_deref() == Some(want)))
+                .filter(|&i| displays.get(i).is_some_and(|d| d.contains(&bounds.center())));
+            preferred.or_else(|| screen_of(bounds, displays)).map(|display| (bounds.origin, display))
         }
         _ => None,
     };
     Restored { origin: placed.map(|p| p.0), display: placed.map(|p| p.1), size: wanted, maximized: saved.maximized }
 }
 
-/// The bounds to open the main window with: the profile's saved state fitted to the screens, else
-/// `default` centred (both outer sizes).
 /// The bounds to open the main window with and the screen to open it on: the profile's saved state
 /// fitted to the screens, else `default` centred (both outer sizes). The screen matters on Windows:
 /// GPUI places a window on the screen it is given (the primary one otherwise) and converts the
@@ -117,7 +157,8 @@ pub fn initial_bounds(profile: Option<&Path>, default: Size<Pixels>, minimum: Si
     };
     let displays = cx.displays();
     let screens: Vec<Bounds<Pixels>> = displays.iter().map(|d| d.bounds()).collect();
-    let restored = fit(saved, &screens, minimum, positions_windows());
+    let uuids: Vec<Option<String>> = displays.iter().map(|d| d.uuid().ok().map(|u| u.to_string())).collect();
+    let restored = fit_with_uuids(&saved, &screens, &uuids, minimum, positions_windows());
     let display = restored.display.and_then(|i| displays.get(i)).map(|d| d.id());
     let bounds = match restored.origin {
         Some(origin) => Bounds::new(origin, restored.size),
@@ -140,26 +181,43 @@ fn screen_of(bounds: Bounds<Pixels>, displays: &[Bounds<Pixels>]) -> Option<usiz
 /// and reports it with the margin around it, so there the bounds without it are what reopens the
 /// same window (`inner_window_bounds`; measured under XWayland on KWin: saving `window_bounds`
 /// grew the window by 20 px and moved it by 10 px at every start).
-fn current(window: &Window, place: bool) -> Option<Saved> {
+fn current(window: &Window, place: bool, cx: Option<&App>) -> Option<Saved> {
+    #[cfg(windows)]
+    if crate::win32::window_is_minimized_or_hidden(window) {
+        return None;
+    }
     let reported = if place { window.inner_window_bounds() } else { window.window_bounds() };
-    let (bounds, maximized) = match reported {
+    let (bounds, reported_maximized) = match reported {
         WindowBounds::Windowed(bounds) => (bounds, false),
         WindowBounds::Maximized(bounds) => (bounds, true),
         // Fullscreen is a stream's state, not a window to come back to: what it came from stays.
         WindowBounds::Fullscreen(_) => return None,
     };
+    let display = cx.and_then(|cx| window.display(cx)).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
+    #[cfg(windows)]
+    let (maximized, win_placement) = match crate::win32::capture_window_placement(window) {
+        Some((wp, is_max)) => {
+            let _ = reported_maximized;
+            (is_max, Some(wp))
+        }
+        None => return None,
+    };
+    #[cfg(not(windows))]
+    let (maximized, win_placement) = (reported_maximized, None);
     Some(Saved {
         width: f32::from(bounds.size.width),
         height: f32::from(bounds.size.height),
         x: place.then(|| f32::from(bounds.origin.x)),
         y: place.then(|| f32::from(bounds.origin.y)),
         maximized,
+        display,
+        win_placement,
     })
 }
 
 /// What would be saved for `window` now (the self-tests compare a reopened window with it).
 pub fn current_state(window: &Window) -> Option<Saved> {
-    current(window, positions_windows())
+    current(window, positions_windows(), None)
 }
 
 /// What [`track`] keeps between events (an entity: GPUI's window observers belong to one).
@@ -168,6 +226,8 @@ pub struct Tracker {
     place: bool,
     latest: Option<Saved>,
     written: Option<Saved>,
+    /// One-shot debounced disk flush after a move or resize (dropped once written; idle at rest).
+    save_debounce: Option<Task<()>>,
     /// X11: GPUI asks to maximise before the window is mapped, which the window manager ignores
     /// (`_NET_WM_STATE` client messages count only for mapped windows): asked again once the
     /// window is active.
@@ -180,12 +240,13 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    fn write_if_changed(&mut self) {
-        if let Some(latest) = self.latest
-            && self.written != Some(latest)
+    pub(crate) fn write_if_changed(&mut self) {
+        self.save_debounce = None;
+        if let Some(latest) = self.latest.clone()
+            && self.written.as_ref() != Some(&latest)
         {
             store(&self.profile, &latest);
-            self.written = Some(latest);
+            self.written = Some(latest.clone());
             crate::marker(format_args!(
                 "window-state saved {}x{}{}",
                 latest.width,
@@ -195,21 +256,30 @@ impl Tracker {
         }
     }
 
-    fn moved(&mut self, window: &mut Window) {
-        let Some(mut now) = current(window, self.place) else { return };
-        let before = self.latest.or(self.written);
-        // A maximised window keeps the size and place it had before (X11 reports the maximised
-        // bounds themselves).
-        if now.maximized
-            && let Some(before) = before
+    fn schedule_write(&mut self, cx: &mut gpui::Context<Self>) {
+        self.save_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, _| this.write_if_changed());
+        }));
+    }
+
+    fn moved(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let Some(mut now) = current(window, self.place, Some(cx)) else { return };
+        let before = self.latest.as_ref().or(self.written.as_ref()).cloned();
+        // X11 reports the maximised bounds themselves rather than the restored windowed bounds, so
+        // keep the pre-maximised size and place there. On Windows `GetWindowPlacement` already
+        // reports the restored bounds on the active monitor.
+        if cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && now.maximized
+            && let Some(ref before) = before
         {
-            now = Saved { maximized: true, ..before };
+            now = Saved { maximized: true, ..before.clone() };
         }
         // X11 (KWin): coming back from maximised, the window can land 20 px off the size it had
         // (the client-side margin): put it back to that size once.
         if self.place
             && cfg!(any(target_os = "linux", target_os = "freebsd"))
-            && let Some(before) = before
+            && let Some(ref before) = before
             && before.maximized
             && !now.maximized
             && ((now.width - before.width).abs() > 0. || (now.height - before.height).abs() > 0.)
@@ -220,9 +290,13 @@ impl Tracker {
             now.width = before.width;
             now.height = before.height;
         }
+        let changed = self.latest.as_ref() != Some(&now);
+        let maximized_flipped = before.as_ref().is_some_and(|b| b.maximized != now.maximized);
         self.latest = Some(now);
-        if before.is_some_and(|b| b.maximized != now.maximized) {
+        if maximized_flipped {
             self.write_if_changed();
+        } else if changed {
+            self.schedule_write(cx);
         }
     }
 }
@@ -232,9 +306,31 @@ impl Tracker {
 pub fn track(window: &mut Window, profile: PathBuf, cx: &mut App) -> gpui::Entity<Tracker> {
     let place = positions_windows();
     let written = load(&profile);
+    #[cfg(windows)]
+    let restored_exact = {
+        if let Some(ref saved) = written
+            && let Some(wp) = saved.win_placement
+        {
+            let displays = cx.displays();
+            let screens: Vec<Bounds<Pixels>> = displays.iter().map(|d| d.bounds()).collect();
+            let uuids: Vec<Option<String>> = displays.iter().map(|d| d.uuid().ok().map(|u| u.to_string())).collect();
+            let fitted = fit_with_uuids(saved, &screens, &uuids, size(px(800.), px(600.)), place);
+            // Only apply the physical Win32 placement when the saved logical coordinates were not
+            // dropped as off-screen (e.g. a disconnected monitor or off-screen test fixture).
+            if fitted.origin.is_some() {
+                crate::win32::restore_window_placement(window, &wp, saved.maximized)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    #[cfg(not(windows))]
+    let restored_exact = false;
     let id = window.window_handle().window_id();
     cx.new(|cx: &mut gpui::Context<Tracker>| {
-        let bounds = cx.observe_window_bounds(window, |this, window, _| this.moved(window));
+        let bounds = cx.observe_window_bounds(window, |this, window, cx| this.moved(window, cx));
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
                 this.write_if_changed();
@@ -262,18 +358,25 @@ pub fn track(window: &mut Window, profile: PathBuf, cx: &mut App) -> gpui::Entit
             }
         });
         let x11 = place && cfg!(any(target_os = "linux", target_os = "freebsd"));
-        let maximize_when_active = x11 && written.is_some_and(|w| w.maximized);
-        let size_when_active = written.filter(|w| x11 && !w.maximized).map(|w| size(px(w.width), px(w.height)));
+        let maximize_when_active = x11 && written.as_ref().is_some_and(|w| w.maximized);
+        let size_when_active = written
+            .as_ref()
+            .filter(|w| x11 && !w.maximized)
+            .map(|w| size(px(w.width), px(w.height)));
+        let initial_latest = if restored_exact { written.clone() } else { None };
         let mut tracker = Tracker {
             profile,
             place,
-            latest: None,
+            latest: initial_latest,
             written,
+            save_debounce: None,
             maximize_when_active,
             size_when_active,
             _subscriptions: vec![bounds, activation, quitting, closing],
         };
-        tracker.moved(window);
+        if !restored_exact {
+            tracker.moved(window, cx);
+        }
         tracker
     })
 }
@@ -291,11 +394,19 @@ mod tests {
     #[test]
     fn a_window_comes_back_where_it_was_if_that_is_on_a_screen() {
         let screens = [display(0., 0., 2560., 1440.), display(2560., 0., 1920., 1080.)];
-        let saved = Saved { width: 1000., height: 700., x: Some(2700.), y: Some(100.), maximized: false };
-        let back = fit(saved, &screens, MIN, true);
+        let saved = Saved {
+            width: 1000.,
+            height: 700.,
+            x: Some(2700.),
+            y: Some(100.),
+            maximized: false,
+            display: None,
+            win_placement: None,
+        };
+        let back = fit(saved.clone(), &screens, MIN, true);
         assert_eq!(back, Restored { origin: Some(point(px(2700.), px(100.))), display: Some(1), size: size(px(1000.), px(700.)), maximized: false });
         // The second monitor is gone: no place, same size.
-        let gone = fit(saved, &screens[..1], MIN, true);
+        let gone = fit(saved.clone(), &screens[..1], MIN, true);
         assert_eq!(gone, Restored { origin: None, display: None, size: size(px(1000.), px(700.)), maximized: false });
         // Wayland: never a place.
         let gone = fit(saved, &screens, MIN, false);
@@ -303,18 +414,46 @@ mod tests {
     }
 
     #[test]
+    fn display_uuid_disambiguates_overlapping_mixed_dpi_screens() {
+        // Primary 1440p @ 100% ([0..2560]) and secondary 4K @ 150% ([1706.7..4266.7]) overlap in
+        // GPUI's per-monitor logical coordinates; saved display UUID picks the right monitor.
+        let screens = [display(0., 0., 2560., 1440.), display(1706.67, 0., 2560., 1440.)];
+        let uuids = [Some("mon-1".to_string()), Some("mon-2".to_string())];
+        let saved = Saved {
+            width: 1280.,
+            height: 800.,
+            x: Some(1800.),
+            y: Some(100.),
+            maximized: false,
+            display: Some("mon-2".to_string()),
+            win_placement: None,
+        };
+        let back = fit_with_uuids(&saved, &screens, &uuids, MIN, true);
+        assert_eq!(back.display, Some(1));
+        assert_eq!(back.origin, Some(point(px(1800.), px(100.))));
+    }
+
+    #[test]
     fn sizes_stay_between_the_minimum_and_the_largest_screen() {
         let screens = [display(0., 0., 1920., 1080.)];
-        let tiny = Saved { width: 300., height: 200., x: None, y: None, maximized: false };
+        let tiny = Saved { width: 300., height: 200., x: None, y: None, maximized: false, display: None, win_placement: None };
         assert_eq!(fit(tiny, &screens, MIN, true), Restored { origin: None, display: None, size: MIN, maximized: false });
-        let huge = Saved { width: 5000., height: 3000., x: None, y: None, maximized: true };
+        let huge = Saved { width: 5000., height: 3000., x: None, y: None, maximized: true, display: None, win_placement: None };
         assert_eq!(fit(huge, &screens, MIN, true), Restored { origin: None, display: None, size: size(px(1920.), px(1080.)), maximized: true });
     }
 
     #[test]
     fn the_file_round_trips_and_bad_ones_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = Saved { width: 1111., height: 777., x: None, y: None, maximized: true };
+        let saved = Saved {
+            width: 1111.,
+            height: 777.,
+            x: None,
+            y: None,
+            maximized: true,
+            display: Some("display-uuid".to_string()),
+            win_placement: Some(WinPlacement { normal_rect: [100, 100, 1211, 877], window_rect: [100, 100, 1211, 877] }),
+        };
         store(dir.path(), &saved);
         assert_eq!(load(dir.path()), Some(saved));
         std::fs::write(dir.path().join(FILE), "{\"width\": -1, \"height\": 2}").unwrap();

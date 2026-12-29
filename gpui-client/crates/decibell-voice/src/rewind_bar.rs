@@ -290,7 +290,13 @@ pub fn state_from_status(status: &crate::rewind::RewindStatus, returning_to_live
 }
 
 impl Render for RewindBar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !window.is_window_hovered() {
+            self.hovered_bar = false;
+            if !self.dragging {
+                self.hover_x_frac = None;
+            }
+        }
         let theme = cx.theme();
         let win_ms = self.state.window_ms.max(1);
         let play_frac = if self.dragging {
@@ -377,9 +383,10 @@ impl Render for RewindBar {
             .gap_2p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.hovered_bar = *hovered;
-                if !*hovered && !this.dragging {
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                let hovered = *hovered && window.is_window_hovered();
+                this.hovered_bar = hovered;
+                if !hovered && !this.dragging {
                     this.hover_x_frac = None;
                 }
                 cx.notify();
