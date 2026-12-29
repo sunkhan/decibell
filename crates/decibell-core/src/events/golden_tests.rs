@@ -655,6 +655,7 @@ fn emit_samples() {
             is_suppressed: true,
         }],
         user_capabilities: vec![caps(), ClientCapabilitiesPayload::default()],
+        active_duration_ms: None,
     });
     emit_voice_state_changed(true, false);
     emit_hotkey_action(Action::PushToTalk, true);

@@ -663,6 +663,7 @@ fn sign_out_resets_both_halves(cx: &mut TestAppContext) {
             participant_uids: vec![2],
             user_states: vec![],
             user_capabilities: vec![],
+            active_duration_ms: None,
         })],
     );
     cx.run_until_parked();

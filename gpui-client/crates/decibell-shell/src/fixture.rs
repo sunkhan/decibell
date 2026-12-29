@@ -140,6 +140,7 @@ fn voice(channel: &str, people: &[(&str, i64, bool, bool, bool)]) -> CoreEvent {
         participant_uids: people.iter().map(|p| p.1).collect(),
         user_states: people.iter().map(|p| voice_state(p.0, p.1, p.2, p.3, p.4)).collect(),
         user_capabilities: Vec::new(),
+        active_duration_ms: if people.is_empty() { None } else { Some(743_000) },
     })
 }
 

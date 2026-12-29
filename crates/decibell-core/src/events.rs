@@ -1723,6 +1723,10 @@ pub struct VoicePresenceUpdatedPayload {
     /// participants[i]. Drives JS-side LCD evaluation, watch-button
     /// gating, and codec badge rendering.
     pub user_capabilities: Vec<ClientCapabilitiesPayload>,
+    /// Consecutive milliseconds this voice channel has had at least one user in it.
+    /// `None` when empty or omitted by an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

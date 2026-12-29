@@ -4558,6 +4558,79 @@ def test_voice_user_limit():
     u1.close(); u2.close(); mover.close(); owner.close()
 
 
+def test_voice_channel_timer():
+    print("[voice] channel timers: consecutive occupancy persists across join/leave and resets on empty")
+    owner = Client("alice"); assert auth_ok(owner)[0]
+    u1 = join("vtm1", owner); u2 = join("vtm2", owner)
+    room = create_channel(owner, "timer-room", pb.ChannelInfo.VOICE).id
+    u1.flush(0.2); u2.flush(0.2); owner.flush(0.2)
+
+    # First user joins -> timer starts (active_duration_ms present and near 0).
+    u1.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=room))
+    vp1 = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                     pred=lambda p: p.voice_presence_update.channel_id == room
+                     and "vtm1" in p.voice_presence_update.active_users)
+    check("first join stamps active_duration_ms",
+          vp1 is not None and vp1.voice_presence_update.HasField("active_duration_ms")
+          and vp1.voice_presence_update.active_duration_ms < 1000)
+
+    # Wait ~1.1s, second user joins -> timer keeps running without reset.
+    time.sleep(1.1)
+    u2.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=room))
+    vp2 = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                     pred=lambda p: p.voice_presence_update.channel_id == room
+                     and "vtm2" in p.voice_presence_update.active_users)
+    check("second join keeps timer running (>= 900ms)",
+          vp2 is not None and vp2.voice_presence_update.HasField("active_duration_ms")
+          and vp2.voice_presence_update.active_duration_ms >= 900,
+          vp2.voice_presence_update.active_duration_ms if vp2 else None)
+
+    # Latecomer authenticates -> initial voice presence carries the running timer.
+    late = join("vtm3", owner)
+    vp_init = late.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                        pred=lambda p: p.voice_presence_update.channel_id == room
+                        and len(p.voice_presence_update.active_users) == 2)
+    check("latecomer receives active_duration_ms in initial snapshot",
+          vp_init is not None and vp_init.voice_presence_update.HasField("active_duration_ms")
+          and vp_init.voice_presence_update.active_duration_ms >= 900)
+    late.close()
+
+    # First user leaves while second remains -> timer does NOT reset.
+    u1.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    vp3 = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                     pred=lambda p: p.voice_presence_update.channel_id == room
+                     and list(p.voice_presence_update.active_users) == ["vtm2"])
+    check("leaving while occupied keeps timer running",
+          vp3 is not None and vp3.voice_presence_update.HasField("active_duration_ms")
+          and vp3.voice_presence_update.active_duration_ms >= 900)
+
+    # Second user leaves -> channel becomes empty, timer clears.
+    u2.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    vp_empty = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                          pred=lambda p: p.voice_presence_update.channel_id == room
+                          and len(p.voice_presence_update.active_users) == 0)
+    check("emptying channel clears active_duration_ms",
+          vp_empty is not None and not vp_empty.voice_presence_update.HasField("active_duration_ms"))
+
+    # Rejoining after empty starts a fresh timer near 0.
+    u1.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id=room))
+    vp_fresh = owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+                          pred=lambda p: p.voice_presence_update.channel_id == room
+                          and "vtm1" in p.voice_presence_update.active_users)
+    check("rejoining after empty resets timer (< 900ms)",
+          vp_fresh is not None and vp_fresh.voice_presence_update.HasField("active_duration_ms")
+          and vp_fresh.voice_presence_update.active_duration_ms < 900,
+          vp_fresh.voice_presence_update.active_duration_ms if vp_fresh else None)
+
+    u1.send(pb.Packet.LEAVE_VOICE_REQ, leave_voice_req=pb.LeaveVoiceRequest())
+    owner.wait(pb.Packet.VOICE_PRESENCE_UPDATE, timeout=3,
+               pred=lambda p: p.voice_presence_update.channel_id == room
+               and len(p.voice_presence_update.active_users) == 0)
+    owner.send(pb.Packet.CHANNEL_DELETE_REQ, channel_delete_req=pb.ChannelDeleteRequest(channel_id=room))
+    owner.wait(pb.Packet.CHANNEL_ACTION_RES, pred=lambda p: p.channel_action_res.action == "delete")
+    u1.close(); u2.close(); owner.close()
+
+
 def test_v3_speak():
     print("[v3] SPEAK: suppressed in presence, audio dropped at the relay")
     owner = Client("alice"); assert auth_ok(owner)[0]
@@ -5668,6 +5741,7 @@ if __name__ == "__main__":
         test_v3_peer_management()
         test_v3_voice_split_and_passes()
         test_voice_user_limit()
+        test_voice_channel_timer()
         test_v3_speak()
         test_v3_embed_links()
         test_v3_thumbnail_scope()

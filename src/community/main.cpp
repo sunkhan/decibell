@@ -1085,6 +1085,9 @@ public:
 private:
     std::set<std::shared_ptr<Session>> sessions_;
     std::unordered_map<std::string, std::set<std::shared_ptr<Session>>> voice_channels_;
+    // Monotonic timestamp when each non-empty voice channel consecutively gained
+    // its first member (guarded by mutex_). Cleared whenever the channel empties.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> voice_channel_started_at_;
     // MLS groups by voice channel id (guarded by mutex_). Erased wherever
     // a voice_channels_ entry is erased — see mls_drop_if_empty_locked.
     std::unordered_map<std::string, MlsGroupState> mls_groups_;
@@ -1092,6 +1095,7 @@ private:
         if (voice_channels_.find(channel_id) == voice_channels_.end()) {
             mls_groups_.erase(channel_id);
             active_soundboards_.erase(channel_id);
+            voice_channel_started_at_.erase(channel_id);
         }
     }
 
@@ -6982,6 +6986,8 @@ void SessionManager::leave(std::shared_ptr<Session> session) {
             }
             if (it->second.empty()) {
                 mls_groups_.erase(it->first);
+                active_soundboards_.erase(it->first);
+                voice_channel_started_at_.erase(it->first);
                 it = voice_channels_.erase(it);
             } else {
                 ++it;
@@ -7322,7 +7328,7 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
     bool old_watcher_removed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!old_channel.empty()) {
+        if (!old_channel.empty() && old_channel != new_channel) {
             if (auto vc_it = voice_channels_.find(old_channel); vc_it != voice_channels_.end()) {
                 vc_it->second.erase(session);
                 if (vc_it->second.empty()) voice_channels_.erase(vc_it);
@@ -7347,6 +7353,9 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
             }
         }
         voice_channels_[new_channel].insert(session);
+        if (voice_channel_started_at_.find(new_channel) == voice_channel_started_at_.end()) {
+            voice_channel_started_at_.emplace(new_channel, std::chrono::steady_clock::now());
+        }
     }
     if (authz_) {
         session->set_can_speak((authz_->channel_permissions(session->get_uid(), new_channel)
@@ -9292,8 +9301,8 @@ void SessionManager::broadcast_voice_presence(const std::string& channel_id) {
     std::string serialized;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (voice_channels_.find(channel_id) != voice_channels_.end()) {
-            for (auto& session : voice_channels_[channel_id]) {
+        if (auto vc_it = voice_channels_.find(channel_id); vc_it != voice_channels_.end() && !vc_it->second.empty()) {
+            for (auto& session : vc_it->second) {
                 update->add_active_users(session->get_username());
                 update->add_active_uids(session->get_uid());
                 auto* state = update->add_user_states();
@@ -9308,6 +9317,12 @@ void SessionManager::broadcast_voice_presence(const std::string& channel_id) {
                 // Plan A Group 7: ship per-user caps so peers can drive the
                 // LCD picker, watch-button gating, and codec badge locally.
                 *update->add_user_capabilities() = session->get_capabilities();
+            }
+            if (auto ts_it = voice_channel_started_at_.find(channel_id);
+                ts_it != voice_channel_started_at_.end()) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - ts_it->second).count();
+                update->set_active_duration_ms(elapsed < 0 ? 0 : elapsed);
             }
         }
 
@@ -9364,6 +9379,12 @@ void SessionManager::send_initial_voice_presences(std::shared_ptr<Session> sessi
             state->set_is_server_deafened(s->is_server_deafened());
             state->set_is_suppressed(!s->can_speak());
             *update->add_user_capabilities() = s->get_capabilities();
+        }
+        if (auto ts_it = voice_channel_started_at_.find(channel_id);
+            ts_it != voice_channel_started_at_.end()) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - ts_it->second).count();
+            update->set_active_duration_ms(elapsed < 0 ? 0 : elapsed);
         }
 
         std::string serialized;

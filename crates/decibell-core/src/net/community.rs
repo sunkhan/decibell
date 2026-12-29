@@ -1764,6 +1764,7 @@ impl CommunityClient {
                         participant_uids: update.active_uids,
                         user_states,
                         user_capabilities,
+                        active_duration_ms: update.active_duration_ms,
                     });
                 }
                 // MLS delivery-service replies + other members' commits go

@@ -164,6 +164,9 @@ pub struct ChannelSidebar {
     /// Short delay before opening a streaming voice member's profile popup on single-click so a
     /// double-click isn't swallowed by the popup's backdrop and instead joins + watches the stream.
     pending_voice_profile: Option<Task<()>>,
+    /// 1-second refresh timer, active only while at least one visible voice channel on the active
+    /// server has members (zero wakeups at rest).
+    voice_timer_tick: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _watch: Watch,
 }
@@ -255,6 +258,7 @@ impl ChannelSidebar {
             reorder,
             member_drag: None,
             pending_voice_profile: None,
+            voice_timer_tick: None,
             _subscriptions: subscriptions,
             _watch: watch,
         };
@@ -361,6 +365,49 @@ impl ChannelSidebar {
         self.server_menu = false;
         self.menu_expand = NotifMenuExpand::default();
         cx.notify();
+    }
+
+    fn has_active_voice_timer(&self, cx: &App) -> bool {
+        let Some(server) = self.nav.1 else { return false };
+        if self.nav.0 != ActiveView::Server && self.nav.0 != ActiveView::Voice {
+            return false;
+        }
+        let Some(community) = self.model.community(server, cx) else { return false };
+        let rosters = self.model.live.voice.rosters.read(cx);
+        community.channels.read(cx).list().iter().any(|c| {
+            c.kind == ChannelKind::Voice
+                && rosters.channel(&(server, c.id.clone())).is_some_and(|v| !v.roster.is_empty() && v.active_since.is_some())
+        })
+    }
+
+    /// Run a 1-second tick only while at least one visible voice channel has an active timer.
+    fn sync_voice_timer(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self.voice_timer_tick = None;
+            return;
+        }
+        if self.voice_timer_tick.is_some() {
+            return;
+        }
+        self.voice_timer_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let still_active = this.has_active_voice_timer(cx);
+                        if still_active {
+                            cx.notify();
+                        } else {
+                            this.voice_timer_tick = None;
+                        }
+                        still_active
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     fn close_menus(&mut self, cx: &mut Context<Self>) {
@@ -760,6 +807,8 @@ impl Render for ChannelSidebar {
             leaving_members.clear();
         }
         let mut rows: Vec<AnyElement> = Vec::new();
+        let timer_now = cx.background_executor().now();
+        let mut any_voice_timer = false;
 
         let mut voice_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
             let cx = cxr;
@@ -793,6 +842,18 @@ impl Render for ChannelSidebar {
             let is_full = user_limit > 0 && user_count >= user_limit as usize;
             let can_bypass_limit = is_owner || has_bits(c.my_permissions, perm::MOVE_MEMBERS);
             let blocked_full = is_full && !is_connected && !can_bypass_limit;
+            let timer_text = if user_count > 0 {
+                rosters
+                    .channel(&(server, c.id.clone()))
+                    .and_then(|v| v.active_since)
+                    .map(|since| {
+                        any_voice_timer = true;
+                        format_voice_timer(timer_now.saturating_duration_since(since))
+                    })
+            } else {
+                None
+            };
+            let has_trailing = timer_text.is_some() || user_limit > 0;
 
             let (bg, fg, icon, weight) = if active_voice {
                 (Some(t.color_surface_active), t.color_text_bright, t.color_accent, 600.)
@@ -874,19 +935,24 @@ impl Render for ChannelSidebar {
                             Label::new(c.name.clone()).font(FontRole::Channel).size(text_channel).weight(weight).truncate(),
                         ),
                 )
-                .when(user_limit > 0, |this| {
+                .when(has_trailing, |this| {
                     this.child(
                         div()
                             .ml_auto()
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .when(manageable, |this| this.child(settings_gear_inline(&group, channel_id.clone(), &t)))
-                            .child(voice_limit_badge(&c.id, user_count, user_limit, is_full, can_bypass_limit, &t)),
+                            .when_some(timer_text, |this, timer| {
+                                this.child(voice_timer_label(&c.id, timer, is_connected, &t))
+                            })
+                            .when(user_limit > 0, |this| {
+                                this.child(voice_limit_badge(&c.id, user_count, user_limit, is_full, can_bypass_limit, &t))
+                            }),
                     )
                 })
-                .when(user_limit <= 0 && manageable, |this| this.child(settings_gear(&group, channel_id.clone(), &t)));
+                .when(!has_trailing && manageable, |this| this.child(settings_gear(&group, channel_id.clone(), &t)));
             rows.push(row.into_any_element());
 
             // Float streaming users to the top of the voice channel list while preserving relative order.
@@ -1826,6 +1892,7 @@ impl Render for ChannelSidebar {
         } else if self.leaving_voice_members.is_empty() {
             self.leave_cleanup = None;
         }
+        self.sync_voice_timer(any_voice_timer, cx);
         if !channels.is_empty() {
             self.voice_roster_server = server;
         }
@@ -2231,6 +2298,40 @@ fn settings_gear_inline(row_group: &SharedString, channel: ChannelId, t: &Ink) -
         .child(Icon::new(IconName::SettingsGear).size(px(14.)).color(t.color_text_muted).group_hover("channel-gear", t.color_text_primary))
 }
 
+/// Formats a voice channel's consecutive active duration: `MM:SS` under an hour, `HH:MM:SS` at an hour+.
+pub(crate) fn format_voice_timer(elapsed: Duration) -> SharedString {
+    let total = elapsed.as_secs();
+    let secs = total % 60;
+    let mins = (total / 60) % 60;
+    let hours = total / 3600;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}").into()
+    } else {
+        format!("{mins:02}:{secs:02}").into()
+    }
+}
+
+/// The consecutive occupancy timer shown on active voice channels in the sidebar.
+fn voice_timer_label(channel_id: &ChannelId, text: SharedString, is_connected: bool, t: &Ink) -> impl IntoElement + use<> {
+    let tip: SharedString = format!("Voice active for {text}").into();
+    let color = if is_connected { t.color_success } else { t.color_success.opacity(0.85) };
+    div()
+        .id(gpui::ElementId::Name(format!("voice-timer-{channel_id}").into()))
+        .flex_none()
+        .flex()
+        .items_center()
+        .tooltip(title_tooltip(tip))
+        .child(
+            Label::new(text)
+                .font(FontRole::Meta)
+                .tabular()
+                .size(11.)
+                .line_height(13.)
+                .weight(500.)
+                .color(color),
+        )
+}
+
 /// The `{current}/{limit}` counter badge on a voice channel with a user limit.
 fn voice_limit_badge(
     channel_id: &ChannelId,
@@ -2521,5 +2622,18 @@ mod member_drag_tests {
         assert!(!can_move_member(2, 9, 9, true, &member), "the owner");
         assert!(!can_move_member(2, 9, 5, false, &member), "no MOVE_MEMBERS");
         assert!(!can_move_member(2, 9, 5, true, &member), "not above them");
+    }
+
+    #[test]
+    fn voice_timer_formats_mm_ss_and_hh_mm_ss() {
+        use std::time::Duration;
+        use super::format_voice_timer;
+        assert_eq!(format_voice_timer(Duration::from_secs(0)).as_ref(), "00:00");
+        assert_eq!(format_voice_timer(Duration::from_secs(5)).as_ref(), "00:05");
+        assert_eq!(format_voice_timer(Duration::from_secs(65)).as_ref(), "01:05");
+        assert_eq!(format_voice_timer(Duration::from_secs(3599)).as_ref(), "59:59");
+        assert_eq!(format_voice_timer(Duration::from_secs(3600)).as_ref(), "01:00:00");
+        assert_eq!(format_voice_timer(Duration::from_secs(3661)).as_ref(), "01:01:01");
+        assert_eq!(format_voice_timer(Duration::from_secs(360_000)).as_ref(), "100:00:00");
     }
 }

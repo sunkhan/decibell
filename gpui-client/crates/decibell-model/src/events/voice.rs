@@ -38,7 +38,9 @@ pub fn voice_presence_updated(model: &Model, p: &VoicePresenceUpdatedPayload, cx
     let voice = model.live.voice.clone();
     // The store corrects the roster for our own join / leave the server hasn't caught
     // up with yet.
-    let shown = voice.rosters.update(cx, |r, cx| r.set_presence(key.clone(), uids, &p.user_states, &p.user_capabilities, me, cx).clone());
+    let shown = voice
+        .rosters
+        .update(cx, |r, cx| r.set_presence(key.clone(), uids, &p.user_states, &p.user_capabilities, p.active_duration_ms, me, cx).clone());
     if voice.session.read(cx).connected().as_ref() != Some(&key) {
         return;
     }

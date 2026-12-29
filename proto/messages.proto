@@ -1697,6 +1697,11 @@ message VoicePresenceUpdate {
   // user_capabilities[i] belongs to active_users[i].
   repeated ClientCapabilities user_capabilities = 4;
   repeated int64 active_uids = 5;   // parallel to active_users
+  // Consecutive milliseconds this voice channel has had at least one user in it.
+  // Present whenever active_uids is non-empty; absent when empty (or omitted by
+  // an older server). Anchored on the server's monotonic clock so client/server
+  // wall-clock skew cannot shift the displayed timer.
+  optional int64 active_duration_ms = 6;
 }
 
 message VoiceStateNotify {

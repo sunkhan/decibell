@@ -98,6 +98,12 @@ impl From<&ClientCapabilitiesPayload> for ClientCapabilities {
 pub struct ChannelVoice {
     pub roster: Vec<Uid>,
     pub states: HashMap<Uid, VoiceUserState>,
+    /// Monotonic instant when this channel consecutively became non-empty, anchored from the
+    /// server's `active_duration_ms` (or local `now` while optimistic / on an older server).
+    /// `None` whenever the channel is empty.
+    pub active_since: Option<Instant>,
+    /// True once `active_since` has been synced from an authoritative server `active_duration_ms`.
+    pub active_since_synced: bool,
 }
 
 impl ChannelVoice {
@@ -207,10 +213,12 @@ impl VoiceRosters {
         uids: Vec<Uid>,
         states: &[VoiceUserStatePayload],
         capabilities: &[ClientCapabilitiesPayload],
+        active_duration_ms: Option<i64>,
         me: Uid,
         cx: &mut Context<Self>,
     ) -> &ChannelVoice {
-        self.apply_presence(key.clone(), uids, states, capabilities, me);
+        let now = cx.background_executor().now();
+        self.apply_presence(key.clone(), uids, states, capabilities, active_duration_ms, me, now);
         self.reschedule(cx);
         self.changed(vec![key.clone()], cx);
         &self.channels[&key]
@@ -222,7 +230,9 @@ impl VoiceRosters {
         uids: Vec<Uid>,
         states: &[VoiceUserStatePayload],
         capabilities: &[ClientCapabilitiesPayload],
+        active_duration_ms: Option<i64>,
         me: Uid,
+        now: Instant,
     ) {
         let mut state_map: HashMap<Uid, VoiceUserState> =
             states.iter().map(|s| (s.uid, VoiceUserState::from(s))).collect();
@@ -231,6 +241,7 @@ impl VoiceRosters {
                 self.capabilities.insert(*uid, ClientCapabilities::from(caps));
             }
         }
+        let server_non_empty = !uids.is_empty();
         let mut roster = uids.clone();
         if me > 0
             && let Some(prev) = self.self_moves.get_mut(&key)
@@ -249,7 +260,26 @@ impl VoiceRosters {
                 }
             }
         }
-        self.channels.insert(key, ChannelVoice { roster, states: state_map });
+        let prev_ch = self.channels.get(&key);
+        let (active_since, active_since_synced) = if roster.is_empty() {
+            (None, false)
+        } else if server_non_empty && let Some(ms) = active_duration_ms {
+            let candidate = now.checked_sub(Duration::from_millis(ms.max(0) as u64)).unwrap_or(now);
+            let keep_prev = prev_ch.filter(|p| p.active_since_synced).and_then(|p| p.active_since).filter(|&prev_at| {
+                let diff = if candidate >= prev_at {
+                    candidate.duration_since(prev_at)
+                } else {
+                    prev_at.duration_since(candidate)
+                };
+                diff < Duration::from_secs(2)
+            });
+            (Some(keep_prev.unwrap_or(candidate)), true)
+        } else {
+            // Older server (no active_duration_ms) or optimistic self-join before server sees us:
+            // preserve an existing start time or anchor to now.
+            (prev_ch.and_then(|p| p.active_since).or(Some(now)), false)
+        };
+        self.channels.insert(key, ChannelVoice { roster, states: state_map, active_since, active_since_synced });
     }
 
     // ── Our own moves ──
@@ -272,6 +302,13 @@ impl VoiceRosters {
         let roster = corrected(&m, me);
         let channel = self.channels.entry(key.clone()).or_default();
         channel.roster = roster;
+        if channel.roster.is_empty() {
+            channel.active_since = None;
+            channel.active_since_synced = false;
+        } else if channel.active_since.is_none() {
+            channel.active_since = Some(now);
+            channel.active_since_synced = false;
+        }
         if placement == Placement::In {
             channel.states.entry(me).or_insert(self_state);
         }
@@ -327,7 +364,15 @@ impl VoiceRosters {
             self.self_moves.iter().filter(|(_, m)| m.until <= now).map(|(k, _)| k.clone()).collect();
         for key in &expired {
             if let Some(m) = self.self_moves.remove(key) {
-                self.channels.entry(key.clone()).or_default().roster = m.raw;
+                let channel = self.channels.entry(key.clone()).or_default();
+                channel.roster = m.raw;
+                if channel.roster.is_empty() {
+                    channel.active_since = None;
+                    channel.active_since_synced = false;
+                } else if channel.active_since.is_none() {
+                    channel.active_since = Some(now);
+                    channel.active_since_synced = false;
+                }
             }
         }
         self.reschedule(cx);
@@ -415,7 +460,7 @@ mod tests {
     fn presence(r: &gpui::Entity<VoiceRosters>, channel: &str, uids: &[Uid], cx: &mut TestAppContext) {
         let states: Vec<_> = uids.iter().map(|u| st(*u, false)).collect();
         r.update(cx, |r, cx| {
-            r.set_presence(key(channel), uids.to_vec(), &states, &[], ME, cx);
+            r.set_presence(key(channel), uids.to_vec(), &states, &[], None, ME, cx);
         });
     }
 
@@ -512,7 +557,7 @@ mod tests {
         presence(&r, "squad", &[2], cx);
         let other = (ServerId::from_central(2), ChannelId::from("lounge"));
         r.update(cx, |r, cx| {
-            r.set_presence(other.clone(), vec![3], &[st(3, false)], &[], ME, cx);
+            r.set_presence(other.clone(), vec![3], &[st(3, false)], &[], None, ME, cx);
         });
         let keep: HashSet<ChannelId> = ["squad".into()].into();
         r.update(cx, |r, cx| r.clear_server(ServerId::from_central(1), Some(&keep), cx));
@@ -532,8 +577,8 @@ mod tests {
             decode: vec![decibell_core::events::CodecCapabilityPayload { codec, max_width: 1, max_height: 1, max_fps: 1 }],
         };
         r.update(cx, |r, cx| {
-            r.set_presence(key("lounge"), vec![1, 2], &[], &[caps(4), caps(1)], ME, cx);
-            r.set_presence(key("lounge"), vec![1, 2], &[], &[caps(3)], ME, cx);
+            r.set_presence(key("lounge"), vec![1, 2], &[], &[caps(4), caps(1)], None, ME, cx);
+            r.set_presence(key("lounge"), vec![1, 2], &[], &[caps(3)], None, ME, cx);
         });
         r.read_with(cx, |r, _| {
             assert_eq!(r.capabilities(1).unwrap().decode[0].codec, 4, "a mismatched list is ignored");
@@ -560,5 +605,53 @@ mod tests {
                 VoiceRosterEvent::Changed(vec![key("lounge"), key("squad")]),
             ]
         );
+    }
+
+    /// Channel timer anchors from the server's `active_duration_ms`, holds steady across
+    /// mute/join/leave while non-empty, and resets when the channel empties.
+    #[gpui::test]
+    fn channel_timer_anchors_holds_and_resets_when_empty(cx: &mut TestAppContext) {
+        let r = cx.new(|_| VoiceRosters::default());
+        // Initial snapshot: channel has been occupied for 125 seconds.
+        r.update(cx, |r, cx| {
+            r.set_presence(key("lounge"), vec![1], &[st(1, false)], &[], Some(125_000), ME, cx);
+        });
+        let anchored = r.read_with(cx, |r, _| {
+            let ch = r.channel(&key("lounge")).unwrap();
+            assert!(ch.active_since_synced);
+            ch.active_since.unwrap()
+        });
+        assert_eq!(now(cx).saturating_duration_since(anchored), Duration::from_secs(125));
+
+        // 10 seconds later another user joins; slight network jitter (135_200 ms) does not shift anchor.
+        cx.executor().advance_clock(Duration::from_secs(10));
+        r.update(cx, |r, cx| {
+            r.set_presence(key("lounge"), vec![1, 2], &[st(1, false), st(2, false)], &[], Some(135_200), ME, cx);
+        });
+        assert_eq!(r.read_with(cx, |r, _| r.channel(&key("lounge")).unwrap().active_since), Some(anchored));
+
+        // First user leaves, second stays: timer keeps running uninterrupted.
+        cx.executor().advance_clock(Duration::from_secs(5));
+        r.update(cx, |r, cx| {
+            r.set_presence(key("lounge"), vec![2], &[st(2, false)], &[], Some(140_000), ME, cx);
+        });
+        assert_eq!(r.read_with(cx, |r, _| r.channel(&key("lounge")).unwrap().active_since), Some(anchored));
+
+        // Last user leaves: channel empties and timer clears.
+        r.update(cx, |r, cx| {
+            r.set_presence(key("lounge"), vec![], &[], &[], None, ME, cx);
+        });
+        r.read_with(cx, |r, _| {
+            let ch = r.channel(&key("lounge")).unwrap();
+            assert!(ch.active_since.is_none() && !ch.active_since_synced);
+        });
+
+        // Fresh join after emptying starts a new timer at 0.
+        cx.executor().advance_clock(Duration::from_secs(20));
+        let fresh_now = now(cx);
+        r.update(cx, |r, cx| {
+            r.set_presence(key("lounge"), vec![3], &[st(3, false)], &[], Some(0), ME, cx);
+        });
+        assert_eq!(r.read_with(cx, |r, _| r.channel(&key("lounge")).unwrap().active_since), Some(fresh_now));
     }
 }

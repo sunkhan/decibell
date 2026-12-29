@@ -141,6 +141,7 @@ fn presence(channel: &str, uids: &[Uid]) -> CoreEvent {
             })
             .collect(),
         user_capabilities: vec![],
+        active_duration_ms: None,
     })
 }
 

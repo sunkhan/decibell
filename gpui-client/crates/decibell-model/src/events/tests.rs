@@ -1181,6 +1181,7 @@ fn whisper_events_drive_purple_ring_and_whisper_list_lifecycle(cx: &mut TestAppC
             participant_uids: vec![me],
             user_states: vec![],
             user_capabilities: vec![],
+            active_duration_ms: None,
         })],
     );
     cx.read(|cx| assert!(model.live.voice.whisper_list.read(cx).contains(peer)));
