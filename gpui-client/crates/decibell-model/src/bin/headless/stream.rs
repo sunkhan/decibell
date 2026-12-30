@@ -396,6 +396,9 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
                 blocked_annotators: None,
                 auto_bitrate: Some(false),
                 allow_clipping: Some(true),
+                // The recording's keyframes are where they are: there is no encoder to pace.
+                clippable_gop: None,
+                source_app: None,
             };
             let started = streaming::start_screen_share(args).await.map_err(|e| format!("stream-file: {e}"))?;
             if in_call {

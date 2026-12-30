@@ -98,8 +98,8 @@ pub enum ChannelMenuTarget {
 pub type ChannelMenuExtension = Rc<dyn Fn(&ChannelMenuTarget, &mut App) -> Vec<MenuEntry>>;
 
 /// What the user panel's voice controls ask a feature to open (`UserPanel.tsx`: the
-/// connection-stats popover, the Go Live dialog, the stream-audio popover, the device menus on a
-/// right click of mute / deafen). `anchor` is the clicked control's bounds in window coordinates.
+/// connection-stats popover, the Go Live dialog, the stream-audio popover, the device menus of
+/// mute / deafen). `anchor` is the clicked control's bounds in window coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
     /// The latency readout: the connection-stats popover.
@@ -114,9 +114,9 @@ pub enum PanelAction {
     SpatialAudio,
     /// The mic test & noise cancelling button on the voice session row.
     MicControl,
-    /// A right click on mute: the input devices.
+    /// The arrow beside mute, or a right click on either: the input devices.
     InputDevices,
-    /// A right click on deafen: the output devices.
+    /// The arrow beside deafen, or a right click on either: the output devices.
     OutputDevices,
 }
 
@@ -152,6 +152,7 @@ struct Registry {
     overlays: Vec<PaneBuilder>,
     channel_menu: Vec<ChannelMenuExtension>,
     panel_action: Option<PanelActionHandler>,
+    panel_popover_open: Option<fn(&App) -> bool>,
     channel_reorder: Option<Rc<dyn ChannelReorder>>,
 }
 
@@ -199,6 +200,16 @@ pub fn register_user_panel_action(
     handler: impl Fn(PanelAction, gpui::Bounds<gpui::Pixels>, &mut Window, &mut App) + 'static,
 ) {
     registry(cx).panel_action = Some(Rc::new(handler));
+}
+
+/// Whether a popover of the user panel is open: its buttons show no tooltip over one (the voice
+/// feature's, whose popovers they are).
+pub fn register_user_panel_popover_open(cx: &mut App, open: fn(&App) -> bool) {
+    registry(cx).panel_popover_open = Some(open);
+}
+
+pub(crate) fn user_panel_popover_open(cx: &App) -> bool {
+    cx.try_global::<Registry>().and_then(|r| r.panel_popover_open).is_some_and(|open| open(cx))
 }
 
 /// Let the channel list be reordered by dragging (one handler; the server-menus feature's).

@@ -1959,7 +1959,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   threshold bar, audio attachment bars, unit test `the_track_shows_on_matinee_and_is_unchanged_elsewhere`). **T-9**
   in voice the user panel grows by a line: the name and status above, the four buttons below; unchanged outside
   voice (**built** 2026-12-05: `user_panel.rs` splits into two rows on `in_session` with `justify_between` controls,
-  `user-panel-name` probe, `theme_screens.rs` T-9 arm, and `voice-join` check). **T-10** message text breaks between words; only a word too long for a
+  `user-panel-name` probe, `theme_screens.rs` T-9 arm, and `voice-join` check; **redrawn** 2026-12-30: the session is a
+  section above the name, so name, status and the three buttons share one row again; only below 230 px of sidebar do
+  the buttons take a row of their own). **T-10** message text breaks between words; only a word too long for a
   line breaks inside (**built** 2026-12-05: `Wrapping::MESSAGE` uses normal word breaks + `Anywhere`, fingerprints
   use `Wrapping::BREAK_ALL`, unit test `message_text_breaks_between_words`). **T-11** the sign-in page shows the
   running client's real version (**built** 2026-12-05: `AppVersion` global injected from `decibell_app::VERSION`,
@@ -2178,7 +2180,9 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   is drawn headless from fixtures; on the real desktop, in Pure Black, Pure Black (OLED), Nocturne and Matinee: the
   main view, a voice channel with streams (the unified grid and the dock; with more streams than the grid holds, a
   narrow window or a wide sidebar, the "+N streams" tile and its list: each hidden stream's row, Watching, Watch too;
-  a2), the user panel in voice and in a call (your name and status on their own line, the four buttons below; T-9),
+  a2), the user panel in voice and in a call (the channel or peer with Disconnect above; in a channel the toolbar and the
+  frequency dial; then your name, status and the three buttons on one row, mute and deafen each with the arrow that
+  opens its device list; also with the sidebar at its narrowest),
   Settings (every tab), a modal, the image
   viewer, a reply (the spine beside Electron's), a toast of each severity over the middle view of each kind, the
   sign-in banner alongside the crash notice, the "You're muted" bubble over the mute

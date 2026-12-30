@@ -244,6 +244,8 @@ pub fn audit() -> Vec<AuditEntryPayload> {
         e(3 * h, carol, "timeout", ("glimmer", -1006), "", format!("until {}; reason: Cool down", utc(NOW - 3 * h + 6 * h))),
         e(3 * h + 600, carol, "timeout_clear", ("drift", -1003), "", String::new()),
         e(4 * h, bob, "message_delete", ("blaze", -1001), "general", "message 12345".into()),
+        e(4 * h + 300, bob, "reaction_remove", ("blaze", -1001), "general", "message 12340 👍".into()),
+        e(4 * h + 600, bob, "reaction_clear", ("", 0), "general", "message 12338 (6 removed)".into()),
         e(5 * h, carol, "voice_mod", ("dave", 4), "squad", "voice_move (voice pass)".into()),
         e(5 * h + 300, carol, "voice_mod", ("perf2", 7), "lounge", "server_mute".into()),
         e(5 * h + 600, carol, "voice_mod", ("perf4", 9), "lounge", "voice_disconnect".into()),

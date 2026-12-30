@@ -1001,16 +1001,16 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
 /// A floating card that a press outside closes (the device menu, the stream-audio picker):
 /// `rounded-lg border border-border bg-bg-secondary shadow-modal`.
 ///
-/// When `trigger` is set, a press of that button inside the trigger bounds is left to the button's
-/// own handler so clicking the trigger again toggles the popover closed instead of reopening it.
-fn floating(
+/// A press that `on_trigger` claims is left to the button that opened the card, so clicking it again
+/// toggles the popover closed instead of reopening it.
+fn floating<F: Fn(&gpui::MouseDownEvent) -> bool + 'static>(
     id: &'static str,
     anchor: gpui::Point<Pixels>,
     prefer: Side,
-    trigger: Option<(Bounds<Pixels>, MouseButton)>,
+    on_trigger: F,
     content: AnyElement,
     cx: &App,
-) -> impl IntoElement + use<> {
+) -> impl IntoElement + use<F> {
     let theme = cx.theme();
     let card = div()
         .id(id)
@@ -1021,7 +1021,7 @@ fn floating(
         .bg(theme.color_bg_secondary)
         .shadow(theme.shadow_modal.clone())
         .on_mouse_down_out(move |e: &gpui::MouseDownEvent, _, cx| {
-            if trigger.is_some_and(|(b, btn)| e.button == btn && b.contains(&e.position)) {
+            if on_trigger(e) {
                 return;
             }
             close_popover(cx);
@@ -1030,6 +1030,18 @@ fn floating(
         .children(decibell_shell::probes::probe(id))
         .child(content);
     decibell_ui::layer(4, Placed::new(Placement::Menu { anchor, prefer }).child(card))
+}
+
+/// A press of `button` inside `bounds`.
+fn press_in(bounds: Bounds<Pixels>, button: MouseButton) -> impl Fn(&gpui::MouseDownEvent) -> bool + 'static {
+    move |e| e.button == button && bounds.contains(&e.position)
+}
+
+/// The presses that toggle a device menu, `button` being mute or deafen with its arrow: a right click
+/// on it, or a left click on the arrow. A left click beside the arrow mutes, and closes the menu.
+fn toggles_device_menu(button: Bounds<Pixels>) -> impl Fn(&gpui::MouseDownEvent) -> bool + 'static {
+    let arrow = Bounds::from_corners(point(button.right() - px(decibell_shell::DEVICE_ARROW), button.top()), button.bottom_right());
+    move |e| press_in(button, MouseButton::Right)(e) || press_in(arrow, MouseButton::Left)(e)
 }
 
 /// `DeviceContextMenu`: "INPUT DEVICE" / "OUTPUT DEVICE", Default then each device, a tick on
@@ -1108,7 +1120,7 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
         "device-menu",
         point(anchor.left(), anchor.top()),
         Side::Above,
-        Some((anchor, MouseButton::Right)),
+        toggles_device_menu(anchor),
         content,
         cx,
     )
@@ -1135,7 +1147,7 @@ fn stream_audio_popover(anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Co
         "stream-audio",
         at,
         if above { Side::Above } else { Side::Below },
-        Some((anchor, MouseButton::Left)),
+        press_in(anchor, MouseButton::Left),
         content,
         cx,
     )
@@ -1375,7 +1387,7 @@ impl PanelPopovers {
             "mic-control",
             at,
             if above { Side::Above } else { Side::Below },
-            Some((anchor, MouseButton::Left)),
+            press_in(anchor, MouseButton::Left),
             content,
             cx,
         )
@@ -1820,4 +1832,21 @@ fn stream_menu(
             .child(content)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arrow_and_a_right_click_toggle_a_device_menu_and_the_button_closes_it() {
+        // Mute with its arrow: 46 px wide from 100, the arrow its last 14.
+        let toggles = toggles_device_menu(Bounds::new(point(px(100.), px(500.)), gpui::size(px(46.), px(32.))));
+        let press = |button, x: f32, y: f32| gpui::MouseDownEvent { button, position: point(px(x), px(y)), ..Default::default() };
+        assert!(toggles(&press(MouseButton::Left, 139., 516.)), "the arrow");
+        assert!(toggles(&press(MouseButton::Right, 139., 516.)), "a right click on the arrow");
+        assert!(toggles(&press(MouseButton::Right, 110., 516.)), "a right click on mute");
+        assert!(!toggles(&press(MouseButton::Left, 110., 516.)), "a click on mute closes the menu");
+        assert!(!toggles(&press(MouseButton::Left, 139., 480.)), "a click above the arrow closes it");
+    }
 }

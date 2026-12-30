@@ -5340,3 +5340,24 @@ attachment's ThumbHash) meanwhile, and a large one that failed shows the file's 
 in the development build was its profile's setting (separate stream output on, to the HDMI output), not a fault.
 Tests: unit tests of the boxes (`result_row::tests`), self-test `search-media` (each tile takes the thumbnail for
 its box), screen `search-results-media`.
+
+### Feature: the user panel redrawn, with device arrows (2026-12-30, native only)
+
+The owner wasn't happy with the panel's design and typography, chose this one from a proposal and adjusted it in
+use. In voice or a call the panel grows a section above our name: the channel (or the call's peer) over its
+community and latency, which opens the connection stats, and Disconnect. In a voice channel a toolbar (Stream,
+soundboard, spatial audio, microphone) and the frequency dial follow: a click on 0–9 tunes, a green tick marks a
+frequency someone else is on, Left / Right step it. Picture, name, status and the three buttons share one row
+again, larger than before; the rows' icons stand in the same columns.
+Mute and deafen each carry an arrow, as on Discord, that opens the input / output device list; a right click on
+either part still does. Button and arrow are one shape, red together when muted or deafened. A second click on the
+arrow closes the list, a click on mute mutes and closes it, and the panel's buttons show no tooltip while one of
+its popovers is open (it covered the list). From 290 px of sidebar the buttons stand further apart; below 260 px
+"Do Not Disturb" reads "DND" and below 256 px "Streaming" reads "Live"; below 230 px the buttons take their own row.
+A peer's frequency badge in the channel list is drawn in the accent colour.
+Also repaired: two compile errors in code only the tests and tools build (`headless/stream.rs`, `profile_sidebar.rs`),
+the voice preferences test's noise suppression default, and the audit log fixture's reaction rows; FEATURES' noise
+suppression default.
+Tests: `user_panel::layout_tests` (columns, widths, arrows, dial, narrow rows), `menus::tests` (what toggles a
+device menu). The voice self-tests (local stack) were updated for the new panel and `theme_screens.rs` (Linux) still
+fits it; neither was run.

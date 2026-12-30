@@ -21,7 +21,7 @@ pub enum PanelPopover {
     SpatialAudio(Bounds<Pixels>),
     /// Quick mic test & noise cancelling popover over the mic-control button.
     MicControl(Bounds<Pixels>),
-    /// The device menu on a right click of mute (input) or deafen (output).
+    /// The device menu of mute (input) or deafen (output): its arrow, or a right click.
     Devices { input: bool, anchor: Bounds<Pixels> },
     /// Right-click context menu on a watched stream tile.
     StreamMenu { owner: Uid, anchor: Point<Pixels>, seq: u64 },
@@ -306,6 +306,11 @@ pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
             ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Devices { input, anchor }, cx));
         }
     }
+}
+
+/// One of the popovers [`panel_action`] opens is open (a stream tile's menu isn't the panel's).
+pub fn panel_popover_open(cx: &App) -> bool {
+    VoiceUi::try_global(cx).is_some_and(|ui| !matches!(ui.read(cx).popover, None | Some(PanelPopover::StreamMenu { .. })))
 }
 
 #[cfg(test)]

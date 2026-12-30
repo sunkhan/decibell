@@ -92,6 +92,7 @@ pub fn init(cx: &mut App) {
     decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(calls::IncomingCall::new).into(), cx));
     decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(clip_trimmer::ClipTrimmerOverlay::new).into(), cx));
     decibell_shell::register_user_panel_action(cx, |action, anchor, _, cx| state::panel_action(action, anchor, cx));
+    decibell_shell::register_user_panel_popover_open(cx, state::panel_popover_open);
     // The first voice session needs the codec caps (decode, and the encoder probe for Go Live).
     // When a session ends (left, hung up, disconnected by a moderator), what the renderer draws
     // inside its in-session block goes with it: the connection-stats and stream-audio popovers,

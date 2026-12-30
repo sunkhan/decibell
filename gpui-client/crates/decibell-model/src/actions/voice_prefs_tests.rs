@@ -60,7 +60,7 @@ fn a_new_profile_and_out_of_range_values() {
         [
             EnginePref::Threshold(-50.0),
             EnginePref::EchoCancellation(true),
-            EnginePref::NoiseSuppression(1),
+            EnginePref::NoiseSuppression(2),
             EnginePref::AutoGain(true),
             EnginePref::AutoSensitivity(true),
             EnginePref::StudioMode(false),

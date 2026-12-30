@@ -53,10 +53,10 @@ pub use shell::{Shell, titlebar_title, window_title};
 pub use slots::{
     ChannelMenuTarget, ChannelReorder, PaneBuilder, PanelAction, PanelActionHandler, Placeholder, Slot, build_slot,
     first_registration, is_registered, register_channel_menu, register_channel_reorder, register_overlay, register_pane,
-    register_user_panel_action, registered_counts,
+    register_user_panel_action, register_user_panel_popover_open, registered_counts,
 };
 pub use requests::SidebarMenu;
-pub use user_panel::{PanelHeight, UserPanel, muted_speech_bubble, shows_muted_bubble, speak_blocked};
+pub use user_panel::{DEVICE_ARROW, PanelHeight, UserPanel, muted_speech_bubble, shows_muted_bubble, speak_blocked};
 
 /// Once, after `Model::init`, before the first window: the model's toasts show in the kit's stack.
 pub fn init(cx: &mut gpui::App) {

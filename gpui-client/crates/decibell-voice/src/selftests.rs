@@ -73,7 +73,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-two-streams", "two headless streamers (perf4 with a poster, perf5) in Lounge, the window at 800 × 600: perf4's poster is drawn on its unwatched tile; our deafen reaches perf5's roster; \"+N more\" opens its list and a second click closes it; Tab reaches a stream tile and Enter watches it; Watch too keeps both, the viewer counts reach the roster; Stop, then Switch keeps only the other; a focused fullscreen stream that ends leaves fullscreen and the focus with the stop sound, and so does one whose streamer leaves"),
     ("voice-member-drag-refused", "as perf3 (a Member, no MOVE_MEMBERS), out of voice: perf4's sidebar row can't be dragged onto Squad: no drag, perf4 stays, no toast"),
     ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu, whole above the button; a click on the new sink's row in the output menu (scrolled into the list's view) picks it and moves the voice output there at once; an input picked in the session moves the capture there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output; every one of those streams opened at 48 kHz (a10, their sample specifications)"),
-    ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
+    ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel names \"perf4\" in the call"),
     ("voice-audio-tab", "Settings → Audio: with auto sensitivity switched off, dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
     ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
@@ -1204,7 +1204,7 @@ async fn check_join(cx: TestCx) -> Result<()> {
     ensure!(cx.update(|_, cx| model(cx).nav.read(cx).active_view == ActiveView::Voice)?, "the voice view didn't open");
     wait_probe(&cx, &format!("participant-tile:{me}")).await?;
     cx.log("our tile is on the stage");
-    // In voice the user panel puts Disconnect in the voice header above the Camera/Stream row,
+    // In voice the user panel puts Disconnect in the session row above the toolbar and the dial,
     // keeping username/status on the grounded row beside Mute / Deafen / Settings.
     wait_drawn(&cx, "the user panel's in-voice layout", || {
         matches!(
@@ -2301,8 +2301,8 @@ async fn check_processing(cx: TestCx) -> Result<()> {
     peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
     cx.sleep(Duration::from_secs(1)).await;
     let label = probes::text_of("user-panel-session");
-    ensure!(label.as_deref() == Some("Call · perf4"), "the user panel reads {label:?} in the call");
-    cx.log("in the call the user panel reads \"Call · perf4\" (Electron draws the uid: quirk #71)");
+    ensure!(label.as_deref() == Some("perf4"), "the user panel names {label:?} in the call");
+    cx.log("in the call the user panel names \"perf4\" (Electron draws the uid: quirk #71)");
     cx.update(|_, cx| actions::calls::end_call(Some("Call ended"), true, cx))?;
     peer.wait_line(&cx, "MARK ended", Duration::from_secs(15)).await?;
     wait_for(&cx, Duration::from_secs(10), "the call's engine to stop", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;

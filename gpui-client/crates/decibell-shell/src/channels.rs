@@ -1214,9 +1214,6 @@ impl Render for ChannelSidebar {
                     .when(other_freq, |this| {
                         let accent = t.color_accent;
                         let accent_bright = t.color_accent_bright;
-                        let border = t.color_border;
-                        let bg = t.color_bg_light;
-                        let text_sec = t.color_text_secondary;
                         let tip = format!("Frequency {peer_freq} — click to switch");
                         this.child(
                             div()
@@ -1224,18 +1221,18 @@ impl Render for ChannelSidebar {
                                 .flex()
                                 .flex_none()
                                 .h(px(16.))
-                                .min_w(px(16.))
+                                .min_w(px(17.))
                                 .items_center()
                                 .justify_center()
                                 .rounded(t.radius_sm)
                                 .border_1()
-                                .border_color(border)
-                                .bg(bg)
-                                .px(px(4.))
-                                .text_color(text_sec)
+                                .border_color(accent.opacity(0.35))
+                                .bg(accent.opacity(0.10))
+                                .px(px(4.5))
+                                .text_color(accent_bright)
                                 .hover(move |s| {
-                                    s.bg(accent.opacity(0.20))
-                                        .border_color(accent.opacity(0.55))
+                                    s.bg(accent.opacity(0.24))
+                                        .border_color(accent.opacity(0.62))
                                         .text_color(accent_bright)
                                 })
                                 .cursor_pointer()
