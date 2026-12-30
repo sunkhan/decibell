@@ -247,7 +247,11 @@ async fn talker(cx: &TestCx, talk: &str) -> Result<(Peer, Player)> {
 
 async fn open_popover(cx: &TestCx) -> Result<()> {
     close_toasts(cx)?;
-    click_probe(cx, "dock-spatial").await?;
+    click_probe(cx, "user-panel-audio-controls").await?;
+    wait_probe(cx, "audio-tab-spatial").await?;
+    if probes::bounds("spatial-stage").is_none() {
+        click_probe(cx, "audio-tab-spatial").await?;
+    }
     wait_probe(cx, "spatial-stage").await?;
     settle_drawn(cx).await?;
     Ok(())
@@ -387,7 +391,7 @@ async fn check_spatial(cx: TestCx) -> Result<()> {
     // Right again, kept for the restart. Then Settings → Audio's switch.
     drag_node(&cx, uid, right).await?;
     let kept = saved(&cx, uid)?.context("the drag saved nothing")?;
-    click_probe(&cx, "dock-spatial").await?;
+    click_probe(&cx, "user-panel-audio-controls").await?;
     // (Our input meter follows perf4's voice in our output: the window draws on.)
     super::studio_flows::open_audio_tab_live(&cx).await?;
     let switch = super::studio_flows::scroll_into_view_live(&cx, "audio-spatial-audio").await?;
@@ -459,7 +463,7 @@ async fn check_spatial_restart(cx: TestCx) -> Result<()> {
     let b = ears.balance(&cx, &sink, "after the restart (on from the session's start)").await?;
     cx.log(format_args!("after the restart: Spatial Audio on, perf4 kept at {kept:?}, drawn there, the engine given it; left − right {b:+.1?} dB"));
     ears.expect(&cx, b, |b| b <= -6., "after the restart perf4 isn't in the right ear");
-    click_probe(&cx, "dock-spatial").await?;
+    click_probe(&cx, "user-panel-audio-controls").await?;
     peer.cue("quit")?;
     leave(&cx).await?;
     ears.finish()
@@ -550,7 +554,7 @@ async fn check_spatial_studio(cx: TestCx) -> Result<()> {
         on1[0][0],
         on1[1][1]
     );
-    click_probe(&cx, "dock-spatial").await?;
+    click_probe(&cx, "user-panel-audio-controls").await?;
 
     // 2. Setting off in Settings → Audio: node drawn, folded to mono and placed hard right.
     open_audio_tab_live(&cx).await?;
@@ -579,7 +583,7 @@ async fn check_spatial_studio(cx: TestCx) -> Result<()> {
         "with ignore-studio off, perf4 placed hard right isn't ≥ 6 dB louder in right ear: {}",
         ears_text(off)
     );
-    click_probe(&cx, "dock-spatial").await?;
+    click_probe(&cx, "user-panel-audio-controls").await?;
 
     // 3. Setting on again in Settings → Audio: node gone, stereo heard as sent again.
     open_audio_tab_live(&cx).await?;
@@ -612,7 +616,7 @@ async fn check_spatial_studio(cx: TestCx) -> Result<()> {
         on2[1][1]
     );
 
-    click_probe(&cx, "dock-spatial").await?;
+    click_probe(&cx, "user-panel-audio-controls").await?;
     peer.cue("quit")?;
     leave(&cx).await
 }

@@ -31,6 +31,8 @@ pub enum Tone {
     Danger,
     /// `bg-accent text-on-accent hover:bg-accent-hover`.
     On,
+    /// Active soundboard broadcast tint.
+    Soundboard,
 }
 
 /// The over-video twins (`VIDEO_TONES`, the fullscreen dock's).
@@ -43,6 +45,8 @@ pub fn tone_colors(tone: Tone, over_video: bool, cx: &App) -> (Hsla, Hsla, Hsla,
         (Tone::Danger, false) => (t.color_error.opacity(0.15), t.color_error.opacity(0.25), t.color_error, t.color_error),
         (Tone::Danger, true) => (t.color_error.opacity(0.2), t.color_error.opacity(0.3), t.color_error, t.color_error),
         (Tone::On, _) => (t.color_accent, t.color_accent_hover, t.color_on_accent, t.color_on_accent),
+        (Tone::Soundboard, false) => (t.color_soundboard.opacity(0.24), t.color_soundboard.opacity(0.34), t.color_accent_bright, t.color_accent_bright),
+        (Tone::Soundboard, true) => (t.color_soundboard.opacity(0.28), t.color_soundboard.opacity(0.38), t.color_accent_bright, t.color_accent_bright),
     }
 }
 
@@ -57,6 +61,7 @@ pub fn dock_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let (bg, bg_hover, fg, fg_hover) = tone_colors(tone, over_video, cx);
+    let tooltip = title_tooltip(title);
     div()
         .id(id)
         .group(id)
@@ -71,7 +76,7 @@ pub fn dock_button(
         // A `<button>`: a tab stop, Enter / Space click it.
         .map(|this| crate::tiles::tab_stop(this, &[], cx))
         .cursor_pointer()
-        .tooltip(title_tooltip(title))
+        .tooltip(move |window, cx| if crate::state::panel_popover_open(cx) { cx.new(|_| gpui::Empty).into() } else { tooltip(window, cx) })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .relative()
@@ -114,8 +119,6 @@ pub struct Dock {
     fullscreen: bool,
     /// "Share sound" at the last settings change.
     share_audio: bool,
-    /// Spatial audio enabled at the last settings change.
-    spatial_audio: bool,
     /// Instant-replay stream clipping enabled at the last settings change.
     clips_enabled: bool,
     /// Cached annotation booleans so 30-80 Hz laser/stroke ticks never re-render the dock.
@@ -123,7 +126,7 @@ pub struct Dock {
     ann_active: bool,
     ann_focused_blocked: bool,
     audio_bounds: BoundsCell,
-    spatial_bounds: BoundsCell,
+    soundboard_bounds: BoundsCell,
     on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, bool, &mut App)>>,
     _watch: Watch,
 }
@@ -131,11 +134,17 @@ pub struct Dock {
 impl Dock {
     pub fn new(can_stream: bool, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
+        let me = model.auth.read(cx).uid;
         let mut watch = Watch::new();
         watch
             .store(&model.live.voice.session, cx)
             .store(&model.live.voice.own_stream, cx)
             .store(&model.live.voice.watching, cx)
+            .event(
+                &model.live.voice.speaking,
+                cx,
+                move |_, e: &decibell_model::live::voice::speaking::SoundboardPlayingChanged| e.uid == me,
+            )
             // Live takeover controls in the focused voice dock follow stream flags, grants,
             // and friendship changes (no-op when not focusing a stream).
             .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, _| this.focused.is_some())
@@ -158,35 +167,31 @@ impl Dock {
                 changed
             })
             .store_if(&model.live.friends, cx, |this: &mut Self, _, _| this.focused.is_some())
-            // The stream-audio button follows "share sound" (and the dock's size with it);
-            // the spatial button highlights when spatial audio is enabled.
+            // The stream-audio button follows "share sound" (and the dock's size with it).
             .store_if(&model.settings, cx, |this: &mut Self, s, _| {
                 let cfg = s.get();
                 let share = StreamSettings::of(cfg).share_audio;
-                let spatial = cfg.spatial_audio_enabled;
                 let clips = cfg.clips.enabled;
-                let changed = (this.share_audio, this.spatial_audio, this.clips_enabled) != (share, spatial, clips);
+                let changed = (this.share_audio, this.clips_enabled) != (share, clips);
                 this.share_audio = share;
-                this.spatial_audio = spatial;
                 this.clips_enabled = clips;
                 changed
             });
-        let (share_audio, spatial_audio, clips_enabled) = {
+        let (share_audio, clips_enabled) = {
             let cfg = model.settings.read(cx).get();
-            (StreamSettings::of(cfg).share_audio, cfg.spatial_audio_enabled, cfg.clips.enabled)
+            (StreamSettings::of(cfg).share_audio, cfg.clips.enabled)
         };
         Self {
             can_stream,
             focused: None,
             fullscreen: false,
             share_audio,
-            spatial_audio,
             clips_enabled,
             has_own_annotations: actions::annotations::has_own_stream_annotations(cx),
             ann_active: model.live.voice.annotations.read(cx).active,
             ann_focused_blocked: false,
             audio_bounds: BoundsCell::new(),
-            spatial_bounds: BoundsCell::new(),
+            soundboard_bounds: BoundsCell::new(),
             on_hover_cb: None,
             _watch: watch,
         }
@@ -813,20 +818,21 @@ impl Render for Dock {
                         |_, _, cx| actions::voice::toggle_deafen(cx),
                     ))
                     .child({
-                        let spatial_bounds = self.spatial_bounds.clone();
+                        let soundboard_bounds = self.soundboard_bounds.clone();
+                        let soundboard_playing = model.live.voice.speaking.read(cx).is_soundboard(me);
                         dock_button(
-                            "dock-spatial",
-                            "Spatial Audio",
-                            IconName::StageSpatial,
-                            if self.spatial_audio { Tone::On } else { Tone::Soft },
+                            "dock-soundboard",
+                            "Soundboard",
+                            IconName::StageSounds,
+                            if soundboard_playing { Tone::Soundboard } else { Tone::Soft },
                             false,
                             cx,
                             move |_, _, cx| {
                                 let ui = VoiceUi::global(cx);
-                                ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(spatial_bounds.get()), cx));
+                                ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Soundboard(soundboard_bounds.get()), cx));
                             },
                         )
-                        .child(self.spatial_bounds.probe())
+                        .child(self.soundboard_bounds.probe())
                     }),
             )
             .children(mid_divider_slot)
@@ -954,5 +960,106 @@ impl Render for HeaderStats {
                         .child(Label::new(SharedString::from(format!("{ms} ms"))).font(FontRole::Meta).size(meta).color(tone)),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use decibell_model::stores::navigation::ActiveView;
+    use decibell_shell::probes;
+    use gpui::{Entity, Modifiers, TestAppContext, anchored, point, size};
+
+    use super::*;
+    use crate::menus::PanelPopovers;
+
+    struct DockHost {
+        dock: Entity<Dock>,
+        popovers: Entity<PanelPopovers>,
+        fullscreen_layer: bool,
+    }
+
+    impl Render for DockHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let dock_row = div()
+                .size_full()
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb_4()
+                .child(self.dock.clone());
+            let body = if self.fullscreen_layer {
+                div()
+                    .size_full()
+                    .child(decibell_ui::layer(
+                        1,
+                        anchored()
+                            .position(point(px(0.), px(0.)))
+                            .child(div().w(px(900.)).h(px(640.)).occlude().child(dock_row)),
+                    ))
+                    .into_any_element()
+            } else {
+                dock_row.into_any_element()
+            };
+            div().relative().size_full().child(body).child(self.popovers.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn dock_replaces_spatial_with_soundboard_and_works_in_fullscreen(cx: &mut TestAppContext) {
+        probes::enable_for_selftest();
+        probes::forget_all();
+        let model = cx.update(|cx| {
+            decibell_ui::init(cx, decibell_theme::ThemeId::default()).expect("theme and fonts");
+            cx.set_reduce_motion(true);
+            let model = Model::init(cx, None);
+            model.nav.update(cx, |n, cx| n.set_active_view(ActiveView::Voice, cx));
+            model
+        });
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let dock = cx.new(|cx| Dock::new(true, cx));
+            let popovers = cx.new(PanelPopovers::new);
+            DockHost { dock, popovers, fullscreen_layer: false }
+        });
+        cx.simulate_resize(size(px(900.), px(640.)));
+        cx.run_until_parked();
+
+        // Spatial Audio is gone from the voice dock; Soundboard takes its place.
+        assert!(probes::bounds("dock-spatial").is_none(), "dock-spatial should be removed");
+        let sb_btn = probes::bounds("dock-soundboard").expect("dock-soundboard should be drawn");
+
+        // Windowed mode: clicking toggles the Soundboard popover open and closed.
+        cx.simulate_click(sb_btn.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| matches!(VoiceUi::global(cx).read(cx).popover, Some(PanelPopover::Soundboard(_)))));
+        assert!(probes::bounds("soundboard-popover").is_some(), "soundboard popover should open");
+        cx.simulate_click(sb_btn.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| VoiceUi::global(cx).read(cx).popover.is_none()));
+
+        // Fullscreen mode (layer 1): Soundboard button opens the popover above layer 1, and
+        // Escape closes the popover before exiting fullscreen.
+        probes::forget("soundboard-popover");
+        cx.update(|_, cx| {
+            model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(true, cx));
+            host.update(cx, |h, cx| {
+                h.fullscreen_layer = true;
+                h.dock.update(cx, |d, cx| d.set_fullscreen(true, cx));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let fs_sb_btn = probes::bounds("dock-soundboard").expect("dock-soundboard in fullscreen");
+        cx.simulate_click(fs_sb_btn.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| matches!(VoiceUi::global(cx).read(cx).popover, Some(PanelPopover::Soundboard(_)))));
+        assert!(probes::bounds("soundboard-popover").is_some(), "soundboard popover should render in fullscreen");
+
+        // First Escape closes the popover while staying in fullscreen; second Escape exits fullscreen.
+        assert!(cx.update(|_, cx| crate::focus::escape(cx)));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| VoiceUi::global(cx).read(cx).popover.is_none()));
+        assert!(cx.update(|_, cx| model.live.voice.watching.read(cx).fullscreen));
+        assert!(cx.update(|_, cx| crate::focus::escape(cx)));
+        assert!(!cx.update(|_, cx| model.live.voice.watching.read(cx).fullscreen));
     }
 }

@@ -1274,6 +1274,8 @@ impl Render for SoundboardPopover {
             });
 
         div()
+            .relative()
+            .children(decibell_shell::probes::probe("soundboard-popover"))
             .w(px(POPOVER_WIDTH))
             .flex()
             .flex_col()

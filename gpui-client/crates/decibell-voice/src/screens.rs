@@ -73,6 +73,7 @@ fn spatial_stage_screen(cx: &mut App) -> AnyView {
         s.change(
             |cfg| {
                 cfg.spatial_audio_enabled = true;
+                cfg.audio_popover_tab = "spatial".into();
                 cfg.spatial_positions_by_uid.insert("1".into(), [-0.72, 0.52]);
                 cfg.spatial_positions_by_uid.insert("2".into(), [-0.46, -0.36]);
                 cfg.spatial_positions_by_uid.insert("3".into(), [0.42, -0.68]);
@@ -82,7 +83,7 @@ fn spatial_stage_screen(cx: &mut App) -> AnyView {
     });
     let ui = crate::state::VoiceUi::global(cx);
     let anchor = gpui::Bounds::new(gpui::point(gpui::px(560.), gpui::px(740.)), gpui::size(gpui::px(40.), gpui::px(40.)));
-    ui.update(cx, |u, cx| u.toggle_popover(crate::state::PanelPopover::SpatialAudio(anchor), cx));
+    ui.update(cx, |u, cx| u.toggle_popover(crate::state::PanelPopover::AudioControls(anchor), cx));
     view
 }
 

@@ -110,10 +110,8 @@ pub enum PanelAction {
     StreamAudio,
     /// The Soundboard button beside Stream in the user panel island.
     Soundboard,
-    /// The spatial audio button on the voice session row.
-    SpatialAudio,
-    /// The mic test & noise cancelling button on the voice session row.
-    MicControl,
+    /// The combined Mic & Spatial Audio button beside Disconnect on the voice session row.
+    AudioControls,
     /// The arrow beside mute, or a right click on either: the input devices.
     InputDevices,
     /// The arrow beside deafen, or a right click on either: the output devices.

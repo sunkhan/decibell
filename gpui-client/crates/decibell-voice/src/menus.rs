@@ -23,7 +23,7 @@ use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
 use decibell_ui::{
     ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, SectionLabel, Segment,
-    SegmentedControl, Side, Slider, Switch, hsla,
+    SegmentedControl, Side, Slider, hsla,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
@@ -515,6 +515,57 @@ pub fn voice_moderation(server: ServerId, uid: Uid, cx: &App) -> Option<VoiceMod
 
 // ── the user panel's popovers ───────────────────────────────────────────────────────────
 
+/// Active tab inside the combined Mic & Spatial Audio popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioTab {
+    Mic,
+    Spatial,
+}
+
+impl AudioTab {
+    fn from_setting(value: &str) -> Self {
+        match value {
+            "spatial" => Self::Spatial,
+            _ => Self::Mic,
+        }
+    }
+
+    fn as_setting(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::Spatial => "spatial",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Mic => 0,
+            Self::Spatial => 1,
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Self::Mic => MIC_TAB_WIDTH,
+            Self::Spatial => crate::spatial::POPOVER_WIDTH,
+        }
+    }
+}
+
+const MIC_TAB_WIDTH: f32 = 276.;
+const TAB_MORPH_DURATION: Duration = Duration::from_millis(240);
+const TAB_MORPH_EASE: decibell_ui::motion::CubicBezier =
+    decibell_ui::motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+
+/// Smooth width + height resize transition when switching between tabs in the Audio Controls popover.
+struct AudioTabMorph {
+    from_w: f32,
+    from_h: f32,
+    to_w: f32,
+    to_h: Option<f32>,
+    started: Option<Instant>,
+}
+
 pub struct PanelPopovers {
     ui: Entity<VoiceUi>,
     spatial: Entity<SpatialStage>,
@@ -523,15 +574,23 @@ pub struct PanelPopovers {
     /// The device menu is open: the model's device lists are watched (read again as it opens,
     /// then on every device change the core reports; nothing while it is closed).
     devices_watched: bool,
-    /// The Mic & Noise popover is open: `InputLevel` reporting is retained while open.
+    /// The Mic tab of the Audio Controls popover is open: `InputLevel` reporting is retained.
     mic_meter_held: bool,
-    /// In-voice "Hear myself" loopback active while the Mic & Noise popover is open.
+    /// In-voice "Hear myself" loopback active while the Mic tab is open.
     mic_loopback: bool,
     /// True if starting "Hear myself" deafened the user (so stopping restores undeafened).
     mic_test_deafened: bool,
-    /// Smoothed input level (dBFS) for the Mic & Noise popover meter.
+    /// Smoothed input level (dBFS) for the Mic tab meter.
     mic_level_db: f32,
     mic_clipping: bool,
+    /// Natural body height measured for the active Audio Controls tab.
+    audio_tab_measured: std::rc::Rc<std::cell::Cell<(AudioTab, f32)>>,
+    /// Last measured body height per tab (`[Mic, Spatial]`), for instant smooth tab resizing.
+    audio_tab_cached_h: [Option<f32>; 2],
+    /// Most recently rendered body `(width, height)` so mid-flight tab switches reverse seamlessly.
+    audio_last_body_size: (f32, f32),
+    /// Active width + height morph animation when switching tabs inside Audio Controls.
+    audio_morph: Option<AudioTabMorph>,
     /// The open stream menu's keyboard focus.
     stream_menu_focus: Option<StreamMenuFocus>,
     _watch: Watch,
@@ -555,9 +614,7 @@ impl PanelPopovers {
             .store_if(&model.live.voice.stream_audio_apps, cx, |this: &mut Self, _, cx| {
                 matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_)))
             })
-            .store_if(&model.live.voice.speaking, cx, |this: &mut Self, _, cx| {
-                matches!(this.ui.read(cx).popover, Some(PanelPopover::MicControl(_)))
-            })
+            .store_if(&model.live.voice.speaking, cx, |this: &mut Self, _, cx| this.mic_tab_open(cx))
             .store_if(&model.live.voice.own_stream, cx, |this: &mut Self, own, cx| {
                 // The stream ended: its sound picker goes.
                 if !own.is_live() && matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_))) {
@@ -570,7 +627,10 @@ impl PanelPopovers {
             cx.observe(&ui, |this: &mut Self, ui, cx| {
                 let popover = ui.read(cx).popover;
                 this.watch_devices(matches!(popover, Some(PanelPopover::Devices { .. })), cx);
-                this.watch_mic_meter(matches!(popover, Some(PanelPopover::MicControl(_))), cx);
+                this.watch_mic_meter(this.mic_tab_open(cx), cx);
+            }),
+            cx.observe(&model.settings, |this: &mut Self, _, cx| {
+                this.watch_mic_meter(this.mic_tab_open(cx), cx);
             }),
             cx.observe(&model.live.voice.input_level, |this: &mut Self, level, cx| {
                 if !this.mic_meter_held {
@@ -604,14 +664,57 @@ impl PanelPopovers {
             mic_test_deafened: false,
             mic_level_db: -96.,
             mic_clipping: false,
+            audio_tab_measured: std::rc::Rc::new(std::cell::Cell::new((AudioTab::Mic, 0.))),
+            audio_tab_cached_h: [None, None],
+            audio_last_body_size: (0., 0.),
+            audio_morph: None,
             stream_menu_focus: None,
             _watch: watch,
             _subscriptions: subscriptions,
         };
         let popover = this.ui.read(cx).popover;
         this.watch_devices(matches!(popover, Some(PanelPopover::Devices { .. })), cx);
-        this.watch_mic_meter(matches!(popover, Some(PanelPopover::MicControl(_))), cx);
+        this.watch_mic_meter(this.mic_tab_open(cx), cx);
         this
+    }
+
+    fn active_audio_tab(&self, cx: &App) -> AudioTab {
+        AudioTab::from_setting(&Model::global(cx).settings.read(cx).get().audio_popover_tab)
+    }
+
+    fn mic_tab_open(&self, cx: &App) -> bool {
+        matches!(self.ui.read(cx).popover, Some(PanelPopover::AudioControls(_)))
+            && self.active_audio_tab(cx) == AudioTab::Mic
+    }
+
+    fn switch_audio_tab(&mut self, next: AudioTab, cx: &mut Context<Self>) {
+        let current = self.active_audio_tab(cx);
+        if next == current {
+            return;
+        }
+        let (m_tab, m_h) = self.audio_tab_measured.get();
+        if m_h > 1. {
+            self.audio_tab_cached_h[m_tab.index()] = Some(m_h);
+        }
+        let (from_w, from_h) = if self.audio_last_body_size.1 > 1. {
+            self.audio_last_body_size
+        } else {
+            (current.width(), self.audio_tab_cached_h[current.index()].unwrap_or(0.))
+        };
+        actions::voice::set_audio_popover_tab(next.as_setting(), cx);
+        self.watch_mic_meter(next == AudioTab::Mic, cx);
+        if !cx.reduce_motion() && from_h > 1. {
+            self.audio_morph = Some(AudioTabMorph {
+                from_w,
+                from_h,
+                to_w: next.width(),
+                to_h: self.audio_tab_cached_h[next.index()],
+                started: None,
+            });
+        } else {
+            self.audio_morph = None;
+        }
+        cx.notify();
     }
 
     fn watch_devices(&mut self, on: bool, cx: &mut App) {
@@ -725,15 +828,7 @@ impl Render for PanelPopovers {
                         .into_any_element(),
                 )
             }
-            Some(PanelPopover::SpatialAudio(anchor)) => Some(
-                Popover::new("spatial-audio", point(anchor.left(), anchor.top() - px(8.)))
-                    .prefer(Side::Above)
-                    .trigger(anchor)
-                    .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
-                    .child(self.spatial.clone())
-                    .into_any_element(),
-            ),
-            Some(PanelPopover::MicControl(anchor)) => Some(self.mic_control_popover(anchor, window, cx).into_any_element()),
+            Some(PanelPopover::AudioControls(anchor)) => Some(self.audio_controls_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamMenu { owner, anchor, seq }) => {
                 if self.stream_menu_focus.as_ref().is_none_or(|f| f.seq != seq) {
                     self.stream_menu_focus = Some(StreamMenuFocus::new(seq, cx));
@@ -744,6 +839,10 @@ impl Render for PanelPopovers {
         };
         if !matches!(popover, Some(PanelPopover::Soundboard(_))) {
             self.soundboard = None;
+        }
+        if !matches!(popover, Some(PanelPopover::AudioControls(_))) {
+            self.audio_morph = None;
+            self.audio_last_body_size = (0., 0.);
         }
         if !matches!(popover, Some(PanelPopover::StreamMenu { .. })) && self.stream_menu_focus.take().is_some() {
             MENU_FOCUS.with(|m| m.borrow_mut().clear());
@@ -1164,11 +1263,203 @@ fn smooth_db(previous: f32, target: f32) -> f32 {
 }
 
 impl PanelPopovers {
-    /// Quick Mic Test & Noise Cancelling popover anchored above the user panel's voice row.
-    fn mic_control_popover(&self, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Combined tabbed Mic & Spatial Audio popover anchored above the user panel's Audio Controls button.
+    /// Remembers the last active tab in `AppSettings::audio_popover_tab` and smoothly animates width
+    /// and height when switching between tabs.
+    fn audio_controls_popover(&mut self, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tab = self.active_audio_tab(cx);
+        let target_w = tab.width();
+
+        let (m_tab, m_h) = self.audio_tab_measured.get();
+        if m_h > 1. {
+            self.audio_tab_cached_h[m_tab.index()] = Some(m_h);
+        }
+
+        let mut display_w = target_w;
+        let mut anim_body_h: Option<f32> = None;
+        let mut content_opacity = 1.0f32;
+        let mut content_offset_y = 0.0f32;
+        let mut needs_next_frame = false;
+
+        if let Some(morph) = &mut self.audio_morph {
+            if let Some(fresh_h) = self.audio_tab_cached_h[tab.index()]
+                && morph.to_h.is_none_or(|prev| (prev - fresh_h).abs() >= 0.5)
+            {
+                morph.to_h = Some(fresh_h);
+            }
+            if cx.reduce_motion() {
+                self.audio_morph = None;
+            } else if let Some(to_h) = morph.to_h {
+                let now = decibell_ui::motion::now(cx);
+                let started = *morph.started.get_or_insert(now);
+                let raw = (now.saturating_duration_since(started).as_secs_f32() / TAB_MORPH_DURATION.as_secs_f32()).min(1.0);
+                if raw >= 1.0 {
+                    self.audio_morph = None;
+                } else {
+                    let e = TAB_MORPH_EASE.y(raw as f64) as f32;
+                    display_w = morph.from_w + (morph.to_w - morph.from_w) * e;
+                    anim_body_h = Some(morph.from_h + (to_h - morph.from_h) * e);
+                    content_opacity = ((raw - 0.08) / 0.62).clamp(0.0, 1.0);
+                    content_offset_y = 6.0 * (1.0 - e);
+                    needs_next_frame = true;
+                }
+            } else {
+                // Waiting one frame for the newly selected tab's natural height probe.
+                display_w = morph.from_w;
+                anim_body_h = Some(morph.from_h);
+                content_opacity = 0.0;
+                content_offset_y = 6.0;
+                needs_next_frame = true;
+            }
+        }
+        if needs_next_frame {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+            window.request_animation_frame();
+        }
+        let current_h = anim_body_h.or(self.audio_tab_cached_h[tab.index()]).unwrap_or(0.);
+        self.audio_last_body_size = (display_w, current_h);
+
+        let (spatial_enabled, suppressing) = {
+            let cfg = Model::global(cx).settings.read(cx).get();
+            (cfg.spatial_audio_enabled, cfg.noise_suppression_level > 0 && !cfg.studio_mode)
+        };
+        let theme = cx.theme();
+        let tab_button = |id: &'static str, which: AudioTab, icon: IconName, label: &'static str, active_dot: Option<gpui::Hsla>| {
+            let selected = tab == which;
+            let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.switch_audio_tab(which, cx));
+            div()
+                .id(id)
+                .relative()
+                .children(decibell_shell::probes::probe(id))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h(px(26.))
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(theme.radius_sm)
+                .border_1()
+                .border_color(if selected { theme.color_border } else { gpui::transparent_black() })
+                .bg(if selected { theme.color_bg_lighter } else { gpui::transparent_black() })
+                .when(!selected, |this| this.hover(|s| s.bg(theme.color_surface_hover)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(on_click)
+                .child(Icon::new(icon).size(px(13.)).color(if selected {
+                    theme.color_accent_bright
+                } else {
+                    theme.color_text_muted
+                }))
+                .child(
+                    Label::new(label)
+                        .size(12.)
+                        .weight(if selected { 600. } else { 500. })
+                        .color(if selected {
+                            theme.color_text_bright
+                        } else {
+                            theme.color_text_secondary
+                        })
+                        .nowrap(),
+                )
+                .when_some(active_dot, |this, dot_color| {
+                    this.child(div().size(px(5.)).flex_none().rounded_full().bg(dot_color))
+                })
+        };
+
+        let tab_bar = div()
+            .flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.color_border_divider)
+            .px_2p5()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(2.))
+                    .rounded(theme.radius_md)
+                    .border_1()
+                    .border_color(theme.color_border_divider)
+                    .bg(theme.color_bg_darkest)
+                    .p(px(2.))
+                    .child(tab_button(
+                        "audio-tab-mic",
+                        AudioTab::Mic,
+                        IconName::SettingsWaves,
+                        "Mic",
+                        suppressing.then_some(theme.color_accent),
+                    ))
+                    .child(tab_button(
+                        "audio-tab-spatial",
+                        AudioTab::Spatial,
+                        IconName::StageSpatial,
+                        "Spatial Audio",
+                        spatial_enabled.then_some(theme.color_success),
+                    )),
+            );
+
+        let tab_content: AnyElement = match tab {
+            AudioTab::Mic => self.mic_tab_content(cx).into_any_element(),
+            AudioTab::Spatial => self.spatial.clone().into_any_element(),
+        };
+
+        let measured_cell = self.audio_tab_measured.clone();
+        let body_probe = canvas(
+            move |bounds, _, _| {
+                let h = f32::from(bounds.size.height);
+                if h > 1. {
+                    measured_cell.set((tab, h));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .w(px(display_w))
+            .when_some(anim_body_h, |this, h| this.h(px(h)).overflow_hidden())
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(target_w))
+                    .opacity(content_opacity)
+                    .top(px(content_offset_y))
+                    .child(body_probe)
+                    .child(tab_content),
+            );
+
+        let card = div()
+            .id("audio-controls-card")
+            .relative()
+            .children(decibell_shell::probes::probe("audio-controls-popover"))
+            .w(px(display_w))
+            .flex()
+            .flex_col()
+            .child(tab_bar)
+            .child(body);
+
+        Popover::new("audio-controls", point(anchor.left(), anchor.top() - px(8.)))
+            .prefer(Side::Above)
+            .trigger(anchor)
+            .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
+            .child(card)
+    }
+
+    /// Quick Mic Test & Noise Cancelling tab content inside the Audio Controls popover.
+    fn mic_tab_content(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = Model::global(cx);
         let cfg = model.settings.read(cx).get();
-        let (ns_level, aec, agc, studio) = (cfg.noise_suppression_level, cfg.aec_enabled, cfg.agc_enabled, cfg.studio_mode);
+        let (ns_level, studio) = (cfg.noise_suppression_level, cfg.studio_mode);
         let me = model.auth.read(cx).uid;
         let speaking = model.live.voice.speaking.read(cx).is_speaking(me);
         let loopback = self.mic_loopback;
@@ -1177,11 +1468,6 @@ impl PanelPopovers {
         let toggle_loopback = cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mic_loopback(cx));
 
         let ns_mode = ns_level.min(2);
-        let ns_desc = match ns_mode {
-            0 => "Raw microphone input — no background noise filtering.",
-            1 => "RNNoise — lightweight filtering with lowest latency.",
-            _ => "DeepFilterNet3 — AI removal for keyboards, fans, and room noise.",
-        };
 
         let theme = cx.theme();
         let style = theme.style;
@@ -1283,63 +1569,16 @@ impl PanelPopovers {
             }
         });
 
-        let toggle_row = |id: &'static str, label: &'static str, on: bool, on_toggle: fn(bool, &mut App)| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .rounded(theme.radius_md)
-                .border_1()
-                .border_color(theme.color_border_divider)
-                .bg(theme.color_bg_light)
-                .px_2p5()
-                .py_1p5()
-                .child(Label::new(label).size(12.).weight(500.).color(theme.color_text_primary))
-                .child(
-                    Switch::new(id, on).disabled(studio).on_toggle(move |val, _, cx| {
-                        if !studio {
-                            on_toggle(*val, cx);
-                        }
-                    }),
-                )
-        };
-
-        let content = div()
+        div()
             .id("mic-control-card")
-            .w(px(268.))
+            .relative()
+            .children(decibell_shell::probes::probe("mic-control-tab"))
+            .w(px(MIC_TAB_WIDTH))
             .p_3()
             .flex()
             .flex_col()
             .gap_2p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(Icon::new(IconName::SettingsWaves).size(px(14.)).color(theme.color_accent))
-                            .child(Label::new("Mic & noise cancelling").size(12.5).weight(600.).color(theme.color_text_bright)),
-                    )
-                    .child(
-                        div()
-                            .id("mic-control-close")
-                            .flex()
-                            .size_5()
-                            .items_center()
-                            .justify_center()
-                            .rounded(theme.radius_sm)
-                            .hover(|s| s.bg(theme.color_surface_hover))
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| close_popover(cx))
-                            .child(Icon::new(IconName::SettingsX).size(px(12.)).color(theme.color_text_muted)),
-                    ),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(meter_box)
             .when(studio, |this| {
                 this.child(
@@ -1365,32 +1604,8 @@ impl PanelPopovers {
                     .gap_1p5()
                     .when(studio, |this| this.opacity(0.45))
                     .child(SectionLabel::new("Noise suppression"))
-                    .child(ns_seg)
-                    .child(Label::new(ns_desc).size(11.).line_height(15.).color(theme.color_text_muted)),
+                    .child(ns_seg),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .when(studio, |this| this.opacity(0.45))
-                    .child(toggle_row("mic-control-aec", "Echo cancellation", aec, actions::voice::set_aec_enabled))
-                    .child(toggle_row("mic-control-agc", "Auto gain control", agc, actions::voice::set_agc_enabled)),
-            )
-            .into_any_element();
-
-        let viewport = decibell_ui::visible_window_bounds(window, cx);
-        let est = px(320.);
-        let above = anchor.bottom() + est + px(8.) > viewport.bottom() && anchor.top() - viewport.top() > est;
-        let at = if above { point(anchor.left(), anchor.top() - px(8.)) } else { point(anchor.left(), anchor.bottom() + px(8.)) };
-        floating(
-            "mic-control",
-            at,
-            if above { Side::Above } else { Side::Below },
-            press_in(anchor, MouseButton::Left),
-            content,
-            cx,
-        )
     }
 }
 
@@ -1848,5 +2063,98 @@ mod tests {
         assert!(toggles(&press(MouseButton::Right, 110., 516.)), "a right click on mute");
         assert!(!toggles(&press(MouseButton::Left, 110., 516.)), "a click on mute closes the menu");
         assert!(!toggles(&press(MouseButton::Left, 139., 480.)), "a click above the arrow closes it");
+    }
+
+    #[gpui::test]
+    fn audio_controls_popover_remembers_tab_and_smoothly_resizes(cx: &mut gpui::TestAppContext) {
+        use decibell_shell::probes;
+        use gpui::{Modifiers, size};
+
+        probes::enable_for_selftest();
+        probes::forget_all();
+        let model = cx.update(|cx| {
+            decibell_ui::init(cx, decibell_theme::ThemeId::default()).expect("theme and fonts");
+            cx.set_reduce_motion(false);
+            Model::init(cx, None)
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| PanelPopovers::new(cx));
+        cx.simulate_resize(size(px(900.), px(720.)));
+
+        let anchor = Bounds::new(point(px(160.), px(640.)), size(px(28.), px(30.)));
+        cx.update(|_, cx| {
+            VoiceUi::global(cx).update(cx, |u, cx| u.toggle_popover(PanelPopover::AudioControls(anchor), cx));
+        });
+        cx.run_until_parked();
+
+        // Defaults to the Mic tab.
+        assert!(probes::bounds("mic-control-tab").is_some(), "mic tab should be shown first");
+        assert!(probes::bounds("spatial-stage").is_none(), "spatial stage should not be shown on mic tab");
+        let mic_card = probes::bounds("audio-controls-popover").expect("audio popover drawn");
+        assert!((f32::from(mic_card.size.width) - MIC_TAB_WIDTH).abs() <= 1.);
+
+        // Switching to Spatial Audio saves the setting and starts a smooth resize animation.
+        let spatial_tab = probes::bounds("audio-tab-spatial").expect("spatial tab button");
+        cx.simulate_click(spatial_tab.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(model.settings.read(cx).get().audio_popover_tab, "spatial");
+        });
+        // Frame 1 measures Spatial Audio's natural height and arms the morph clock.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Advance partway through the 240 ms morph and verify intermediate interpolated dimensions.
+        cx.background_executor.advance_clock(Duration::from_millis(80));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let mid_card = probes::bounds("audio-controls-popover").expect("audio popover mid-morph");
+        assert!(
+            f32::from(mid_card.size.width) > MIC_TAB_WIDTH && f32::from(mid_card.size.width) < crate::spatial::POPOVER_WIDTH,
+            "expected smooth intermediate width between {MIC_TAB_WIDTH} and {}, got {:?}",
+            crate::spatial::POPOVER_WIDTH,
+            mid_card.size
+        );
+        assert!(
+            f32::from(mid_card.size.height) > f32::from(mic_card.size.height),
+            "expected height to grow smoothly during transition: mic={:?} mid={:?}",
+            mic_card.size,
+            mid_card.size
+        );
+
+        // Advance past the duration so the morph settles cleanly on Spatial Audio.
+        cx.background_executor.advance_clock(Duration::from_millis(300));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let spatial_card = probes::bounds("audio-controls-popover").expect("audio popover settled");
+        assert!((f32::from(spatial_card.size.width) - crate::spatial::POPOVER_WIDTH).abs() <= 1.);
+        assert!(f32::from(spatial_card.size.height) > f32::from(mid_card.size.height));
+        assert!(probes::bounds("spatial-stage").is_some(), "spatial stage should be drawn");
+
+        // Close and reopen: remembers Spatial Audio immediately.
+        probes::forget_all();
+        cx.update(|_, cx| {
+            let ui = VoiceUi::global(cx);
+            ui.update(cx, |u, cx| u.close_popover(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let ui = VoiceUi::global(cx);
+            ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::AudioControls(anchor), cx));
+        });
+        cx.run_until_parked();
+        assert!(probes::bounds("spatial-stage").is_some(), "should reopen on remembered spatial tab");
+        assert!(probes::bounds("mic-control-tab").is_none());
+
+        // Switching back to Mic updates the remembered setting.
+        let mic_tab = probes::bounds("audio-tab-mic").expect("mic tab button");
+        cx.simulate_click(mic_tab.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_millis(350));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(model.settings.read(cx).get().audio_popover_tab, "mic");
+        });
+        assert!(probes::bounds("mic-control-tab").is_some());
     }
 }

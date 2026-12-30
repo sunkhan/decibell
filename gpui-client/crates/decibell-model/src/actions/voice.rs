@@ -933,6 +933,16 @@ pub fn set_spatial_audio_enabled(enabled: bool, cx: &mut App) {
     push_spatial_positions(&model, &uids, true, cx);
 }
 
+/// Remember the active tab of the combined Mic & Spatial Audio popover (`"mic"` or `"spatial"`).
+pub fn set_audio_popover_tab(tab: &str, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let next = tab.to_string();
+    if model.settings.read(cx).get().audio_popover_tab == next {
+        return;
+    }
+    change(&model, |s| s.audio_popover_tab = next, cx);
+}
+
 /// "Ignore spatial position for Studio Mode" (saved; the running engine changes each Studio
 /// sender's layout at its next drain, faded).
 pub fn set_spatial_ignore_studio_mode(ignore: bool, cx: &mut App) {

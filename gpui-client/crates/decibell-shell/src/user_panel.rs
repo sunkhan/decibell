@@ -3,10 +3,10 @@
 //! deafen / settings, and while in voice the session's section above them.
 //!
 //! The two rows of text share one layout: a square (the signal, our picture), a name over a
-//! quieter line, icon buttons at the end. Between them in a voice channel sit the toolbar (Stream,
-//! sounds, spatial audio, microphone), whose icons stand in the same columns as Disconnect above
-//! and mute / deafen / settings below, and the frequency dial, which is also the divider. A DM call
-//! has neither: its spatial and microphone buttons join Hang up.
+//! quieter line, icon buttons at the end. The combined audio-controls button (mic & spatial audio)
+//! sits directly to the left of Disconnect on the session row. Between the two rows in a voice
+//! channel sit the toolbar (Stream | Soundboard) and the frequency dial, which is also the divider.
+//! A DM call has neither toolbar nor dial.
 //!
 //! The voice feature draws what the voice controls open, through [`crate::PanelAction`]
 //! (`register_user_panel_action`): the connection-stats popover (the signal and channel name), the
@@ -66,9 +66,8 @@ const SLOT: f32 = 36.;
 const SLOT_GAP: f32 = 8.;
 /// Between our name and the buttons.
 const NAME_GAP: f32 = 2.;
-/// The buttons that share the lit group while streaming, and a call's: close together.
+/// The buttons that share the lit group while streaming.
 const COLUMN: f32 = 28.;
-const COLUMN_GAP: f32 = 1.;
 /// The arrow at the right end of the mute and deafen buttons, which opens their device menu.
 pub const DEVICE_ARROW: f32 = 14.;
 /// What `main_view.rs` leaves of the sidebar on each side of the panel.
@@ -80,10 +79,11 @@ const NARROW: f32 = 218.;
 const NARROW_TOOLBAR: f32 = 196.;
 /// From this width the buttons stand further apart, and "Do Not Disturb" still fits beside them.
 const ROOMY: f32 = 278.;
-/// Between Stream and the toolbar's icons.
-const TOOLBAR_GAP: f32 = 4.;
 /// Stream shows its name only where the icon, the gap and the word fit.
 const STREAM_LABEL_ROOM: f32 = 56.;
+/// Soundboard shows its full name where it fits, else "Sounds", else the icon alone.
+const SOUNDBOARD_LABEL_ROOM: f32 = 98.;
+const SOUNDS_SHORT_ROOM: f32 = 72.;
 /// "Do Not Disturb" under our name, at the default text size; with less room it reads "DND".
 const DND_ROOM: f32 = 80.;
 /// The same for the "Streaming" line, which then reads "Live".
@@ -102,8 +102,7 @@ pub struct UserPanel {
     identity_bounds: BoundsCell,
     /// The voice controls' bounds, for what they open ([`PanelAction`]).
     latency_bounds: BoundsCell,
-    spatial_bounds: BoundsCell,
-    mic_control_bounds: BoundsCell,
+    audio_controls_bounds: BoundsCell,
     stream_bounds: BoundsCell,
     soundboard_bounds: BoundsCell,
     audio_bounds: BoundsCell,
@@ -111,8 +110,8 @@ pub struct UserPanel {
     deafen_bounds: BoundsCell,
     /// The panel's own width, from the sidebar's.
     width: f32,
-    /// What the panel shows of the voice stats: only the latency.
-    latency: Option<u32>,
+    /// What the panel shows of the voice stats: only the signal icon's tier.
+    latency_level: Option<LatencyLevel>,
     /// How many others are on each frequency (the dial's green ticks).
     others: [u16; FREQUENCIES],
     /// Whether Spatial Audio is enabled (highlights the Spatial button in voice).
@@ -163,7 +162,10 @@ impl UserPanel {
                 let width = panel_width(layout.prefs().sidebar_width);
                 std::mem::replace(&mut this.width, width) != width
             })
-            .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
+            .store_if(&voice.stats, cx, |this, stats, _| {
+                let level = stats.latency_ms.map(latency_level);
+                std::mem::replace(&mut this.latency_level, level) != level
+            })
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SoundboardPlayingChanged| e.uid == me)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::WhisperingChanged| e.uid == me || e.uid == 0)
@@ -171,7 +173,7 @@ impl UserPanel {
             .people(cx, move |this: &Self, uid| uid == me || this.call_peer == Some(uid))
             // The connected channel's community arriving, and our SPEAK there.
             .store(&model.communities, cx);
-        let latency = voice.stats.read(cx).latency_ms;
+        let latency_level = voice.stats.read(cx).latency_ms.map(latency_level);
         let (spatial_audio, noise_suppression) = {
             let cfg = model.settings.read(cx).get();
             (cfg.spatial_audio_enabled, cfg.noise_suppression_level)
@@ -181,15 +183,14 @@ impl UserPanel {
             status_menu: None,
             identity_bounds: BoundsCell::new(),
             latency_bounds: BoundsCell::new(),
-            spatial_bounds: BoundsCell::new(),
-            mic_control_bounds: BoundsCell::new(),
+            audio_controls_bounds: BoundsCell::new(),
             stream_bounds: BoundsCell::new(),
             soundboard_bounds: BoundsCell::new(),
             audio_bounds: BoundsCell::new(),
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
             width: panel_width(model.layout.read(cx).prefs().sidebar_width),
-            latency,
+            latency_level,
             others: others_by_frequency(cx),
             spatial_audio,
             noise_suppression,
@@ -681,17 +682,12 @@ impl UserPanel {
         let text = Type::session(cx);
         let entered = motion::transition_from(window, cx, "user-panel-voice-in", 0., 1., ENTER);
 
-        let (signal_icon, signal, poor) = match self.latency.map(latency_level) {
-            Some(LatencyLevel::Good) | None => (IconName::StageWifi, t.color_success, false),
-            Some(LatencyLevel::Fair) => (IconName::StageWifiFair, t.color_warning, true),
-            Some(LatencyLevel::Poor) => (IconName::StageWifiPoor, t.color_error, true),
+        let (signal_icon, signal) = match self.latency_level {
+            Some(LatencyLevel::Good) | None => (IconName::StageWifi, t.color_success),
+            Some(LatencyLevel::Fair) => (IconName::StageWifiFair, t.color_warning),
+            Some(LatencyLevel::Poor) => (IconName::StageWifiPoor, t.color_error),
         };
-        let latency_tip = match self.latency {
-            Some(ms) => format!("Connection stats · {ms} ms"),
-            None => "Connection stats".into(),
-        };
-        // "Daily Gaming · 24 ms": the name gives way, the latency never does.
-        let place = if v.studio_running {
+        let detail = if v.studio_running {
             div()
                 .id("user-panel-studio-badge")
                 .relative()
@@ -703,13 +699,6 @@ impl UserPanel {
         } else {
             div().min_w_0().child(text.detail(v.place.clone(), t.color_text_secondary).truncate()).into_any_element()
         };
-        let detail = div().flex().min_w_0().child(place).when_some(self.latency, |this, ms| {
-            this.child(
-                div().flex().flex_none().child(text.detail("\u{a0}·\u{a0}".into(), t.color_text_secondary).nowrap()).child(
-                    text.detail(format!("{ms} ms").into(), if poor { signal } else { t.color_text_secondary }).tabular().nowrap(),
-                ),
-            )
-        });
         let session = opens(
             div()
                 .id("user-panel-latency")
@@ -726,7 +715,7 @@ impl UserPanel {
                 .hover(move |s| s.bg(t.color_surface_hover))
                 .map(|this| as_button(this, &ring))
                 .cursor_pointer()
-                .tooltip(title_tooltip(latency_tip))
+                .tooltip(title_tooltip("Connection stats"))
                 .children(crate::probes::probe("user-panel-latency")),
             PanelAction::Latency,
             &self.latency_bounds,
@@ -736,25 +725,25 @@ impl UserPanel {
         )
         .child(div().flex().flex_col().flex_1().min_w_0().child(text.title(v.title.clone(), &t)).child(detail));
 
-        // On the panel itself (a call's row) the hover is the panel's; on the toolbar, one step up.
-        let hover = if v.is_call { t.color_surface_hover } else { t.color_surface_active };
-        let tint = |on: bool| if on { Tint::lit(hover, &t) } else { Tint::quiet(hover, &t) };
-        let spatial = opens(
-            cell("user-panel-spatial", IconName::StageSpatial, 16., "Spatial Audio", tint(self.spatial_audio), &t, &ring),
-            PanelAction::SpatialAudio,
-            &self.spatial_bounds,
-        );
-        // Studio Mode bypasses the suppression, whatever the setting says.
+        // Studio Mode bypasses noise suppression, whatever the setting says.
         let suppressing = self.noise_suppression > 0 && !v.studio_running;
-        let mic_control = opens(
-            cell("user-panel-mic-control", IconName::SettingsWaves, 16., "Mic test & noise cancelling", tint(suppressing), &t, &ring),
-            PanelAction::MicControl,
-            &self.mic_control_bounds,
-        );
+        let audio_lit = self.spatial_audio || suppressing;
+        let audio_tint = if audio_lit {
+            Tint::lit(t.color_surface_hover, &t)
+        } else {
+            Tint::quiet(t.color_surface_hover, &t)
+        };
         let is_call = v.is_call;
         let columns = Columns::of(self.width);
-        // A call's three buttons share the row with the peer's name: together where it is short.
-        let gap = if self.width < ROOMY { COLUMN_GAP } else { columns.gap };
+        let audio_controls = column(
+            opens(
+                cell("user-panel-audio-controls", IconName::SettingsSliders, 16., "Audio controls", audio_tint, &t, &ring),
+                PanelAction::AudioControls,
+                &self.audio_controls_bounds,
+            ),
+            Some(columns.cell),
+        )
+        .h(px(30.));
         let disconnect = column(
             cell(
                 "user-panel-disconnect",
@@ -777,11 +766,7 @@ impl UserPanel {
             }
         });
 
-        let (in_row, toolbar) = if is_call {
-            (Some([spatial, mic_control].map(|button| column(button, Some(columns.cell)).h(px(30.)))), None)
-        } else {
-            (None, Some(self.toolbar(&v, spatial, mic_control, cx)))
-        };
+        let toolbar = (!is_call).then(|| self.toolbar(&v, cx));
         let error = v.error.map(|error| {
             div()
                 .rounded(t.radius_md)
@@ -805,7 +790,7 @@ impl UserPanel {
                     .map(|this| if is_call { this.border_b_1().border_color(t.color_border) } else { this.pb(px(8.)) })
                     .child(
                         div().flex().items_center().gap(px(6.)).child(session).child(
-                            div().flex().flex_none().gap(px(gap)).children(in_row.into_iter().flatten()).child(disconnect),
+                            div().flex().flex_none().gap(px(2.)).child(audio_controls).child(disconnect),
                         ),
                     )
                     .children(error)
@@ -814,13 +799,12 @@ impl UserPanel {
             .children(dial)
     }
 
-    /// Stream (or, while live, Stop with the stream's own controls in one lit group), then the
-    /// soundboard, spatial audio and the microphone in the panel's columns.
-    fn toolbar(&self, v: &InVoice, spatial: Stateful<Div>, mic_control: Stateful<Div>, cx: &App) -> impl IntoElement + use<> {
+    /// Stream (or, while live, Stop with the stream's own controls in one lit group) beside
+    /// Soundboard, separated by a vertical border divider inside a bordered strip.
+    fn toolbar(&self, v: &InVoice, cx: &App) -> impl IntoElement + use<> {
         let t = crate::ink::base(cx);
         let ring = &cx.theme().shadow_ring;
         let narrow = self.width < NARROW_TOOLBAR;
-        let columns = Columns::of(self.width);
         let extra_width = (!narrow).then_some(COLUMN);
         let streaming = v.streaming;
         // The stream-audio button shows while streaming with audio where apps can be picked.
@@ -830,9 +814,25 @@ impl UserPanel {
         let clear = streaming && actions::annotations::has_own_stream_annotations(cx);
         let extra = audio as u8 as f32 + clear as u8 as f32;
 
-        // What is left of the row for Stream beside its columns.
-        let room = self.width - 2. - 2. * PAD_X - TOOLBAR_GAP - columns.width() - extra * COLUMN;
-        let labelled = !narrow && room >= STREAM_LABEL_ROOM;
+        // Inner width of the bordered toolbar strip.
+        let inner = (self.width - 2. - 2. * PAD_X - 2.).max(0.);
+        let compact_sounds = extra > 0.;
+        let half = ((inner - 1.) * 0.5).max(0.);
+        let stream_room = if compact_sounds {
+            (inner - 1. - 38. - extra * COLUMN).max(0.)
+        } else {
+            half
+        };
+        let stream_labelled = stream_room >= STREAM_LABEL_ROOM;
+        let sounds_label: Option<&'static str> = if compact_sounds {
+            None
+        } else if half >= SOUNDBOARD_LABEL_ROOM {
+            Some("Soundboard")
+        } else if half >= SOUNDS_SHORT_ROOM {
+            Some("Sounds")
+        } else {
+            None
+        };
         let color = if streaming { t.color_accent_bright } else { t.color_text_primary };
         let live_hover = t.color_accent.opacity(0.1);
         let stream_tint = if streaming {
@@ -844,9 +844,10 @@ impl UserPanel {
         let at = self.stream_bounds.clone();
         let stream = cell("user-panel-stream", icon, 16., tip, stream_tint, &t, ring)
             .flex_1()
+            .flex_basis(px(0.))
             .min_w_0()
             .h_full()
-            .gap(px(7.))
+            .gap(px(6.))
             .child(self.stream_bounds.probe())
             .when(v.has_streams, |this| this.children(crate::probes::probe("user-panel-streams")))
             .on_click(move |_: &ClickEvent, window, cx| {
@@ -856,17 +857,17 @@ impl UserPanel {
                     user_panel_action(PanelAction::GoLive, at.get(), window, cx);
                 }
             })
-            .when(labelled, |this| {
+            .when(stream_labelled, |this| {
                 this.child(Label::new(if streaming { "Stop" } else { "Stream" }).size(12.5).line_height(16.).weight(500.).color(color).nowrap())
             });
         let stream = if streaming {
             div()
                 .flex()
-                // On a narrow panel, as many shares of the row as it holds buttons.
+                .flex_1()
                 .flex_basis(px(0.))
-                .flex_grow(if narrow { 1. + extra } else { 1. })
                 .min_w_0()
-                .rounded(t.radius_md)
+                .h_full()
+                .rounded(t.radius_md - px(1.))
                 .bg(t.color_accent.opacity(0.15))
                 .child(stream)
                 .when(audio, |this| {
@@ -886,6 +887,7 @@ impl UserPanel {
             stream.into_any_element()
         };
 
+        let sounds_color = if v.soundboard_playing { t.color_accent_bright } else { t.color_text_primary };
         let sounds_tint = if v.soundboard_playing {
             Tint {
                 fill: Some(t.color_soundboard.opacity(0.28)),
@@ -894,28 +896,41 @@ impl UserPanel {
                 icon_hover: t.color_accent_bright,
             }
         } else {
-            Tint::quiet(t.color_surface_active, &t)
+            Tint { fill: None, hover: t.color_surface_active, icon: sounds_color, icon_hover: t.color_text_bright }
         };
         let sounds = opens(
-            cell("user-panel-soundboard", IconName::StageSounds, 16., "Soundboard", sounds_tint, &t, ring),
+            cell("user-panel-soundboard", IconName::StageSounds, 16., "Soundboard", sounds_tint, &t, ring)
+                .h_full()
+                .gap(px(6.))
+                .when_some(sounds_label, |this, label| {
+                    this.child(Label::new(label).size(12.5).line_height(16.).weight(500.).color(sounds_color).nowrap())
+                }),
             PanelAction::Soundboard,
             &self.soundboard_bounds,
         );
+        let sounds = if compact_sounds {
+            column(sounds, Some(38.))
+        } else {
+            sounds.flex_1().flex_basis(px(0.)).min_w_0()
+        };
+        let divider = div()
+            .flex()
+            .flex_none()
+            .w(px(1.))
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(1.)).h(px(16.)).bg(t.color_border));
         div()
             .flex()
             .h(px(32.))
-            .gap(px(if narrow { COLUMN_GAP } else { TOOLBAR_GAP }))
             .rounded(t.radius_md)
+            .border_1()
+            .border_color(t.color_border)
             .bg(t.color_bg_lighter)
             .child(stream)
-            .map(|this| {
-                let tools = [sounds, spatial, mic_control];
-                if narrow {
-                    this.children(tools.map(|button| column(button, None)))
-                } else {
-                    this.child(div().flex().flex_none().gap(px(columns.gap)).children(tools.map(|button| column(button, Some(columns.cell)))))
-                }
-            })
+            .child(divider)
+            .child(sounds)
     }
 
     /// The line under our name: the custom status with at most one badge (Stream > Game > Music),
@@ -1442,14 +1457,17 @@ mod layout_tests {
     /// At the default sidebar and at a wide one, where the buttons stand further apart.
     fn the_rows_line_up(sidebar: u32, cx: &mut TestAppContext) {
         let (_, _, _cx) = panel(Scene::Server, sidebar, cx);
-        for (above, below) in [
-            ("user-panel-soundboard", "user-panel-mute"),
-            ("user-panel-spatial", "user-panel-deafen"),
-            ("user-panel-mic-control", "user-panel-settings"),
-            ("user-panel-disconnect", "user-panel-settings"),
-        ] {
-            assert!((middle(above) - middle(below)).abs() < 0.01, "{above} at {:?}, {below} at {:?}", at(above), at(below));
-        }
+        assert!((middle("user-panel-disconnect") - middle("user-panel-settings")).abs() < 0.01);
+        // The combined audio-controls button sits directly to the left of Disconnect on the same row.
+        let (audio, disconnect) = (at("user-panel-audio-controls"), at("user-panel-disconnect"));
+        assert!(audio.right() <= disconnect.left(), "audio {audio:?} not left of disconnect {disconnect:?}");
+        assert!((f32::from(audio.center().y) - f32::from(disconnect.center().y)).abs() < 0.01);
+        assert!(probes::bounds("user-panel-spatial").is_none());
+        assert!(probes::bounds("user-panel-mic-control").is_none());
+        // The toolbar splits cleanly between Stream and Soundboard.
+        let (stream, sounds) = (at("user-panel-stream"), at("user-panel-soundboard"));
+        assert!(stream.right() <= sounds.left(), "stream {stream:?} overlaps sounds {sounds:?}");
+        assert!((f32::from(stream.size.width) - f32::from(sounds.size.width)).abs() <= 1.);
         // The dial runs from border to border.
         let (panel, dial) = (at("user-panel"), at("user-panel-frequency"));
         assert_eq!((dial.left(), dial.right()), (panel.left(), panel.right()));
@@ -1517,7 +1535,7 @@ mod layout_tests {
         }
         // In order, each pair together and apart from the next.
         assert!(buttons[2].left() - buttons[1].right() > px(8.) && buttons[4].left() - buttons[3].right() > px(8.), "{buttons:?}");
-        for key in ["user-panel-soundboard", "user-panel-spatial", "user-panel-mic-control", "user-panel-disconnect"] {
+        for key in ["user-panel-stream", "user-panel-soundboard", "user-panel-audio-controls", "user-panel-disconnect"] {
             assert!(at(key).left() >= panel.left() && at(key).right() <= panel.right(), "{key} leaves the panel");
         }
     }

@@ -854,6 +854,11 @@ pub(crate) fn fit_card(avail: (f32, f32), picture: (u32, u32), border: f32) -> O
 /// stream fills the window (`watching.fullscreen`) the mouse cursor is hidden until it moves
 /// (`StreamViewPanel.tsx`: `cursor-none` while fullscreen and the overlays are hidden).
 pub fn rest_cursor(cx: &mut App) {
+    let popover_open = decibell_ui::any_popover_open()
+        || VoiceUi::try_global(cx).is_some_and(|ui| ui.read(cx).popover.is_some());
+    if popover_open {
+        return;
+    }
     let fullscreen = cx.try_global::<Model>().is_some_and(|m| m.live.voice.watching.read(cx).fullscreen);
     if fullscreen {
         cx.hide_cursor_until_mouse_moves();
@@ -995,6 +1000,12 @@ pub fn escape(cx: &mut App) -> bool {
     let Some(model) = cx.try_global::<Model>().cloned() else { return false };
     if model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
         return false;
+    }
+    if let Some(ui) = VoiceUi::try_global(cx)
+        && ui.read(cx).popover.is_some()
+    {
+        ui.update(cx, |u, cx| u.close_popover(cx));
+        return true;
     }
     if model.live.voice.annotations.read(cx).active {
         model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));

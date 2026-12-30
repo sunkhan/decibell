@@ -19,13 +19,15 @@ use std::rc::Rc;
 use decibell_common::{UserAvatar, Watch};
 use decibell_core::media::spatial::{clamp_position, describe_position};
 use decibell_model::{Model, Uid, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, LinkButton, Switch, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Label, LinkButton, Switch, title_tooltip};
 use gpui::{
     Bounds, Context, DispatchPhase, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, Render, SharedString, Window, canvas, div, point, prelude::*, px,
 };
 
 const STAGE_SIZE: f32 = 280.;
+/// Outer width of the Spatial Audio stage tab (`STAGE_SIZE + 28 px` horizontal padding).
+pub(crate) const POPOVER_WIDTH: f32 = STAGE_SIZE + 28.;
 const STAGE_CENTER: f32 = STAGE_SIZE * 0.5;
 const STAGE_RADIUS: f32 = 110.;
 const SELF_NODE: f32 = 36.;
@@ -727,7 +729,7 @@ impl Render for SpatialStage {
 
         div()
             .id("spatial-audio-popover")
-            .w(px(STAGE_SIZE + 28.))
+            .w(px(POPOVER_WIDTH))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -735,18 +737,9 @@ impl Render for SpatialStage {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(divider)
                     .px_3p5()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::StageSpatial).size(px(15.)).color(if enabled { accent_bright } else { muted }))
-                            .child(Label::new("Spatial Audio").size(13.).weight(600.).color(bright)),
-                    )
+                    .pt_2p5()
+                    .child(Label::new("Enable 2D spatial audio").size(12.5).weight(500.).color(if enabled { bright } else { primary }))
                     .child(
                         div()
                             .flex()
@@ -778,7 +771,7 @@ impl Render for SpatialStage {
                             ),
                     ),
             )
-            .child(div().p_3p5().pb_2p5().child(stage))
+            .child(div().px_3p5().pt_2p5().pb_2p5().child(stage))
             .child(
                 div()
                     .px_3p5()

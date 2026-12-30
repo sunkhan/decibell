@@ -133,6 +133,10 @@ pub struct AppSettings {
     /// Noise suppression mode: 0 = off, 1 = standard (RNNoise), 2+ = enhanced (DeepFilterNet3, default).
     #[serde(default = "default_noise_suppression_level")]
     pub noise_suppression_level: u8,
+    /// Last-opened tab of the user panel's combined Mic & Spatial Audio popover
+    /// (`"mic"` or `"spatial"`). Empty / unknown values fall back to `"mic"`.
+    #[serde(default)]
+    pub audio_popover_tab: String,
     /// Automatic gain control — normalizes mic volume. Default on;
     /// a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]
