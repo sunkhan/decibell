@@ -11,7 +11,9 @@
 //! with the person's avatar colour); stream tiles are video, so what is over them is the fixed
 //! dark scrim of [`crate::scrim`].
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,6 +21,7 @@ use decibell_common::{BoundsCell, NicknameWatch, UserAvatar, Watch, display_name
 use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged, WhisperingChanged};
 use decibell_model::live::voice::streams::{StreamInfo, ThumbnailChanged};
 use decibell_model::live::voice::whisper::WhisperTargetChanged;
+use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
 use decibell_ui::motion::mix;
@@ -27,7 +30,7 @@ use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Element, GlobalElementId, Hsla,
     ImageSource, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
-    Render, SharedString, Window, div, img, point, prelude::*, px,
+    Render, SharedString, Subscription, Window, canvas, div, img, point, prelude::*, px,
 };
 
 use crate::layout::avatar_for;
@@ -143,7 +146,10 @@ impl Render for ParticipantTile {
         let soundboard = speaking_store.is_soundboard(d.uid);
         let whispering = speaking_store.is_whispering(d.uid);
         let me = model.auth.read(cx).uid;
-        let in_voice_channel = model.live.voice.session.read(cx).channel.is_some();
+        let (in_voice_channel, in_community_voice) = {
+            let sess = model.live.voice.session.read(cx);
+            (sess.channel.is_some(), sess.connected().is_some() && sess.call_peer.is_none())
+        };
         let is_whisper_target = in_voice_channel && d.uid != me && model.live.voice.whisper_list.read(cx).contains(d.uid);
         let username = user_name(d.uid, &d.name, cx);
         let shown = display_name(d.server, d.uid, &username, cx);
@@ -274,7 +280,13 @@ impl Render for ParticipantTile {
             .shadow(theme.shadow_raised.clone())
             .map(|this| tab_stop(this, &theme.shadow_raised, cx))
             .cursor_pointer()
-            .on_click(move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), server, cx))
+            .on_click(move |_: &ClickEvent, _, cx| {
+                if in_community_voice {
+                    crate::state::focus_person_tile(uid, cx);
+                } else {
+                    open_profile_beside(uid, bounds.get(), server, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, server, cx))
             .when(in_voice_channel && uid != me, |this| {
                 this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
@@ -493,6 +505,335 @@ pub fn render_leaving_tile(
         .into_any_element()
 }
 
+// ── focused participant tile & strip toggle ──────────────────────────────────────────────
+
+/// Compact toggle button sitting directly to the right of the username pill at the bottom-left
+/// of a focused voice tile (stream or participant), hiding/showing the bottom strip of smaller
+/// tiles. The choice is persisted in `Model::layout` (`ui.json`).
+pub(crate) fn focus_strip_toggle_button(showing: bool, over_video: bool, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let (bg, bg_hover, border) = if over_video {
+        (scrim::hud_bg(), gpui::hsla(225. / 360., 0.24, 0.14, 0.92), scrim::hud_border())
+    } else {
+        (theme.color_bg_dark.opacity(0.86), theme.color_surface_hover, theme.color_border)
+    };
+    let chevron = if showing { IconName::SelectChevron } else { IconName::VoiceChevronUp };
+    let tip = if showing { "Hide other tiles" } else { "Show other tiles" };
+    div()
+        .id("voice-focus-strip-toggle")
+        .flex()
+        .flex_none()
+        .h(px(28.))
+        .items_center()
+        .gap_1()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .px_2()
+        .hover(move |s| s.bg(bg_hover))
+        .cursor_pointer()
+        .tooltip(title_tooltip(tip))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let layout = Model::global(cx).layout.clone();
+            layout.update(cx, |l, cx| l.toggle_voice_focus_tiles(cx));
+        })
+        .child(Icon::new(chevron).size(px(12.)).color(theme.color_text_secondary))
+        .child(Icon::new(IconName::StageUsers).size(px(13.)).color(theme.color_text_primary))
+}
+
+/// Large focused view for a normal (non-stream) participant tile, sized to a centered 16:9 card
+/// with their avatar, speaking ring, bottom-left username badge, and bottom-strip toggle button.
+pub struct FocusedPersonView {
+    data: PersonData,
+    has_other_tiles: bool,
+    stage_size: (f32, f32),
+    measured: Rc<Cell<(f32, f32)>>,
+    nickname: NicknameWatch,
+    _layout_sub: Subscription,
+    _watch: Watch,
+}
+
+impl FocusedPersonView {
+    pub fn new(data: PersonData, has_other_tiles: bool, cx: &mut Context<Self>) -> Self {
+        let model = Model::global(cx).clone();
+        let mut watch = Watch::new();
+        watch
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SpeakingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SoundboardPlayingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &WhisperingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.whisper_list, cx, |this: &mut Self, e: &WhisperTargetChanged| e.uid == this.data.uid)
+            .people(cx, |this: &Self, uid| uid == this.data.uid);
+        let layout_sub = cx.subscribe(&model.layout, |_, _, e: &LayoutEvent, cx| {
+            if *e == LayoutEvent::Panels {
+                cx.notify();
+            }
+        });
+        let mut nickname = NicknameWatch::default();
+        nickname.follow(data.server, data.uid, cx);
+        Self {
+            data,
+            has_other_tiles,
+            stage_size: (0., 0.),
+            measured: Rc::new(Cell::new((0., 0.))),
+            nickname,
+            _layout_sub: layout_sub,
+            _watch: watch,
+        }
+    }
+
+    pub fn set(&mut self, data: PersonData, has_other_tiles: bool, cx: &mut Context<Self>) {
+        if data != self.data || has_other_tiles != self.has_other_tiles {
+            self.data = data;
+            self.has_other_tiles = has_other_tiles;
+            self.nickname.follow(self.data.server, self.data.uid, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_stage_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
+        if self.stage_size != size {
+            self.stage_size = size;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for FocusedPersonView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.data.clone();
+        let model = Model::global(cx).clone();
+        let speaking_store = model.live.voice.speaking.read(cx);
+        let speaking = speaking_store.is_speaking(d.uid);
+        let soundboard = speaking_store.is_soundboard(d.uid);
+        let whispering = speaking_store.is_whispering(d.uid);
+        let me = model.auth.read(cx).uid;
+        let in_voice_channel = model.live.voice.session.read(cx).channel.is_some();
+        let is_whisper_target = in_voice_channel && d.uid != me && model.live.voice.whisper_list.read(cx).contains(d.uid);
+        let showing_tiles = model.layout.read(cx).prefs().voice_focus_tiles;
+        let username = user_name(d.uid, &d.name, cx);
+        let shown = display_name(d.server, d.uid, &username, cx);
+        let theme = cx.theme();
+        let radius = theme.radius_lg;
+        let tint = mix(theme.color_bg_light, avatar_color(theme, person_slot(d.uid, &username)), theme.palette.tile_tint);
+        let (success, sb_blue, whisper_purple, error, accent, on_error) = (
+            theme.color_success,
+            theme.color_soundboard,
+            theme.color_whisper,
+            theme.color_error,
+            theme.color_accent,
+            theme.color_on_error,
+        );
+        let active_ring = if whispering {
+            Some(whisper_purple)
+        } else if soundboard {
+            Some(sb_blue)
+        } else if speaking {
+            Some(success)
+        } else {
+            None
+        };
+        let fitted = crate::focus::fit_card(self.stage_size, (16, 9), 1.);
+        let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1.max(240.));
+        let avatar = ((card_h * 0.24 / 8.).round() * 8.).clamp(48., 112.);
+        let avatar_radius = theme.avatar_radius(px(avatar));
+        let meta = theme.scaled.text_meta;
+
+        let mod_badge = (d.server_muted || d.server_deafened || d.suppressed).then(|| {
+            let title = if d.server_deafened {
+                "Server deafened by a moderator"
+            } else if d.server_muted {
+                "Server muted by a moderator"
+            } else {
+                "Can't speak in this channel"
+            };
+            div()
+                .id("focused-server-mod")
+                .flex()
+                .flex_none()
+                .size_4()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius_sm)
+                .bg(error)
+                .tooltip(title_tooltip(title))
+                .child(
+                    Icon::new(if d.server_deafened { IconName::StageHeadphonesOff } else { IconName::StageMicOff })
+                        .size(px(10.))
+                        .stroke_width(2.5)
+                        .color(on_error),
+                )
+        });
+
+        let name_chip = div()
+            .flex()
+            .h(px(28.))
+            .max_w(px(320.))
+            .items_center()
+            .gap_1p5()
+            .rounded(theme.radius_md)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_dark.opacity(0.86))
+            .px_2p5()
+            .child(
+                div().min_w_0().child(
+                    Label::new(shown)
+                        .font(FontRole::Channel)
+                        .size(meta)
+                        .weight(600.)
+                        .color(theme.color_text_bright)
+                        .truncate(),
+                ),
+            )
+            .when(d.local, |this| {
+                this.child(
+                    Label::new("you").font(FontRole::Channel).size(meta).color(theme.color_text_muted).nowrap(),
+                )
+            })
+            .children(mod_badge)
+            .when(d.muted || d.deafened, |this| {
+                this.child(
+                    div()
+                        .id("focused-muted")
+                        .tooltip(title_tooltip("Muted"))
+                        .child(Icon::new(IconName::StageMicOff).size(px(14.)).stroke_width(2.5).color(error)),
+                )
+            })
+            .when(d.deafened, |this| {
+                this.child(
+                    div()
+                        .id("focused-deafened")
+                        .tooltip(title_tooltip("Deafened"))
+                        .child(Icon::new(IconName::StageHeadphonesOff).size(px(14.)).stroke_width(2.5).color(error)),
+                )
+            })
+            .when(d.locally_muted, |this| {
+                this.child(
+                    div()
+                        .id("focused-muted-by-you")
+                        .tooltip(title_tooltip("Muted by you"))
+                        .child(Icon::new(IconName::StageSpeakerMuted).size(px(14.)).stroke_width(2.5).color(accent)),
+                )
+            });
+
+        let uid = d.uid;
+        let server = d.server;
+        let mut card = div()
+            .id(("focused-person-tile", uid as u64))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(radius)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(tint)
+            .shadow(theme.shadow_raised.clone())
+            .cursor_pointer()
+            .on_click(|_: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                crate::focus::unfocus_to_grid(cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                open_user_menu(uid, e.position, server, cx);
+            })
+            .when(in_voice_channel && uid != me, |this| {
+                this.on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                    cx.stop_propagation();
+                    actions::voice::toggle_whisper_target(uid, cx);
+                })
+            })
+            .child(
+                div()
+                    .relative()
+                    .rounded(avatar_radius)
+                    .when_some(active_ring, |this, ring_col| this.shadow(ring(ring_col.opacity(0.25), 5.)))
+                    .child(UserAvatar::new(uid, username, avatar)),
+            )
+            .when(d.streaming, |this| this.child(div().absolute().left_3().top_3().child(scrim::live_pill(LiveSize::Md, cx))))
+            .when(is_whisper_target, |this| {
+                this.child(
+                    div()
+                        .id(("focused-whisper-marker", uid as u64))
+                        .absolute()
+                        .right_3()
+                        .top_3()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(whisper_purple.opacity(0.20))
+                        .border_1()
+                        .border_color(whisper_purple.opacity(0.65))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .tooltip(title_tooltip("In whisper list (middle-click to remove)"))
+                        .child(div().size(px(6.)).rounded_full().bg(whisper_purple)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom_3()
+                    .left_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(name_chip)
+                    .when(self.has_other_tiles, |this| {
+                        this.child(focus_strip_toggle_button(showing_tiles, false, cx))
+                    }),
+            )
+            .when_some(active_ring, |this, ring_col| this.child(inset_outline(ring_col, radius)));
+
+        card = match fitted {
+            Some((w, h)) => card.w(px(w)).h(px(h)),
+            None => card.size_full(),
+        };
+
+        let measured = self.measured.clone();
+        let this = cx.entity().downgrade();
+        let probe = canvas(
+            move |bounds, window, cx| {
+                let w = f32::from(bounds.size.width).floor().max(0.);
+                let h = f32::from(bounds.size.height).floor().max(0.);
+                if measured.get() != (w, h) {
+                    measured.set((w, h));
+                    let this = this.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_stage_size((w, h), cx));
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .id("focused-person-backdrop")
+            .size_full()
+            .px_4()
+            .py_2()
+            .on_click(|_: &ClickEvent, _, cx| crate::focus::unfocus_to_grid(cx))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(probe)
+                    .child(card),
+            )
+    }
+}
+
 // ── stream tile ──────────────────────────────────────────────────────────────────────────
 
 /// What the stage knows about one stream tile.
@@ -684,6 +1025,7 @@ impl Render for StreamTile {
             },
         };
 
+        let compact = d.width < 190.;
         let actions: Option<AnyElement> = if !can_watch {
             let codec = scrim::short_codec(if d.info.enforced_codec != decibell_model::live::voice::VideoCodec::Unknown {
                 d.info.enforced_codec
@@ -738,40 +1080,68 @@ impl Render for StreamTile {
                 ]
             } else if d.watching_others {
                 let bounds_switch = record_bounds.clone();
-                vec![
-                    action_button(
-                        owner,
-                        "switch",
-                        true,
-                        Some((IconName::StagePlay, 12., false)),
-                        "Switch",
-                        Some("Stop the streams you're watching and watch this one"),
-                        cx,
-                        move |cx| {
-                            crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_switch.get()));
-                            actions::voice::switch_to_stream(owner, cx)
-                        },
-                    )
-                    .into_any_element(),
-                    action_button(
-                        owner,
-                        "watch-too",
-                        false,
-                        Some((IconName::StagePlus, 14., true)),
-                        "Watch too",
-                        Some("Keep what you're watching and add this stream"),
-                        cx,
-                        move |cx| actions::voice::watch_stream_too(owner, cx),
-                    )
-                    .into_any_element(),
-                ]
+                if compact {
+                    vec![
+                        action_button(
+                            owner,
+                            "switch",
+                            true,
+                            Some((IconName::StagePlay, 11., false)),
+                            "Switch",
+                            Some("Stop the streams you're watching and watch this one"),
+                            cx,
+                            move |cx| {
+                                crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_switch.get()));
+                                actions::voice::switch_to_stream(owner, cx)
+                            },
+                        )
+                        .into_any_element(),
+                    ]
+                } else {
+                    vec![
+                        action_button(
+                            owner,
+                            "switch",
+                            true,
+                            Some((IconName::StagePlay, 12., false)),
+                            "Switch",
+                            Some("Stop the streams you're watching and watch this one"),
+                            cx,
+                            move |cx| {
+                                crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_switch.get()));
+                                actions::voice::switch_to_stream(owner, cx)
+                            },
+                        )
+                        .into_any_element(),
+                        action_button(
+                            owner,
+                            "watch-too",
+                            false,
+                            Some((IconName::StagePlus, 14., true)),
+                            "Watch too",
+                            Some("Keep what you're watching and add this stream"),
+                            cx,
+                            move |cx| actions::voice::watch_stream_too(owner, cx),
+                        )
+                        .into_any_element(),
+                    ]
+                }
             } else {
                 let bounds_watch = record_bounds.clone();
                 vec![
-                    action_button(owner, "watch", true, Some((IconName::StagePlay, 12., false)), "Watch stream", None, cx, move |cx| {
-                        crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_watch.get()));
-                        actions::voice::focus_stream(owner, cx)
-                    })
+                    action_button(
+                        owner,
+                        "watch",
+                        true,
+                        Some((IconName::StagePlay, 12., false)),
+                        if compact { "Watch" } else { "Watch stream" },
+                        None,
+                        cx,
+                        move |cx| {
+                            crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_watch.get()));
+                            actions::voice::focus_stream(owner, cx)
+                        },
+                    )
                     .into_any_element(),
                 ]
             };
@@ -802,20 +1172,20 @@ impl Render for StreamTile {
                 .top_2()
                 .flex()
                 .gap_1p5()
-                .child(scrim::live_pill(LiveSize::Md, cx))
+                .child(scrim::live_pill(if compact { LiveSize::Sm } else { LiveSize::Md }, cx))
         });
 
         let footer = div()
             .absolute()
             .inset_0()
             .child(
-                div().absolute().bottom_2().left_2().flex().max_w(px(d.width - if d.call { 16. } else { 72. })).child(
+                div().absolute().bottom_2().left_2().flex().max_w(px(d.width - if d.call || compact { 16. } else { 72. })).child(
                     scrim::scrim(cx)
                         .min_w_0()
                         .pl(px(5.))
                         .child(UserAvatar::new(owner, owner_name.clone(), 16.))
                         .child(div().min_w_0().child(scrim::scrim_text(label.clone(), theme.color_text_bright, cx).truncate()))
-                        .when(d.info.has_audio && !d.call, |this| {
+                        .when(d.info.has_audio && !d.call && !compact, |this| {
                             this.child(scrim::hud_tile_divider()).child(
                                 div()
                                     .id("has-audio")
@@ -825,7 +1195,7 @@ impl Render for StreamTile {
                         }),
                 ),
             )
-            .when(d.info.watcher_count > 0 && !d.call, |this| {
+            .when(d.info.watcher_count > 0 && !d.call && !compact, |this| {
                 let count = decibell_model::regional::Regional::get().group(d.info.watcher_count as u64);
                 this.child(
                     div().absolute().bottom_2().right_2().child(

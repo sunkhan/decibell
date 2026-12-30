@@ -17,6 +17,108 @@ pub const TILE_GAP: f32 = 12.;
 pub const MIN_TILE_W: f32 = 200.;
 /// Biggest a grid tile grows (two tiles in a wide window).
 pub const MAX_TILE_W: f32 = 560.;
+/// Width of each smaller 16:9 tile in the bottom strip of a focused voice view (`160 × 90`).
+pub const STRIP_TILE_W: f32 = 160.;
+/// Gap between smaller tiles in the bottom strip.
+pub const STRIP_GAP: f32 = 10.;
+/// Horizontal padding on each side of the focused bottom strip.
+pub const STRIP_PAD_X: f32 = 16.;
+
+/// Whether `count` mini tiles in the focused bottom strip exceed `pane_w` (requiring horizontal
+/// scrolling). Returns `false` when `pane_w <= 0.` (unmeasured) or `count == 0`.
+pub fn focus_strip_overflows(count: usize, pane_w: f32) -> bool {
+    if count == 0 || pane_w <= 0. {
+        return false;
+    }
+    let content_w =
+        count as f32 * STRIP_TILE_W + (count.saturating_sub(1)) as f32 * STRIP_GAP + 2. * STRIP_PAD_X;
+    content_w > pane_w
+}
+
+/// What is currently focused in the voice view: either a live stream or a participant tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FocusTarget {
+    Stream(Uid),
+    Person(Uid),
+}
+
+impl FocusTarget {
+    pub fn uid(self) -> Uid {
+        match self {
+            Self::Stream(uid) | Self::Person(uid) => uid,
+        }
+    }
+
+    pub fn stream_uid(self) -> Option<Uid> {
+        match self {
+            Self::Stream(uid) => Some(uid),
+            Self::Person(_) => None,
+        }
+    }
+
+    pub fn person_uid(self) -> Option<Uid> {
+        match self {
+            Self::Person(uid) => Some(uid),
+            Self::Stream(_) => None,
+        }
+    }
+}
+
+/// One smaller tile rendered in the bottom strip beneath a focused voice tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StripItem {
+    Stream(Uid),
+    Person(Uid),
+}
+
+/// Orders the smaller non-focused tiles shown beneath a focused voice tile:
+/// 1. Watched streams (excluding the focused stream)
+/// 2. Other (unwatched) live streams (excluding the focused stream)
+/// 3. Currently speaking users (excluding the focused user) — only when `prioritize_speakers` is
+///    true (the strip overflows and cannot show every tile at once); when all tiles already fit
+///    on screen, users keep their stable roster order so tiles don't jump around while talking.
+/// 4. Remaining users (excluding the focused user)
+///
+/// Within each tier, the caller's stream / roster order is preserved.
+pub fn order_focus_strip(
+    focused: FocusTarget,
+    streams: &[Uid],
+    watched: &HashSet<Uid>,
+    participants: &[Uid],
+    speaking: &HashSet<Uid>,
+    prioritize_speakers: bool,
+) -> Vec<StripItem> {
+    let mut out = Vec::with_capacity(streams.len() + participants.len());
+    for &uid in streams {
+        if focused != FocusTarget::Stream(uid) && watched.contains(&uid) {
+            out.push(StripItem::Stream(uid));
+        }
+    }
+    for &uid in streams {
+        if focused != FocusTarget::Stream(uid) && !watched.contains(&uid) {
+            out.push(StripItem::Stream(uid));
+        }
+    }
+    if prioritize_speakers {
+        for &uid in participants {
+            if focused != FocusTarget::Person(uid) && speaking.contains(&uid) {
+                out.push(StripItem::Person(uid));
+            }
+        }
+        for &uid in participants {
+            if focused != FocusTarget::Person(uid) && !speaking.contains(&uid) {
+                out.push(StripItem::Person(uid));
+            }
+        }
+    } else {
+        for &uid in participants {
+            if focused != FocusTarget::Person(uid) {
+                out.push(StripItem::Person(uid));
+            }
+        }
+    }
+    out
+}
 
 /// A hidden speaker must talk this long before swapping into view (a cough doesn't reshuffle).
 pub const SPEAK_MIN: Duration = Duration::from_millis(600);
@@ -572,5 +674,71 @@ mod tests {
         v.reconcile(&all, 0, &pins(&[1]), Some(1));
         v.speaking(2, true, t0);
         assert_eq!(v.check(&all, 0, &pins(&[1]), t0 + Duration::from_secs(1)), Check::Idle);
+    }
+
+    #[test]
+    fn focus_strip_orders_watched_streams_then_streams_then_speakers_then_rest() {
+        let streams = vec![10, 20, 30, 40];
+        let watched = pins(&[20, 40]);
+        let participants = vec![1, 2, 3, 4, 10, 20];
+        let speaking = pins(&[3, 20]);
+
+        // Overflowing strip (prioritize_speakers = true): watched stream 40 first, then unwatched
+        // streams 10 & 30, then speaking users 3 & 20, then quiet users 1, 2, 4, 10.
+        assert_eq!(
+            order_focus_strip(FocusTarget::Stream(20), &streams, &watched, &participants, &speaking, true),
+            vec![
+                StripItem::Stream(40),
+                StripItem::Stream(10),
+                StripItem::Stream(30),
+                StripItem::Person(3),
+                StripItem::Person(20),
+                StripItem::Person(1),
+                StripItem::Person(2),
+                StripItem::Person(4),
+                StripItem::Person(10),
+            ]
+        );
+
+        // When all mini tiles already fit on screen (prioritize_speakers = false), users stay in
+        // stable roster order instead of jumping around while speaking.
+        assert_eq!(
+            order_focus_strip(FocusTarget::Stream(20), &streams, &watched, &participants, &speaking, false),
+            vec![
+                StripItem::Stream(40),
+                StripItem::Stream(10),
+                StripItem::Stream(30),
+                StripItem::Person(1),
+                StripItem::Person(2),
+                StripItem::Person(3),
+                StripItem::Person(4),
+                StripItem::Person(10),
+                StripItem::Person(20),
+            ]
+        );
+
+        // Focusing person 3 (who is speaking) with overflow: all streams in watched-then-unwatched
+        // order, speaking person 20 next, then quiet users 1, 2, 4, 10 (person 3 excluded).
+        assert_eq!(
+            order_focus_strip(FocusTarget::Person(3), &streams, &watched, &participants, &speaking, true),
+            vec![
+                StripItem::Stream(20),
+                StripItem::Stream(40),
+                StripItem::Stream(10),
+                StripItem::Stream(30),
+                StripItem::Person(20),
+                StripItem::Person(1),
+                StripItem::Person(2),
+                StripItem::Person(4),
+                StripItem::Person(10),
+            ]
+        );
+
+        // Overflow detection matches exact strip geometry.
+        assert!(!focus_strip_overflows(0, 800.));
+        assert!(!focus_strip_overflows(4, 0.));
+        // 4 tiles = 4*160 + 3*10 + 32 = 702 px.
+        assert!(!focus_strip_overflows(4, 702.));
+        assert!(focus_strip_overflows(4, 701.));
     }
 }

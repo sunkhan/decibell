@@ -20,14 +20,18 @@ use std::time::{Duration, Instant};
 
 use decibell_common::{NicknameWatch, UserAvatar, Watch, user_name};
 use decibell_model::live::voice::codecs::can_watch;
+use decibell_model::live::voice::gain;
 use decibell_model::live::voice::session::{Participant, VoiceE2ee, VoiceE2eePhase};
 use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::voice::streams::StreamInfo;
+use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{ChannelId, Model, ServerId, Uid};
 use decibell_ui::motion::{self, CubicBezier, Transition};
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, title_tooltip};
+use decibell_ui::{
+    ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, ScrollStrip, StripHandle, title_tooltip,
+};
 use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Pixels, Render,
@@ -37,20 +41,24 @@ use gpui::{
 
 use crate::dock::{Dock, HeaderStats, SLOT_TRANSITION, Tone, dock_button, dock_divider};
 use crate::focus::FocusView;
-use crate::layout::{self, Mode, Stage, TILE_GAP};
+use crate::layout::{self, FocusTarget, Mode, Stage, StripItem, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
 use crate::scrim::black;
 use crate::state::VoiceUi;
 use crate::tiles::{
-    HiddenStreamData, OtherFreqData, OtherFreqPeer, OtherFreqTile, PersonData, StreamData, StreamOverflowData,
-    StreamOverflowTile, StreamTile,
+    FocusedPersonView, HiddenStreamData, OtherFreqData, OtherFreqPeer, OtherFreqTile, ParticipantTile, PersonData,
+    StreamData, StreamOverflowData, StreamOverflowTile, StreamTile,
 };
 use crate::volume::VolumeControl;
 
-/// Padding of the stage's scroll box (`p-6`): the measured content box is inside it.
+/// Padding of the stage's scroll box inside the safe header/dock zone: the measured content box is inside it.
 const PAD_X: f32 = 24.;
-const PAD_TOP: f32 = 24.;
-const PAD_BOTTOM: f32 = 24.;
+const PAD_TOP: f32 = 12.;
+const PAD_BOTTOM: f32 = 12.;
+/// Reserved vertical zone for the top channel header (`h = 56 px`) so tiles never enter it.
+const HEADER_SAFE_TOP: f32 = 56.;
+/// Reserved vertical zone for the bottom buttons island (`16 px` bottom margin + `54 px` dock + `12 px` gap).
+const DOCK_SAFE_BOTTOM: f32 = 82.;
 
 /// Slide + fade curve for the floating top header and bottom control dock on hover.
 const CHROME_TRANSITION: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
@@ -96,7 +104,9 @@ struct Shown {
     streams: Vec<Uid>,
     hidden_streams: Vec<Uid>,
     channel_name: SharedString,
-    focused: Option<Uid>,
+    focused: Option<FocusTarget>,
+    show_strip: bool,
+    strip: Vec<StripItem>,
     fullscreen: bool,
     can_stream: bool,
     can_invite: bool,
@@ -132,6 +142,10 @@ pub struct VoicePane {
     stats: Entity<HeaderStats>,
     dock: Entity<Dock>,
     focus: Option<Entity<FocusView>>,
+    focused_person_view: Option<Entity<FocusedPersonView>>,
+    strip_people: HashMap<Uid, Entity<ParticipantTile>>,
+    strip_streams: HashMap<Uid, Entity<StreamTile>>,
+    strip_scroll: StripHandle,
     scroll: ScrollHandle,
     channels: Option<(ServerId, Subscription)>,
     /// The focused stream owner's nickname in the session's community (the header).
@@ -182,14 +196,34 @@ impl VoicePane {
             cx.observe(&voice.watching, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.codecs, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
-            cx.observe(&voice_ui, |_, _, cx| cx.notify()),
+            cx.observe(&voice_ui, |this, ui, cx| {
+                let ui_person = ui.read(cx).focused_person;
+                if ui_person != this.shown.focused.and_then(FocusTarget::person_uid) {
+                    this.relayout(cx);
+                } else {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&model.layout, |this, _, e: &LayoutEvent, cx| {
+                if *e == LayoutEvent::Panels {
+                    this.relayout(cx);
+                }
+            }),
             cx.observe(&model.settings, |this, _, cx| this.relayout(cx)),
             cx.observe(&model.nav, |this, _, cx| this.relayout(cx)),
-            cx.subscribe(&voice.speaking, |this, _, e: &SpeakingChanged, cx| this.people.speaking(e.uid, e.speaking, cx)),
+            cx.subscribe(&voice.speaking, |this, _, e: &SpeakingChanged, cx| {
+                this.people.speaking(e.uid, e.speaking, cx);
+                if this.shown.focused.is_some()
+                    && this.shown.show_strip
+                    && layout::focus_strip_overflows(this.shown.strip.len(), this.pane_width.get())
+                {
+                    this.relayout(cx);
+                }
+            }),
         ];
-        // The header names the focused stream's owner.
+        // The header names the focused stream's or focused participant's owner.
         let mut watch = Watch::new();
-        watch.people(cx, |this: &VoicePane, uid| this.shown.focused == Some(uid));
+        watch.people(cx, |this: &VoicePane, uid| this.shown.focused.map(FocusTarget::uid) == Some(uid));
         let stats = cx.new(HeaderStats::new);
         let pane_weak = cx.weak_entity();
         let dock = cx.new(|cx| {
@@ -228,6 +262,8 @@ impl VoicePane {
                 hidden_streams: Vec::new(),
                 channel_name: "Voice".into(),
                 focused: None,
+                show_strip: true,
+                strip: Vec::new(),
                 fullscreen: false,
                 can_stream: false,
                 can_invite: false,
@@ -243,6 +279,10 @@ impl VoicePane {
             stats,
             dock,
             focus: None,
+            focused_person_view: None,
+            strip_people: HashMap::new(),
+            strip_streams: HashMap::new(),
+            strip_scroll: StripHandle::new(),
             scroll: ScrollHandle::new(),
             channels: None,
             nickname: NicknameWatch::default(),
@@ -337,8 +377,25 @@ impl VoicePane {
             streamers: &streamers,
             width: tile_w,
         };
-        let focused = watching.focused.filter(|u| streamers.contains(u));
+        let focused_stream = watching.focused.filter(|u| streamers.contains(u));
         let same_channel = connected.is_some() && connected == self.connected_channel;
+        let raw_focused_person = VoiceUi::try_global(cx).and_then(|ui| ui.read(cx).focused_person);
+        let focused_person = if focused_stream.is_some() || !same_channel {
+            None
+        } else {
+            raw_focused_person.filter(|uid| participants.iter().any(|p| p.uid == *uid))
+        };
+        if raw_focused_person.is_some() && focused_person.is_none() {
+            cx.defer(|cx| {
+                if let Some(ui) = VoiceUi::try_global(cx) {
+                    ui.update(cx, |u, cx| u.set_focused_person(None, cx));
+                }
+            });
+        }
+        let focused: Option<FocusTarget> = focused_stream
+            .map(FocusTarget::Stream)
+            .or_else(|| focused_person.map(FocusTarget::Person));
+        let show_strip = model.layout.read(cx).prefs().voice_focus_tiles;
         if !same_channel || focused.is_some() || cx.reduce_motion() {
             self.leaving_tiles.clear();
         } else {
@@ -411,8 +468,9 @@ impl VoicePane {
             self.people.tiles.insert(uid, tile);
         }
 
-        // While a stream is focused the stage is not drawn: its tiles go (a watched tile would
-        // otherwise keep a viewer, i.e. a decoder, for a picture nobody sees).
+        // While a stream or participant is focused, the grid's stream tiles aren't drawn (a watched
+        // tile would otherwise keep a hidden decoder); instead, watched/unwatched stream tiles for
+        // the bottom strip are mounted in `self.strip_streams` ONLY while the strip is visible.
         let keep: HashSet<Uid> = watching.list().iter().copied().collect();
         let order: Vec<Uid> = streams.iter().map(|s| s.owner_uid).collect();
         let (visible_streams, hidden_streams) = layout::split_streams(&order, stage.stream_slots, &keep);
@@ -474,30 +532,143 @@ impl VoicePane {
                 }
             }
         }
+
+        // Focused-view bottom strip (ordered: watched streams, streams, speaking users when
+        // overflowing, the rest) and focused normal participant card.
+        let (strip, has_other_tiles) = match focused {
+            Some(target) => {
+                let participant_order: Vec<Uid> = participants.iter().map(|p| p.uid).collect();
+                let strip_count = order.iter().filter(|&&u| target != FocusTarget::Stream(u)).count()
+                    + participant_order.iter().filter(|&&u| target != FocusTarget::Person(u)).count();
+                let prioritize_speakers = layout::focus_strip_overflows(strip_count, self.pane_width.get());
+                let speaking_set: HashSet<Uid> = if prioritize_speakers {
+                    let speaking_store = voice.speaking.read(cx);
+                    participant_order
+                        .iter()
+                        .copied()
+                        .filter(|&uid| speaking_store.is_speaking(uid))
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let ordered = layout::order_focus_strip(
+                    target,
+                    &order,
+                    &keep,
+                    &participant_order,
+                    &speaking_set,
+                    prioritize_speakers,
+                );
+                let has_other = !ordered.is_empty();
+                let visible_strip = if show_strip { ordered } else { Vec::new() };
+                (visible_strip, has_other)
+            }
+            None => (Vec::new(), false),
+        };
+        let settings = model.settings.read(cx).get().clone();
+        let make_person_data = |uid: Uid, width: f32| -> PersonData {
+            let p = participants.iter().find(|p| p.uid == uid);
+            let local = uid == me;
+            let state = p.map(|p| p.state).unwrap_or_default();
+            PersonData {
+                uid,
+                name: p.map(|p| p.name.clone()).unwrap_or_default(),
+                server: tcx.server,
+                local,
+                muted: if local { self_muted } else { state.muted },
+                deafened: if local { self_deafened } else { state.deafened },
+                server_muted: state.server_muted,
+                server_deafened: state.server_deafened,
+                suppressed: state.suppressed,
+                streaming: streamers.contains(&uid),
+                locally_muted: gain::locally_muted(&settings, uid),
+                width,
+            }
+        };
+        if let Some(FocusTarget::Person(uid)) = focused {
+            let data = make_person_data(uid, tile_w);
+            match &self.focused_person_view {
+                Some(view) => view.update(cx, |v, cx| v.set(data, has_other_tiles, cx)),
+                None => self.focused_person_view = Some(cx.new(|cx| FocusedPersonView::new(data, has_other_tiles, cx))),
+            }
+        } else {
+            self.focused_person_view = None;
+        }
+        if focused.is_some() && !strip.is_empty() {
+            let mut keep_strip_streams = HashSet::new();
+            let mut keep_strip_people = HashSet::new();
+            for item in &strip {
+                match *item {
+                    StripItem::Stream(owner) => {
+                        keep_strip_streams.insert(owner);
+                        if let Some(info) = streams.iter().find(|s| s.owner_uid == owner) {
+                            let own = owner == me;
+                            let data = StreamData {
+                                info: info.clone(),
+                                server: tcx.server,
+                                watching: watching.is_watching(owner),
+                                own,
+                                watching_others: watching.list().iter().any(|u| *u != owner && *u != me),
+                                blocked: if own { None } else { can_watch(info, &decode).err() },
+                                width: layout::STRIP_TILE_W,
+                                call: false,
+                            };
+                            match self.strip_streams.get(&owner) {
+                                Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
+                                None => {
+                                    let tile = cx.new(|cx| StreamTile::new(data, cx));
+                                    self.strip_streams.insert(owner, tile);
+                                }
+                            }
+                        }
+                    }
+                    StripItem::Person(uid) => {
+                        keep_strip_people.insert(uid);
+                        let data = make_person_data(uid, layout::STRIP_TILE_W);
+                        match self.strip_people.get(&uid) {
+                            Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
+                            None => {
+                                let tile = cx.new(|cx| ParticipantTile::new(data, cx));
+                                self.strip_people.insert(uid, tile);
+                            }
+                        }
+                    }
+                }
+            }
+            self.strip_streams.retain(|uid, _| keep_strip_streams.contains(uid));
+            self.strip_people.retain(|uid, _| keep_strip_people.contains(uid));
+        } else {
+            self.strip_streams.clear();
+            self.strip_people.clear();
+        }
         // The focused view lives while any stream is watched (its volume and stats toggle are
         // kept across focus changes, as the renderer kept the hidden panel mounted).
+        let strip_reserve = if !strip.is_empty() { layout::tile_height(layout::STRIP_TILE_W) + 10. } else { 0. };
+        let seed_bounds = self.body_bounds.get().map(|mut b| {
+            b.size.height = (b.size.height - px(strip_reserve)).max(px(0.));
+            b
+        });
         if watching.list().is_empty() {
             self.focus = None;
         } else if self.focus.is_none() {
-            let body_bounds = self.body_bounds.get();
             let fs = watching.fullscreen;
             self.focus = Some(cx.new(|cx| {
                 let mut view = FocusView::new(cx);
-                if let Some(bounds) = body_bounds {
+                if let Some(bounds) = seed_bounds {
                     view.seed_stage_bounds(bounds, fs);
                 }
                 view
             }));
-        } else if focused.is_some()
-            && self.shown.focused.is_none()
-            && let Some(bounds) = self.body_bounds.get()
+        } else if focused_stream.is_some()
+            && self.shown.focused.and_then(FocusTarget::stream_uid).is_none()
+            && let Some(bounds) = seed_bounds
             && let Some(focus) = &self.focus
         {
             focus.update(cx, |view, _| view.seed_stage_bounds(bounds, watching.fullscreen));
         }
         self.dock.update(cx, |d, cx| {
             d.set_can_stream(can_stream, cx);
-            d.set_focused(focused, cx);
+            d.set_focused(focused_stream, cx);
             d.set_fullscreen(watching.fullscreen, cx);
         });
 
@@ -509,6 +680,8 @@ impl VoicePane {
             hidden_streams,
             channel_name,
             focused,
+            show_strip,
+            strip,
             fullscreen: watching.fullscreen,
             can_stream,
             can_invite,
@@ -521,7 +694,7 @@ impl VoicePane {
         let prev_fullscreen = self.shown.fullscreen;
         if shown.focused.is_some() {
             self.unfocus = None;
-        } else if let Some(prev_uid) = prev_focused
+        } else if let Some(FocusTarget::Stream(prev_uid)) = prev_focused
             && !cx.reduce_motion()
             && let Some(from) = VoiceUi::try_global(cx)
                 .and_then(|ui| ui.read(cx).full_rect)
@@ -536,7 +709,7 @@ impl VoicePane {
         }
 
         let server = Model::global(cx).live.voice.session.read(cx).server;
-        self.nickname.follow(server, shown.focused.unwrap_or(0), cx);
+        self.nickname.follow(server, shown.focused.map(FocusTarget::uid).unwrap_or(0), cx);
         if shown != self.shown {
             self.shown = shown;
             if !prev_fullscreen && self.shown.fullscreen {
@@ -638,7 +811,7 @@ impl VoicePane {
                     cx.notify();
                 }
                 if this.shown.fullscreen
-                    && this.shown.focused.is_some()
+                    && matches!(this.shown.focused, Some(FocusTarget::Stream(_)))
                     && !this.header_hovered
                     && !this.dock_hovered
                     && !this.utility_dock_hovered
@@ -722,7 +895,13 @@ impl Render for VoicePane {
                     pane_width_cell.set(w);
                     let this = this_for_width.clone();
                     window.defer(cx, move |_, cx| {
-                        let _ = this.update(cx, |_, cx| cx.notify());
+                        let _ = this.update(cx, |this, cx| {
+                            if this.shown.focused.is_some() {
+                                this.relayout(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
                     });
                 }
             },
@@ -878,14 +1057,102 @@ impl Render for VoicePane {
                 }))
                 .child(self.header(&s, cx))
         });
-        let body: AnyElement = match (s.focused, &self.focus) {
-            (Some(_), Some(focus)) => {
-                div().flex().flex_1().min_h_0().child(focus.clone().cached(StyleRefinement::default().size_full())).into_any_element()
+        let fs_bounds = s.fullscreen.then(|| decibell_ui::visible_window_bounds(window, cx));
+        let pane_w = fs_bounds
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or_else(|| self.pane_width.get());
+        let pane_bg = if s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_))) { black(1.) } else { bg };
+
+        let strip_el: Option<AnyElement> = (s.focused.is_some() && s.show_strip && !s.strip.is_empty()).then(|| {
+            let strip_w = layout::STRIP_TILE_W;
+            let strip_h = layout::tile_height(strip_w);
+            let mut items: Vec<AnyElement> = Vec::with_capacity(s.strip.len());
+            for item in &s.strip {
+                match *item {
+                    StripItem::Stream(uid) => {
+                        if let Some(tile) = self.strip_streams.get(&uid) {
+                            items.push(
+                                tile.clone()
+                                    .cached(StyleRefinement::default().w(px(strip_w)).h(px(strip_h)))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    StripItem::Person(uid) => {
+                        if let Some(tile) = self.strip_people.get(&uid) {
+                            items.push(
+                                tile.clone()
+                                    .cached(StyleRefinement::default().w(px(strip_w)).h(px(strip_h)))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
             }
+            let row: AnyElement = if layout::focus_strip_overflows(items.len(), pane_w) {
+                ScrollStrip::new("voice-focus-strip")
+                    .track_scroll(&self.strip_scroll)
+                    .w_full()
+                    .h(px(strip_h))
+                    .item_gap(px(layout::STRIP_GAP))
+                    .item_padding(px(layout::STRIP_PAD_X))
+                    .fade(pane_bg)
+                    .children(items)
+                    .into_any_element()
+            } else {
+                div()
+                    .id("voice-focus-strip")
+                    .w_full()
+                    .h(px(strip_h))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(layout::STRIP_GAP))
+                    .children(items)
+                    .into_any_element()
+            };
+            let fs_stream_strip = s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_)));
+            div()
+                .flex_none()
+                .w_full()
+                .pt(px(10.))
+                .when(fs_stream_strip, |this| this.pb(px(16. + 66. * chrome_t)))
+                .child(row)
+                .into_any_element()
+        });
+
+        let fullscreen_stream = s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_)));
+        let inner_body: AnyElement = match (s.focused, &self.focus, &self.focused_person_view) {
+            (Some(FocusTarget::Stream(_)), Some(focus), _) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(focus.clone().cached(StyleRefinement::default().size_full())),
+                )
+                .children(strip_el)
+                .into_any_element(),
+            (Some(FocusTarget::Person(_)), _, Some(person_view)) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(person_view.clone().cached(StyleRefinement::default().size_full())),
+                )
+                .children(strip_el)
+                .into_any_element(),
             _ => div()
                 .relative()
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .opacity(grid_opacity)
                 .child(probe)
                 .child(
@@ -896,11 +1163,21 @@ impl Render for VoicePane {
                 )
                 .into_any_element(),
         };
+        // Reserve clear header (top) and buttons-island (bottom) zones in normal voice view (and
+        // fullscreen grid/person views) so neither grid tiles, focused tiles, nor the bottom strip
+        // ever intrude into the header or dock area. Fullscreen focused streams stay full-bleed.
+        let body: AnyElement = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .when(!fullscreen_stream, |this| this.pt(px(HEADER_SAFE_TOP)).pb(px(DOCK_SAFE_BOTTOM)))
+            .child(inner_body)
+            .into_any_element();
         // Floating bottom control bar: main voice dock centered (gliding smoothly to the left when
         // the pane is too narrow to keep it clear of the right utility island), plus a matching
         // bottom-right utility island (fullscreen toggle always visible, plus smoothly extending
         // stream volume slider whenever a stream with audio is focused).
-        let show_volume = s.focused.is_some_and(|uid| {
+        let show_volume = s.focused.and_then(FocusTarget::stream_uid).is_some_and(|uid| {
             let model = Model::global(cx);
             let me = model.auth.read(cx).uid;
             let (connected, in_call) = {
@@ -931,10 +1208,6 @@ impl Render for VoicePane {
         let current_util_w = UTILITY_BASE_W + vol_slot_w;
         let target_util_w = UTILITY_BASE_W + if show_volume { VOL_SLOT_W } else { 0. };
         let target_dock_w = f32::from(self.dock.read(cx).size(cx).width);
-        let fs_bounds = s.fullscreen.then(|| decibell_ui::visible_window_bounds(window, cx));
-        let pane_w = fs_bounds
-            .map(|b| f32::from(b.size.width))
-            .unwrap_or_else(|| self.pane_width.get());
         let bar_w = (pane_w - 2. * DOCK_BAR_INSET).max(0.);
         let align_left_t = if pane_w > 0. {
             self.dock_align_left = resolve_dock_align_left(
@@ -1023,7 +1296,6 @@ impl Render for VoicePane {
                 .opacity(chrome_t)
         });
         let takeover_banner = crate::takeover::host_banner(cx);
-        let pane_bg = if s.fullscreen && s.focused.is_some() { black(1.) } else { bg };
         let pane_root = div()
             .id("voice-pane")
             .relative()
@@ -1040,7 +1312,7 @@ impl Render for VoicePane {
                 if !this.shown.fullscreen || !this.window_hovered {
                     return;
                 }
-                let kbm_engaged = this.shown.focused.is_some_and(|uid| {
+                let kbm_engaged = this.shown.focused.and_then(FocusTarget::stream_uid).is_some_and(|uid| {
                     let t = Model::global(cx).live.voice.takeover.read(cx);
                     t.has_kb_mouse(uid) && t.is_engaged(uid)
                 });
@@ -1082,13 +1354,19 @@ impl VoicePane {
         let model = Model::global(cx).clone();
         let me = model.auth.read(cx).uid;
         let server = model.live.voice.session.read(cx).server;
-        let focused_owner = s.focused.map(|uid| {
+        let focused_owner = s.focused.map(|target| {
+            let uid = target.uid();
             let account_name = user_name(uid, &SharedString::default(), cx);
-            let title_text = if uid == me {
-                SharedString::new_static("Your screen")
-            } else {
-                let name = decibell_common::display_name(server, uid, &account_name, cx);
-                SharedString::from(format!("{name}'s screen"))
+            let title_text = match target {
+                FocusTarget::Stream(_) => {
+                    if uid == me {
+                        SharedString::new_static("Your screen")
+                    } else {
+                        let name = decibell_common::display_name(server, uid, &account_name, cx);
+                        SharedString::from(format!("{name}'s screen"))
+                    }
+                }
+                FocusTarget::Person(_) => decibell_common::display_name(server, uid, &account_name, cx),
             };
             (uid, account_name, title_text)
         });
@@ -1120,8 +1398,7 @@ impl VoicePane {
                         .cursor_pointer()
                         .tooltip(title_tooltip("Back to the grid (Esc)"))
                         .on_click(|_: &ClickEvent, _, cx| {
-                            let model = Model::global(cx).clone();
-                            model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
+                            crate::focus::unfocus_to_grid(cx);
                         })
                         .child(
                             Label::new(s.channel_name.clone())

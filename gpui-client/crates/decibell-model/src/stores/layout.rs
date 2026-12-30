@@ -70,6 +70,8 @@ pub struct UiPrefs {
     pub call_stage_stream_height: u32,
     pub members_panel: bool,
     pub dm_friends_panel: bool,
+    /// Whether the smaller non-focused tiles strip is shown at the bottom of a focused voice view.
+    pub voice_focus_tiles: bool,
     /// The emoji picker's recently used ids, newest first (`decibell.emoji.recent`).
     pub emoji_recent: Vec<String>,
     /// Recently used reaction emojis (native strings), newest first — drives the 3 hover quick-react buttons.
@@ -94,6 +96,7 @@ impl Default for UiPrefs {
             call_stage_stream_height: CALL_STAGE_STREAM_DEFAULT,
             members_panel: true,
             dm_friends_panel: true,
+            voice_focus_tiles: true,
             emoji_recent: Vec::new(),
             reaction_recent: Vec::new(),
             picker_tab: "emoji".into(),
@@ -274,6 +277,11 @@ impl Layout {
         self.changed(Some(LayoutEvent::Panels), cx);
     }
 
+    pub fn toggle_voice_focus_tiles(&mut self, cx: &mut Context<Self>) {
+        self.prefs.voice_focus_tiles = !self.prefs.voice_focus_tiles;
+        self.changed(Some(LayoutEvent::Panels), cx);
+    }
+
     pub fn set_picker_tab(&mut self, gifs: bool, cx: &mut Context<Self>) {
         let tab = if gifs { "gifs" } else { "emoji" };
         if self.prefs.picker_tab != tab {
@@ -392,6 +400,7 @@ mod tests {
         assert_eq!(prefs.pip_corner, PipCorner::TopLeft);
         assert!(!prefs.members_panel);
         assert!(prefs.dm_friends_panel, "a missing field takes its default");
+        assert!(prefs.voice_focus_tiles, "a missing field defaults to showing focus strip tiles");
         assert_eq!(prefs.picker_tab, "emoji");
         assert_eq!(prefs.text_size_px, 17.0);
         assert_eq!(prefs.call_stage_stream_height, CALL_STAGE_STREAM_DEFAULT);
@@ -449,6 +458,7 @@ mod tests {
         layout.update(cx, |l, cx| {
             l.set_pip_width(5000.0, cx);
             l.toggle_members_panel(cx);
+            l.toggle_voice_focus_tiles(cx);
             l.set_call_stage_height(CallStageMode::Stream, f32::NAN, cx);
             l.set_extra("native_encoder_caps.v2", Some(&vec![1u32, 3]), cx);
             l.mirror_appearance("pure-black-oled", 15.0, 1.1, cx);
@@ -459,6 +469,7 @@ mod tests {
         let file = read(&path);
         assert_eq!(file["pip_width"], PIP_WIDTH_MAX);
         assert_eq!(file["members_panel"], false);
+        assert_eq!(file["voice_focus_tiles"], false);
         assert_eq!(file["call_stage_stream_height"], CALL_STAGE_STREAM_DEFAULT);
         assert_eq!(file["extra"]["native_encoder_caps.v2"], serde_json::json!([1, 3]));
         assert_eq!(file["theme"], "pure-black-oled");
@@ -470,6 +481,7 @@ mod tests {
             assert_eq!(l.prefs().sidebar_width, 299);
             assert_eq!(l.prefs().theme, "pure-black-oled");
             assert!(!l.prefs().members_panel);
+            assert!(!l.prefs().voice_focus_tiles);
         });
     }
 

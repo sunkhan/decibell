@@ -19,11 +19,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use decibell_common::{NicknameWatch, Watch, display_name, user_name};
+use decibell_common::{NicknameWatch, UserAvatar, Watch, display_name, user_name};
 use decibell_model::chat::composer::CoreAttachmentService;
 use decibell_model::live::voice::codecs::VideoCodec;
 use decibell_model::live::voice::gain::percent_to_gain;
 use decibell_model::live::voice::streams::StreamInfo;
+use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
@@ -80,6 +81,7 @@ pub struct FocusView {
     /// `watching.fullscreen` at the last look (entering it arms the overlays' timer).
     fullscreen: bool,
     overlay: bool,
+    bottom_left_hovered: bool,
     window_hovered: bool,
     hide_timer: Option<Task<()>>,
     stats: bool,
@@ -163,6 +165,11 @@ impl FocusView {
                 let want = s.read(cx).get().show_stream_stats;
                 this.set_stats(want, cx);
             }),
+            cx.subscribe(&model.layout, |_, _, e: &LayoutEvent, cx| {
+                if *e == LayoutEvent::Panels {
+                    cx.notify();
+                }
+            }),
         ];
         let mut watch = Watch::new();
         watch
@@ -190,6 +197,7 @@ impl FocusView {
             rewind_bar,
             fullscreen: false,
             overlay: false,
+            bottom_left_hovered: false,
             window_hovered: false,
             hide_timer: None,
             stats: model.settings.read(cx).get().show_stream_stats,
@@ -240,11 +248,11 @@ impl FocusView {
     /// Pre-seeds the inner stage origin & size from `VoicePane`'s body bounds so tile-focus
     /// animations can start on frame 0 with no 1-frame flash before the first layout pass.
     pub fn seed_stage_bounds(&mut self, body_bounds: gpui::Bounds<gpui::Pixels>, fullscreen: bool) {
-        let pad = if fullscreen { 0. } else { 16. };
-        let w = (f32::from(body_bounds.size.width) - 2. * pad).floor().max(0.);
-        let h = (f32::from(body_bounds.size.height) - 2. * pad).floor().max(0.);
+        let (pad_x, pad_y) = if fullscreen { (0., 0.) } else { (16., 8.) };
+        let w = (f32::from(body_bounds.size.width) - 2. * pad_x).floor().max(0.);
+        let h = (f32::from(body_bounds.size.height) - 2. * pad_y).floor().max(0.);
         if w > 0. && h > 0. {
-            self.stage_origin.set(Some(body_bounds.origin + gpui::point(px(pad), px(pad))));
+            self.stage_origin.set(Some(body_bounds.origin + gpui::point(px(pad_x), px(pad_y))));
             self.measured.set((w, h));
             self.stage_size = (w, h);
         }
@@ -300,8 +308,12 @@ impl FocusView {
             if self.shown.is_none() {
                 self.stats_timer = None;
                 self.hide_timer = None;
+                self.bottom_left_hovered = false;
                 self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
             } else {
+                // Briefly reveal the bottom-left username + strip toggle and top capsules when
+                // focusing a stream so the controls are immediately discoverable.
+                self.poke(cx);
                 if self.stats && self.stats_timer.is_none() {
                     self.start_stats_timer(cx);
                 }
@@ -337,7 +349,8 @@ impl FocusView {
     }
 
     fn hide(&mut self, cx: &mut Context<Self>) {
-        if self.rewind_bar.read(cx).is_hovered()
+        if self.bottom_left_hovered
+            || self.rewind_bar.read(cx).is_hovered()
             || self
                 .rewind
                 .as_ref()
@@ -1015,10 +1028,11 @@ pub fn escape(cx: &mut App) -> bool {
         let w = model.live.voice.watching.read(cx);
         (w.focused, w.fullscreen)
     };
+    let focused_person = VoiceUi::try_global(cx).and_then(|ui| ui.read(cx).focused_person);
     if fullscreen {
         set_fullscreen(false, cx);
         true
-    } else if focused.is_some() {
+    } else if focused.is_some() || focused_person.is_some() {
         unfocus_to_grid(cx);
         true
     } else {
@@ -1026,12 +1040,16 @@ pub fn escape(cx: &mut App) -> bool {
     }
 }
 
-/// Unfocus the active stream back to the voice grid while keeping the current fullscreen state
-/// (so clicking a stream while in fullscreen voice view returns to the fullscreen voice grid).
-fn unfocus_to_grid(cx: &mut App) {
+/// Unfocus the active stream or participant tile back to the voice grid while keeping the current
+/// fullscreen state (so clicking a focused tile while in fullscreen voice view returns to the
+/// fullscreen voice grid).
+pub(crate) fn unfocus_to_grid(cx: &mut App) {
     let model = Model::global(cx).clone();
     model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
     model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
+    if let Some(ui) = VoiceUi::try_global(cx) {
+        ui.update(cx, |u, cx| u.set_focused_person(None, cx));
+    }
 }
 
 pub(crate) fn set_fullscreen(on: bool, cx: &mut App) {
@@ -1314,10 +1332,13 @@ impl Render for FocusView {
         let video_fit = if !fullscreen && fitted.is_some() && has_picture { Fit::Cover } else { Fit::Contain };
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();
         let win_hovered = window.is_window_hovered();
-        if !win_hovered && self.window_hovered {
-            self.hide_timer = None;
-            self.overlay = false;
-            self.plugin_hover.clear();
+        if !win_hovered {
+            if self.window_hovered {
+                self.hide_timer = None;
+                self.overlay = false;
+                self.plugin_hover.clear();
+            }
+            self.bottom_left_hovered = false;
         }
         self.window_hovered = win_hovered;
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
@@ -1558,7 +1579,7 @@ impl Render for FocusView {
                     .is_some_and(|c| c.available_ms as f32 >= MIN_REWIND_SECS * 1000.0));
         let overlay_t = if growing {
             0.
-        } else if rewind_bar_hovered || rewind_paused {
+        } else if self.bottom_left_hovered || rewind_bar_hovered || rewind_paused {
             1.
         } else {
             t
@@ -1572,14 +1593,25 @@ impl Render for FocusView {
                 });
             }
         }
-        // Keep top pills clear of `VoicePane`'s floating top header (56 px tall) and keep the
-        // bottom-right zoom minimap clear of `VoicePane`'s floating bottom utility dock (80 px).
+        let my_freq = model.live.voice.session.read(cx).frequency;
+        let has_other_tiles = !in_call
+            && (model
+                .live
+                .voice
+                .participants
+                .read(cx)
+                .list()
+                .iter()
+                .any(|p| p.uid == me || p.state.frequency == my_freq)
+                || model.live.voice.streams.read(cx).session(connected.as_ref(), false).len() > 1);
+        let showing_tiles = model.layout.read(cx).prefs().voice_focus_tiles;
+        // In windowed mode `VoicePane` already reserves the top header (56 px) and bottom dock
+        // (82 px) outside `FocusView`; in fullscreen the overlays float over the video (except
+        // when the bottom strip is shown, which already sits above the bottom dock).
         let (top_inset, bottom_inset) = if fullscreen {
-            (60., 80.)
+            (60., if has_other_tiles && showing_tiles { 12. } else { 80. })
         } else {
-            let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1);
-            let vertical_margin = 16. + ((self.stage_size.1 - card_h) / 2.).max(0.);
-            ((54. - vertical_margin).max(12.), (80. - vertical_margin).max(14.))
+            (12., 12.)
         };
         let drag_entity = cx.entity().downgrade();
         let ann_drag_guard = self.annotations.drag_guard(
@@ -1997,15 +2029,70 @@ impl Render for FocusView {
                         .children(quality_capsule),
                 )
             })
+            // Bottom left: stream owner's username pill + toggle button for the smaller bottom
+            // tiles strip (shown in community voice; follows hover overlay over video).
+            .when(!in_call && !growing, |this| {
+                let owner_name = user_name(uid, &info.owner_name, cx);
+                let shown_owner = display_name(connected.as_ref().map(|k| k.0), uid, &owner_name, cx);
+                this.child(
+                    div()
+                        .id("focus-bottom-left")
+                        .absolute()
+                        .left_3()
+                        .bottom(px(bottom_inset))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .opacity(overlay_t)
+                        .when(overlay_t == 0., |d| d.invisible())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            let hovered = *hovered && window.is_window_hovered();
+                            if this.bottom_left_hovered != hovered {
+                                this.bottom_left_hovered = hovered;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .h(px(28.))
+                                .max_w(px(260.))
+                                .items_center()
+                                .gap_1p5()
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .border_color(scrim::hud_border())
+                                .bg(scrim::hud_bg())
+                                .pl(px(6.))
+                                .pr_2p5()
+                                .child(UserAvatar::new(uid, owner_name, 16.))
+                                .child(
+                                    div().min_w_0().child(
+                                        Label::new(shown_owner)
+                                            .font(FontRole::Channel)
+                                            .size(theme.scaled.text_meta)
+                                            .weight(600.)
+                                            .color(theme.color_text_bright)
+                                            .truncate(),
+                                    ),
+                                ),
+                        )
+                        .when(has_other_tiles, |this| {
+                            this.child(crate::tiles::focus_strip_toggle_button(showing_tiles, true, cx))
+                        }),
+                )
+            })
             // Bottom: Live Stream Rewind scrubber bar (shown only on clippable watched streams
             // with server DVR enabled; auto-hides with the hover overlay unless paused/dragging).
             .when(show_rewind_bar, |this| {
+                let rewind_bottom = if !in_call { bottom_inset + 38. } else { bottom_inset };
                 this.child(
                     div()
                         .absolute()
                         .left_4()
                         .right_4()
-                        .bottom(px(bottom_inset))
+                        .bottom(px(rewind_bottom))
                         .flex()
                         .justify_center()
                         .opacity(overlay_t)
@@ -2047,7 +2134,7 @@ impl Render for FocusView {
         let root = if fullscreen {
             stage
         } else {
-            div().size_full().px_4().py_4().child(stage)
+            div().size_full().px_4().py_2().child(stage)
         };
         root.id("focus-backdrop")
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

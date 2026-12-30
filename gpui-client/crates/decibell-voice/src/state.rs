@@ -53,6 +53,9 @@ pub struct VoiceUi {
     /// Mini player dismissed via `×`: stays hidden (and unloaded while away from voice/call) until
     /// returning to the stream view and leaving again.
     pub mini_dismissed: bool,
+    /// Non-stream participant tile currently focused in the community voice view (mutually
+    /// exclusive with `watching.focused`).
+    pub focused_person: Option<Uid>,
 }
 
 impl Default for VoiceUi {
@@ -70,6 +73,7 @@ impl Default for VoiceUi {
             advanced_on_open: None,
             mini_tracked_stream: None,
             mini_dismissed: false,
+            focused_person: None,
         }
     }
 }
@@ -146,10 +150,19 @@ impl VoiceUi {
             self.popover = None;
         }
         let reset_mini = self.mini_dismissed || self.mini_tracked_stream.is_some();
+        let reset_person = self.focused_person.take().is_some();
         self.mini_dismissed = false;
         self.mini_tracked_stream = None;
-        if session_popover || self.go_live || reset_mini {
+        if session_popover || self.go_live || reset_mini || reset_person {
             self.go_live = false;
+            cx.notify();
+        }
+    }
+
+    /// Focus (or unfocus with `None`) a normal participant tile in the community voice view.
+    pub fn set_focused_person(&mut self, uid: Option<Uid>, cx: &mut Context<Self>) {
+        if self.focused_person != uid {
+            self.focused_person = uid;
             cx.notify();
         }
     }
@@ -285,6 +298,16 @@ pub fn open_stream_menu(owner: Uid, anchor: Point<Pixels>, cx: &mut App) {
     VoiceUi::global(cx).update(cx, |u, cx| u.open_stream_menu(owner, anchor, cx));
 }
 
+/// Focus a normal participant tile in the community voice view (clearing any focused stream
+/// without stopping active stream watches so watched streams stay at the front of the bottom strip).
+pub fn focus_person_tile(uid: Uid, cx: &mut App) {
+    if let Some(model) = cx.try_global::<Model>().cloned() {
+        model.live.voice.annotations.update(cx, |a, cx| a.set_active(false, cx));
+        model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
+    }
+    VoiceUi::global(cx).update(cx, |u, cx| u.set_focused_person(Some(uid), cx));
+}
+
 /// The user panel's voice controls (registered with the shell in [`crate::init`]).
 pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
     let ui = VoiceUi::global(cx);
@@ -367,8 +390,12 @@ mod tests {
 
         ui.update(cx, |u, cx| u.open_stream_menu(3, point(px(100.), px(200.)), cx));
         ui.read_with(cx, |u, _| assert!(matches!(u.popover, Some(PanelPopover::StreamMenu { owner: 3, .. }))));
+        ui.update(cx, |u, cx| u.set_focused_person(Some(7), cx));
         ui.update(cx, |u, cx| u.session_ended(cx));
-        ui.read_with(cx, |u, _| assert!(u.popover.is_none(), "StreamMenu outlived the session"));
+        ui.read_with(cx, |u, _| {
+            assert!(u.popover.is_none(), "StreamMenu outlived the session");
+            assert!(u.focused_person.is_none(), "focused_person outlived the session");
+        });
     }
 
     #[gpui::test]
