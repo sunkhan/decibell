@@ -89,6 +89,10 @@ fn payload(id: i64) -> ChannelMessagePayload {
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
+        reactions: vec![],
     }
 }
 

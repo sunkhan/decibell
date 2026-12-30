@@ -10,6 +10,7 @@ use decibell_model::chat::search::{
     Day, Page, SearchFilter, SearchQuery, SearchSort, fold, parse_day, search_fragments, search_words, to_search_args,
 };
 use decibell_model::ServerId;
+use decibell_model::stores::community::ChannelKind;
 use decibell_search::calendar;
 use decibell_search::highlight::Highlighter;
 use decibell_search::tokens::{ChannelRef, MemberRef, Op, TokenContext, chip_tokens, has_kind_for, has_name, resolve_token, trailing_token};
@@ -34,7 +35,7 @@ fn day(s: &str) -> Day {
 /// The page's `CTX` (`search-grammar.tsx`).
 fn ctx() -> TokenContext {
     let m = |uid, name: &str, nickname: &str| MemberRef { uid, name: name.into(), nickname: nickname.into() };
-    let c = |id: &str, encrypted| ChannelRef { id: id.into(), name: id.into(), encrypted };
+    let c = |id: &str, encrypted| ChannelRef { id: id.into(), name: id.into(), encrypted, kind: ChannelKind::Text };
     TokenContext {
         members: vec![m(1, "alice", ""), m(2, "bob", "Bobby"), m(3, "Dana", ""), m(4, "İlkay", ""), m(5, "ışık", "Işık")],
         roles: vec![],
