@@ -551,6 +551,7 @@ pub struct FocusedPersonView {
     has_other_tiles: bool,
     stage_size: (f32, f32),
     measured: Rc<Cell<(f32, f32)>>,
+    synced_stage_size: Option<Rc<Cell<Option<(f32, f32)>>>>,
     nickname: NicknameWatch,
     _layout_sub: Subscription,
     _watch: Watch,
@@ -578,10 +579,16 @@ impl FocusedPersonView {
             has_other_tiles,
             stage_size: (0., 0.),
             measured: Rc::new(Cell::new((0., 0.))),
+            synced_stage_size: None,
             nickname,
             _layout_sub: layout_sub,
             _watch: watch,
         }
+    }
+
+    pub fn with_synced_stage_size(mut self, cell: Rc<Cell<Option<(f32, f32)>>>) -> Self {
+        self.synced_stage_size = Some(cell);
+        self
     }
 
     pub fn set(&mut self, data: PersonData, has_other_tiles: bool, cx: &mut Context<Self>) {
@@ -635,9 +642,16 @@ impl Render for FocusedPersonView {
         } else {
             None
         };
-        let fitted = crate::focus::fit_card(self.stage_size, (16, 9), 1.);
-        let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1.max(240.));
-        let avatar = ((card_h * 0.24 / 8.).round() * 8.).clamp(48., 112.);
+        let effective_stage_size = self
+            .synced_stage_size
+            .as_ref()
+            .and_then(|c| c.get())
+            .map(|(w, h)| ((w - 32.).floor().max(0.), (h - 16.).floor().max(0.)))
+            .filter(|&(w, h)| w > 0. && h > 0.)
+            .unwrap_or(self.stage_size);
+        let fitted = crate::focus::fit_card(effective_stage_size, (16, 9), 1.);
+        let card_h = fitted.map(|(_, h)| h).unwrap_or(effective_stage_size.1.max(240.));
+        let avatar = (card_h * 0.24).clamp(48., 112.).round();
         let avatar_radius = theme.avatar_radius(px(avatar));
         let meta = theme.scaled.text_meta;
 

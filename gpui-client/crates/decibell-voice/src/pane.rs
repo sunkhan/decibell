@@ -59,6 +59,10 @@ const PAD_BOTTOM: f32 = 12.;
 const HEADER_SAFE_TOP: f32 = 56.;
 /// Reserved vertical zone for the bottom buttons island (`16 px` bottom margin + `54 px` dock + `12 px` gap).
 const DOCK_SAFE_BOTTOM: f32 = 82.;
+/// Vertical gap between the focused tile area and the bottom mini-tiles strip.
+const STRIP_TOP_GAP: f32 = 10.;
+/// Smooth slide + resize curve when hiding or showing the focused bottom mini-tiles strip.
+const STRIP_TRANSITION: Transition = Transition::new(260, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 
 /// Slide + fade curve for the floating top header and bottom control dock on hover.
 const CHROME_TRANSITION: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
@@ -133,6 +137,18 @@ pub struct VoicePane {
     /// Last laid-out window bounds of the stage `body` area (seeded into newly mounted `FocusView`
     /// instances so tile-focus zoom starts immediately with zero flash).
     body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Last laid-out outer size of the focused `[main + strip]` container (stationary during strip
+    /// hide/show animations, used to compute exact same-frame `focused_main_size`).
+    focused_outer_size: Rc<Cell<(f32, f32)>>,
+    /// Shared same-frame size of the focused main area pushed before child render so `FocusView`
+    /// and `FocusedPersonView` resize in zero-lag lockstep with the strip animation.
+    focused_main_size: Rc<Cell<Option<(f32, f32)>>>,
+    /// Last `focused_main_size` pushed during `render`, used to bypass `.cached(...)` on frames
+    /// where the focused main area resized so the child view re-renders on the exact same frame.
+    last_pushed_main_size: Option<(f32, f32)>,
+    /// True while the bottom mini-tiles strip is animating out after being hidden, so strip tiles
+    /// stay visible during the 260 ms slide/fade-out and are dropped once `strip_t == 0`.
+    strip_closing: bool,
     size: (f32, f32),
     shown: Shown,
     people: People,
@@ -253,6 +269,10 @@ impl VoicePane {
             dock_align_left: false,
             dock_align_seeded: false,
             body_bounds: Rc::new(Cell::new(None)),
+            focused_outer_size: Rc::new(Cell::new((0., 0.))),
+            focused_main_size: Rc::new(Cell::new(None)),
+            last_pushed_main_size: None,
+            strip_closing: false,
             size: (0., 0.),
             shown: Shown {
                 stage: layout::stage(0, 0, 0., 0.),
@@ -535,7 +555,7 @@ impl VoicePane {
 
         // Focused-view bottom strip (ordered: watched streams, streams, speaking users when
         // overflowing, the rest) and focused normal participant card.
-        let (strip, has_other_tiles) = match focused {
+        let strip = match focused {
             Some(target) => {
                 let participant_order: Vec<Uid> = participants.iter().map(|p| p.uid).collect();
                 let strip_count = order.iter().filter(|&&u| target != FocusTarget::Stream(u)).count()
@@ -551,20 +571,26 @@ impl VoicePane {
                 } else {
                     HashSet::new()
                 };
-                let ordered = layout::order_focus_strip(
+                layout::order_focus_strip(
                     target,
                     &order,
                     &keep,
                     &participant_order,
                     &speaking_set,
                     prioritize_speakers,
-                );
-                let has_other = !ordered.is_empty();
-                let visible_strip = if show_strip { ordered } else { Vec::new() };
-                (visible_strip, has_other)
+                )
             }
-            None => (Vec::new(), false),
+            None => Vec::new(),
         };
+        let has_other_tiles = !strip.is_empty();
+        // Keep strip tiles mounted for the 260 ms close animation when the user toggles the strip
+        // off while focused; `finish_strip_close` drops them as soon as `strip_t` reaches 0.
+        if focused.is_none() || !has_other_tiles || show_strip || cx.reduce_motion() {
+            self.strip_closing = false;
+        } else if self.shown.focused.is_some() && self.shown.show_strip && !show_strip {
+            self.strip_closing = true;
+        }
+        let mount_strip_tiles = focused.is_some() && has_other_tiles && (show_strip || self.strip_closing);
         let settings = model.settings.read(cx).get().clone();
         let make_person_data = |uid: Uid, width: f32| -> PersonData {
             let p = participants.iter().find(|p| p.uid == uid);
@@ -589,12 +615,17 @@ impl VoicePane {
             let data = make_person_data(uid, tile_w);
             match &self.focused_person_view {
                 Some(view) => view.update(cx, |v, cx| v.set(data, has_other_tiles, cx)),
-                None => self.focused_person_view = Some(cx.new(|cx| FocusedPersonView::new(data, has_other_tiles, cx))),
+                None => {
+                    let synced = self.focused_main_size.clone();
+                    self.focused_person_view = Some(cx.new(|cx| {
+                        FocusedPersonView::new(data, has_other_tiles, cx).with_synced_stage_size(synced)
+                    }));
+                }
             }
         } else {
             self.focused_person_view = None;
         }
-        if focused.is_some() && !strip.is_empty() {
+        if mount_strip_tiles {
             let mut keep_strip_streams = HashSet::new();
             let mut keep_strip_people = HashSet::new();
             for item in &strip {
@@ -643,7 +674,11 @@ impl VoicePane {
         }
         // The focused view lives while any stream is watched (its volume and stats toggle are
         // kept across focus changes, as the renderer kept the hidden panel mounted).
-        let strip_reserve = if !strip.is_empty() { layout::tile_height(layout::STRIP_TILE_W) + 10. } else { 0. };
+        let strip_reserve = if show_strip && has_other_tiles {
+            layout::tile_height(layout::STRIP_TILE_W) + STRIP_TOP_GAP
+        } else {
+            0.
+        };
         let seed_bounds = self.body_bounds.get().map(|mut b| {
             b.size.height = (b.size.height - px(strip_reserve)).max(px(0.));
             b
@@ -652,8 +687,9 @@ impl VoicePane {
             self.focus = None;
         } else if self.focus.is_none() {
             let fs = watching.fullscreen;
+            let synced = self.focused_main_size.clone();
             self.focus = Some(cx.new(|cx| {
-                let mut view = FocusView::new(cx);
+                let mut view = FocusView::new(cx).with_synced_stage_size(synced);
                 if let Some(bounds) = seed_bounds {
                     view.seed_stage_bounds(bounds, fs);
                 }
@@ -692,6 +728,17 @@ impl VoicePane {
         };
         let prev_focused = self.shown.focused;
         let prev_fullscreen = self.shown.fullscreen;
+        let prev_fs_stream = prev_fullscreen && matches!(prev_focused, Some(FocusTarget::Stream(_)));
+        let next_fs_stream = shown.fullscreen && matches!(shown.focused, Some(FocusTarget::Stream(_)));
+        if shown.focused.is_none()
+            || prev_focused.is_none()
+            || prev_fullscreen != shown.fullscreen
+            || prev_fs_stream != next_fs_stream
+        {
+            self.focused_outer_size.set((0., 0.));
+            self.focused_main_size.set(None);
+            self.last_pushed_main_size = None;
+        }
         if shown.focused.is_some() {
             self.unfocus = None;
         } else if let Some(FocusTarget::Stream(prev_uid)) = prev_focused
@@ -842,6 +889,17 @@ impl VoicePane {
         if self.size != size {
             self.size = size;
             self.relayout(cx);
+        }
+    }
+
+    /// Drops hidden bottom-strip tile entities (and any watched-stream decoders they held) once
+    /// the 260 ms hide animation has finished sliding out.
+    fn finish_strip_close(&mut self, cx: &mut Context<Self>) {
+        if self.strip_closing && !self.shown.show_strip {
+            self.strip_closing = false;
+            self.strip_streams.clear();
+            self.strip_people.clear();
+            cx.notify();
         }
     }
 }
@@ -1063,9 +1121,43 @@ impl Render for VoicePane {
             .unwrap_or_else(|| self.pane_width.get());
         let pane_bg = if s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_))) { black(1.) } else { bg };
 
-        let strip_el: Option<AnyElement> = (s.focused.is_some() && s.show_strip && !s.strip.is_empty()).then(|| {
-            let strip_w = layout::STRIP_TILE_W;
-            let strip_h = layout::tile_height(strip_w);
+        let strip_want = s.focused.is_some() && s.show_strip && !s.strip.is_empty();
+        // Keep the transition seeded to `show_strip` while in the grid so entering focused view
+        // lands immediately at its resting strip state without fighting the tile-focus zoom.
+        let strip_flag = if s.focused.is_some() { strip_want } else { s.show_strip };
+        let strip_t = motion::transition_flag(window, cx, "voice-focus-strip", strip_flag, STRIP_TRANSITION);
+        let strip_w = layout::STRIP_TILE_W;
+        let strip_h = layout::tile_height(strip_w);
+        let fs_stream_strip = s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_)));
+        let strip_frame = if s.focused.is_some() && !s.strip.is_empty() {
+            strip_animation_frame(strip_h, strip_t, fs_stream_strip, chrome_t)
+        } else {
+            StripAnimFrame::hidden()
+        };
+        let strip_slot_h = strip_frame.slot_h;
+        if s.focused.is_some() && !strip_want && strip_t <= 0.001 && self.strip_closing {
+            let this_close = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = this_close.update(cx, |this, cx| this.finish_strip_close(cx));
+            });
+        }
+        // Push the exact same-frame main area size to `FocusView` / `FocusedPersonView` so the
+        // focused card resizes in zero-lag lockstep with the sliding bottom strip.
+        let (outer_w, outer_h) = self.focused_outer_size.get();
+        let next_main_size = if s.focused.is_some() && outer_w > 0. && outer_h > 0. {
+            Some((outer_w, (outer_h - strip_slot_h).max(0.)))
+        } else {
+            None
+        };
+        let main_size_changed = next_main_size != self.last_pushed_main_size;
+        self.last_pushed_main_size = next_main_size;
+        self.focused_main_size.set(next_main_size);
+        let sync_focused_child = strip_frame.animating() || main_size_changed;
+
+        let strip_el: Option<AnyElement> = strip_frame.visible().then(|| {
+            let settled = strip_frame.settled;
+            let strip_opacity = strip_frame.opacity;
+            let slide_y = strip_frame.slide_y;
             let mut items: Vec<AnyElement> = Vec::with_capacity(s.strip.len());
             for item in &s.strip {
                 match *item {
@@ -1112,44 +1204,77 @@ impl Render for VoicePane {
                     .children(items)
                     .into_any_element()
             };
-            let fs_stream_strip = s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_)));
             div()
                 .flex_none()
                 .w_full()
-                .pt(px(10.))
-                .when(fs_stream_strip, |this| this.pb(px(16. + 66. * chrome_t)))
-                .child(row)
+                .h(px(strip_slot_h))
+                .when(!settled, |this| this.overflow_hidden())
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(STRIP_TOP_GAP + slide_y))
+                        .when(!settled, |this| this.opacity(strip_opacity))
+                        .child(row),
+                )
                 .into_any_element()
         });
 
+        let focused_outer_cell = self.focused_outer_size.clone();
+        let this_for_outer = cx.entity().downgrade();
+        let focused_outer_probe = canvas(
+            move |bounds, window, cx| {
+                let sz = (
+                    f32::from(bounds.size.width).floor().max(0.),
+                    f32::from(bounds.size.height).floor().max(0.),
+                );
+                let prev = focused_outer_cell.get();
+                if (prev.0 - sz.0).abs() >= 1. || (prev.1 - sz.1).abs() >= 1. {
+                    focused_outer_cell.set(sz);
+                    let this = this_for_outer.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
         let fullscreen_stream = s.fullscreen && matches!(s.focused, Some(FocusTarget::Stream(_)));
         let inner_body: AnyElement = match (s.focused, &self.focus, &self.focused_person_view) {
-            (Some(FocusTarget::Stream(_)), Some(focus), _) => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .child(focus.clone().cached(StyleRefinement::default().size_full())),
-                )
-                .children(strip_el)
-                .into_any_element(),
-            (Some(FocusTarget::Person(_)), _, Some(person_view)) => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .child(person_view.clone().cached(StyleRefinement::default().size_full())),
-                )
-                .children(strip_el)
-                .into_any_element(),
+            (Some(FocusTarget::Stream(_)), Some(focus), _) => {
+                let main_child: AnyElement = if sync_focused_child {
+                    div().flex().size_full().child(focus.clone()).into_any_element()
+                } else {
+                    focus.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+                };
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(focused_outer_probe)
+                    .child(div().flex().flex_1().min_h_0().child(main_child))
+                    .children(strip_el)
+                    .into_any_element()
+            }
+            (Some(FocusTarget::Person(_)), _, Some(person_view)) => {
+                let main_child: AnyElement = if sync_focused_child {
+                    div().flex().size_full().child(person_view.clone()).into_any_element()
+                } else {
+                    person_view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+                };
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(focused_outer_probe)
+                    .child(div().flex().flex_1().min_h_0().child(main_child))
+                    .children(strip_el)
+                    .into_any_element()
+            }
             _ => div()
                 .relative()
                 .size_full()
@@ -1580,6 +1705,45 @@ impl VoicePane {
     }
 }
 
+/// Per-frame geometry and opacity for the focused bottom mini-tiles strip animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StripAnimFrame {
+    slot_h: f32,
+    slide_y: f32,
+    opacity: f32,
+    settled: bool,
+    visible: bool,
+}
+
+impl StripAnimFrame {
+    const fn hidden() -> Self {
+        Self { slot_h: 0., slide_y: 14., opacity: 0., settled: true, visible: false }
+    }
+
+    const fn visible(self) -> bool {
+        self.visible
+    }
+
+    const fn animating(self) -> bool {
+        self.visible && !self.settled
+    }
+}
+
+/// Computes the focused bottom strip's slot height, gentle slide offset, and fade opacity for a
+/// normalized transition progress `t ∈ [0, 1]`.
+fn strip_animation_frame(strip_h: f32, t: f32, fullscreen_stream: bool, chrome_t: f32) -> StripAnimFrame {
+    let t = t.clamp(0., 1.);
+    if t <= 0.001 {
+        return StripAnimFrame::hidden();
+    }
+    let settled = t >= 0.999;
+    let strip_pb = if fullscreen_stream { (16. + 66. * chrome_t.clamp(0., 1.)) * t } else { 0. };
+    let slot_h = ((strip_h + STRIP_TOP_GAP) * t + strip_pb).round();
+    let slide_y = if settled { 0. } else { 14. * (1. - t) };
+    let opacity = if settled { 1. } else { ((t - 0.12) / 0.88).clamp(0., 1.) };
+    StripAnimFrame { slot_h, slide_y, opacity, settled, visible: true }
+}
+
 /// Whether a floating chrome element (`#voice-header-overlay`, `#voice-dock`, `#focus-utility-dock`)
 /// should accept hover.
 ///
@@ -1975,5 +2139,45 @@ mod dock_bar_tests {
         assert!(!accept_chrome_hover(true, false, true, true));
         assert!(!accept_chrome_hover(true, true, true, false));
         assert!(accept_chrome_hover(true, true, true, true));
+    }
+
+    #[test]
+    fn strip_animation_frame_interpolates_slot_slide_and_opacity_cleanly() {
+        let strip_h = layout::tile_height(layout::STRIP_TILE_W);
+        // Fully hidden: 0 height, not visible, not animating.
+        let hidden = strip_animation_frame(strip_h, 0., false, 1.);
+        assert_eq!(hidden.slot_h, 0.);
+        assert!(!hidden.visible());
+        assert!(!hidden.animating());
+
+        // Early reveal (t = 0.10): slot starts opening, content stays transparent until past 0.12.
+        let early = strip_animation_frame(strip_h, 0.10, false, 1.);
+        assert!(early.visible());
+        assert!(early.animating());
+        assert_eq!(early.opacity, 0.);
+        assert!(early.slot_h > 0. && early.slot_h < strip_h + STRIP_TOP_GAP);
+        assert!(early.slide_y > 10. && early.slide_y < 14.);
+
+        // Mid-transition (t = 0.5): monotonic halfway slot height, partial opacity & slide.
+        let mid = strip_animation_frame(strip_h, 0.5, false, 1.);
+        assert!(mid.animating());
+        assert_eq!(mid.slot_h, ((strip_h + STRIP_TOP_GAP) * 0.5).round());
+        assert!((mid.slide_y - 7.).abs() < 0.01);
+        assert!(mid.opacity > 0.4 && mid.opacity < 0.5);
+
+        // Fully settled open (windowed): exact resting height, 0 slide, full opacity, not animating.
+        let open = strip_animation_frame(strip_h, 1., false, 1.);
+        assert!(open.visible());
+        assert!(!open.animating());
+        assert_eq!(open.slot_h, (strip_h + STRIP_TOP_GAP).round());
+        assert_eq!(open.slide_y, 0.);
+        assert_eq!(open.opacity, 1.);
+
+        // Fullscreen focused stream: reserves bottom clearance matching chrome visibility (16..82 px).
+        let fs_chrome_hidden = strip_animation_frame(strip_h, 1., true, 0.);
+        let fs_chrome_shown = strip_animation_frame(strip_h, 1., true, 1.);
+        assert_eq!(fs_chrome_hidden.slot_h, (strip_h + STRIP_TOP_GAP + 16.).round());
+        assert_eq!(fs_chrome_shown.slot_h, (strip_h + STRIP_TOP_GAP + 82.).round());
+        assert_eq!(strip_animation_frame(strip_h, 0., true, 1.).slot_h, 0.);
     }
 }

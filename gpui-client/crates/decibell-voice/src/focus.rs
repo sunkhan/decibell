@@ -93,6 +93,9 @@ pub struct FocusView {
     /// The available non-fullscreen stage area (inside padding), as last laid out.
     stage_size: (f32, f32),
     measured: Rc<Cell<(f32, f32)>>,
+    /// Optional same-frame main-area outer size pushed by `VoicePane` before child render so the
+    /// focused video resizes in zero-lag lockstep with the bottom mini-tiles strip animation.
+    synced_stage_size: Option<Rc<Cell<Option<(f32, f32)>>>>,
     /// Window-space origin of the inner non-fullscreen stage box, so tile-focus grow renders
     /// in-tree beneath `VoicePane`'s floating header and bottom control dock.
     stage_origin: Rc<Cell<Option<gpui::Point<gpui::Pixels>>>>,
@@ -207,6 +210,7 @@ impl FocusView {
             nickname: NicknameWatch::default(),
             stage_size: (0., 0.),
             measured: Rc::new(Cell::new((0., 0.))),
+            synced_stage_size: None,
             stage_origin: Rc::new(Cell::new(None)),
             grow: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -256,6 +260,13 @@ impl FocusView {
             self.measured.set((w, h));
             self.stage_size = (w, h);
         }
+    }
+
+    /// Share `VoicePane`'s live main-area size so `FocusView` resizes on the exact same frame as
+    /// the bottom mini-tiles strip animation (zero 1-frame lag).
+    pub fn with_synced_stage_size(mut self, cell: Rc<Cell<Option<(f32, f32)>>>) -> Self {
+        self.synced_stage_size = Some(cell);
+        self
     }
 
     fn focused(&self) -> Option<Uid> {
@@ -1328,7 +1339,17 @@ impl Render for FocusView {
         }
         let stats = viewer.stream().stats();
         let picture_size = stream_dimensions(state.picture, (stats.width, stats.height), &info);
-        let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
+        let effective_stage_size = self
+            .synced_stage_size
+            .as_ref()
+            .and_then(|c| c.get())
+            .map(|(w, h)| {
+                let (pad_x, pad_y) = if fullscreen { (0., 0.) } else { (16., 8.) };
+                ((w - 2. * pad_x).floor().max(0.), (h - 2. * pad_y).floor().max(0.))
+            })
+            .filter(|&(w, h)| w > 0. && h > 0.)
+            .unwrap_or(self.stage_size);
+        let fitted = (!fullscreen).then(|| fit_card(effective_stage_size, picture_size, 1.)).flatten();
         let video_fit = if !fullscreen && fitted.is_some() && has_picture { Fit::Cover } else { Fit::Contain };
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();
         let win_hovered = window.is_window_hovered();
@@ -1543,7 +1564,7 @@ impl Render for FocusView {
         } else if f32::from(bounds_now.size.width) > 1. && f32::from(bounds_now.size.height) > 1. {
             (f32::from(bounds_now.size.width), f32::from(bounds_now.size.height))
         } else {
-            self.stage_size
+            effective_stage_size
         };
         let zoom_frame = self.zoom.sample(viewport, picture_size, window);
         let zoomed = self.zoom.is_zoomed();
