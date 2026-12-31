@@ -249,10 +249,12 @@ pub struct VoiceModArgs {
     pub username: Option<String>,
     /// The target's account uid (users by uid).
     pub uid: i64,
-    /// "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen" | "move" | "disconnect"
+    /// "server_mute" | "server_unmute" | "server_deafen" | "server_undeafen" | "move" | "disconnect" | "set_frequency"
     pub action: String,
     /// "move" only.
     pub channel_id: Option<String>,
+    /// "set_frequency" only (0..=9).
+    pub frequency: Option<u32>,
 }
 
 pub async fn voice_mod(args: VoiceModArgs) -> Result<(), CoreError> {
@@ -264,6 +266,7 @@ pub async fn voice_mod(args: VoiceModArgs) -> Result<(), CoreError> {
             "server_undeafen" => voice_mod_request::Action::ServerUndeafen,
             "move" => voice_mod_request::Action::Move,
             "disconnect" => voice_mod_request::Action::Disconnect,
+            "set_frequency" => voice_mod_request::Action::SetFrequency,
             other => {
                 return Err(CoreError::invalid(format!(
                     "Unknown voice_mod action '{}'",
@@ -279,6 +282,7 @@ pub async fn voice_mod(args: VoiceModArgs) -> Result<(), CoreError> {
                 action: action as i32,
                 channel_id: args.channel_id.unwrap_or_default(),
                 uid: args.uid,
+                frequency: args.frequency.unwrap_or(0),
             }),
         )
         .await

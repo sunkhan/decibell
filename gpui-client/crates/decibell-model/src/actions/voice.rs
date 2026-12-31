@@ -807,13 +807,27 @@ pub fn leave_voice_or_call(cx: &mut App) {
 /// | "server_undeafen" | "move" | "disconnect".
 pub fn voice_mod(server: ServerId, uid: Uid, action: &'static str, to_channel: Option<ChannelId>, cx: &mut App) {
     // The user menu's wording (`UserContextMenu.tsx`).
-    voice_mod_or_toast(server, uid, action, to_channel, "Voice moderation failed", cx);
+    voice_mod_or_toast(server, uid, action, to_channel, None, "Voice moderation failed", cx);
 }
 
 /// A member dragged onto another voice channel (`memberDrag.ts`): the "move" of [`voice_mod`],
 /// with the drag's own failure toast.
 pub fn drag_move_member(server: ServerId, uid: Uid, to_channel: ChannelId, cx: &mut App) {
-    voice_mod_or_toast(server, uid, "move", Some(to_channel), "Couldn't move member", cx);
+    voice_mod_or_toast(server, uid, "move", Some(to_channel), None, "Couldn't move member", cx);
+}
+
+/// Change another voice member's active subchannel frequency (`0..=9`). Requires `MOVE_MEMBERS`
+/// in their current voice channel; ignores role hierarchy.
+pub fn set_member_voice_frequency(server: ServerId, uid: Uid, frequency: u8, cx: &mut App) {
+    voice_mod_or_toast(
+        server,
+        uid,
+        "set_frequency",
+        None,
+        Some(frequency.min(9) as u32),
+        "Couldn't change frequency",
+        cx,
+    );
 }
 
 fn voice_mod_or_toast(
@@ -821,6 +835,7 @@ fn voice_mod_or_toast(
     uid: Uid,
     action: &'static str,
     to_channel: Option<ChannelId>,
+    frequency: Option<u32>,
     failure: &'static str,
     cx: &mut App,
 ) {
@@ -833,6 +848,7 @@ fn voice_mod_or_toast(
             uid,
             action: action.to_string(),
             channel_id: to_channel.map(|c| c.to_string()),
+            frequency,
         }),
     );
 }

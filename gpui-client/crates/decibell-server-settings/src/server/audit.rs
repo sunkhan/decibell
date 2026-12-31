@@ -383,6 +383,13 @@ pub fn describe(e: &AuditEntryPayload, look: &Lookup) -> Described {
             } else if verb == "voice_disconnect" {
                 icon = IconName::SettingsLogout;
                 b.t("disconnected ").run(look.member(&e.target, e.target_uid)).t(" from ").run(where_);
+            } else if let Some(freq) = verb.strip_prefix("voice_frequency ") {
+                icon = IconName::SettingsMove;
+                tone = Tone::Neutral;
+                b.t("changed ")
+                    .run(look.member(&e.target, e.target_uid))
+                    .t(&format!("\u{2019}s frequency to {freq} in "))
+                    .run(where_);
             } else {
                 let undo = verb.contains("un");
                 let deafen = verb.contains("deafen");

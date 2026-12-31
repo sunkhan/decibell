@@ -350,7 +350,9 @@ impl VoiceSession {
     }
 
     /// Reconcile our local frequency with the server's authoritative `VoiceUserState`.
-    pub(crate) fn sync_server_frequency(&mut self, server_freq: u8, now: std::time::Instant, cx: &mut Context<Self>) {
+    /// Returns `true` when an external/server change updated our active frequency (not our own
+    /// in-flight optimistic switch).
+    pub(crate) fn sync_server_frequency(&mut self, server_freq: u8, now: std::time::Instant, cx: &mut Context<Self>) -> bool {
         let server_freq = server_freq.min(9);
         if let Some((want, until)) = self.pending_frequency {
             if server_freq == want || now >= until {
@@ -358,14 +360,17 @@ impl VoiceSession {
                 if self.frequency != server_freq {
                     self.frequency = server_freq;
                     cx.notify();
+                    return true;
                 }
             }
-            return;
+            return false;
         }
         if self.frequency != server_freq {
             self.frequency = server_freq;
             cx.notify();
+            return true;
         }
+        false
     }
 
     /// Make `key` the connected channel (a join, a switch, a moderator's move). A real

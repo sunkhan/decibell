@@ -48,9 +48,13 @@ pub fn voice_presence_updated(model: &Model, p: &VoicePresenceUpdatedPayload, cx
         && let Some(my_state) = p.user_states.iter().find(|s| s.uid == me)
     {
         let now = cx.background_executor().now();
-        voice.session.update(cx, |s, cx| {
-            s.sync_server_frequency(my_state.voice_frequency, now, cx);
+        let settled = voice.session.read(cx).prev_participants.is_some();
+        let externally_changed = voice.session.update(cx, |s, cx| {
+            s.sync_server_frequency(my_state.voice_frequency, now, cx)
         });
+        if settled && externally_changed {
+            play(model, Sound::FrequencySwitch, cx);
+        }
     }
     let current: HashSet<Uid> = shown.roster.iter().copied().collect();
     if let Some(prev) = voice.session.read(cx).prev_participants.clone() {

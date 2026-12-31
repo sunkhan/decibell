@@ -764,6 +764,7 @@ public:
     size_t apply_server_voice_flags(int64_t uid, bool muted, bool deafened);
     size_t move_to_voice_channel(int64_t uid, const std::string& channel_id,
                                  int64_t actor_uid, const std::string& actor);
+    size_t set_voice_frequency_for(int64_t uid, uint8_t freq);
     size_t disconnect_from_voice(int64_t uid, int64_t actor_uid, const std::string& actor);
     // First voice channel any of the user's sessions is in ("" = none).
     std::string voice_channel_of(int64_t uid);
@@ -4993,6 +4994,7 @@ private:
                     action = chatproj::Action::DeafenMember; break;
                 case chatproj::VoiceModRequest::MOVE:
                 case chatproj::VoiceModRequest::DISCONNECT:
+                case chatproj::VoiceModRequest::SET_FREQUENCY:
                     action = chatproj::Action::MoveMember; break;
                 default:
                     fail("Unknown action.");
@@ -5053,6 +5055,21 @@ private:
                         return;
                     }
                     verb = "voice_disconnect";
+                    break;
+                }
+                case chatproj::VoiceModRequest::SET_FREQUENCY: {
+                    const uint32_t raw_freq = req.frequency();
+                    if (raw_freq > Session::kMaxVoiceFrequency) {
+                        fail("Invalid frequency.");
+                        return;
+                    }
+                    if (where.empty()) { fail("Member is not in voice."); return; }
+                    const uint8_t next = static_cast<uint8_t>(raw_freq);
+                    if (manager_.set_voice_frequency_for(target_uid, next) == 0) {
+                        fail("Member is not in voice.");
+                        return;
+                    }
+                    verb = "voice_frequency " + std::to_string(next);
                     break;
                 }
                 default:
@@ -8160,6 +8177,22 @@ size_t SessionManager::move_to_voice_channel(int64_t uid, const std::string& cha
         ++moved;
     }
     return moved;
+}
+
+size_t SessionManager::set_voice_frequency_for(int64_t uid, uint8_t freq) {
+    size_t updated = 0;
+    std::set<std::string> affected_channels;
+    for (const auto& s : find_sessions_by_uid(uid)) {
+        const std::string ch = s->get_current_voice_channel();
+        if (ch.empty()) continue;
+        s->set_voice_frequency(freq);
+        affected_channels.insert(ch);
+        ++updated;
+    }
+    for (const auto& ch : affected_channels) {
+        broadcast_voice_presence(ch);
+    }
+    return updated;
 }
 
 size_t SessionManager::disconnect_from_voice(int64_t uid, int64_t actor_uid, const std::string& actor) {

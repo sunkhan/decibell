@@ -26,7 +26,7 @@ use decibell_model::stores::community::{Channel, ChannelKind, Community};
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::notifications::{NotificationKey, NotificationLevel, NotificationSettingsEvent, unix_now_secs};
 use decibell_model::stores::overlays::modal;
-use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
+use decibell_model::stores::permissions::{has_bits, perm};
 use decibell_model::stores::read_state::ReadStateEvent;
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions, call::call_or_toast};
 use decibell_ui::{
@@ -60,26 +60,32 @@ impl MemberDrag {
     fn lands_on(&self, server: ServerId, channel: &str) -> bool {
         self.server == server && &*self.from != channel
     }
+
+    /// Whether a voice channel row should highlight as a valid drop target for this drag.
+    /// Dragging yourself only invites channels you can actually join; moving others works on any
+    /// visible voice channel (the server grants a voice pass and bypasses user limits).
+    fn lands_on_for(&self, server: ServerId, channel: &str, me: Uid, can_join_self: bool) -> bool {
+        self.lands_on(server, channel) && (self.uid != me || can_join_self)
+    }
 }
 
-/// `canMoveMember`: never ourselves or the community's owner; MOVE_MEMBERS in the member's channel
-/// unless we own the community; and the hierarchy (above them, or a peer whose highest role lets
-/// its members manage each other). A row that fails this isn't draggable: a refused drag never
-/// starts (the server checks again).
+/// Whether `uid`'s voice row can be dragged to another voice channel:
+/// - Ourselves (`uid == me`): always draggable as an alternate way to join/switch channels.
+/// - Another member: allowed whenever we own the community or hold `MOVE_MEMBERS` in their
+///   channel — regardless of role hierarchy (including moving higher-ranked members or the owner).
 pub fn can_move_member(
     me: Uid,
     owner: Uid,
     uid: Uid,
     move_members_in_channel: bool,
-    hierarchy: &decibell_model::stores::permissions::Hierarchy,
 ) -> bool {
-    if me <= 0 || uid <= 0 || uid == me || uid == owner {
+    if me <= 0 || uid <= 0 {
         return false;
     }
-    if owner != me && !move_members_in_channel {
-        return false;
+    if uid == me {
+        return true;
     }
-    hierarchy.can_manage(uid)
+    owner == me || move_members_in_channel
 }
 
 /// What the sidebar shows of the stores it doesn't redraw for wholesale.
@@ -90,8 +96,6 @@ struct Shown {
     invite: bool,
     /// Nicknames of the people in the voice lists.
     nicknames: Vec<(Uid, SharedString)>,
-    /// The people in the voice lists the hierarchy lets us move (a role change redraws).
-    manageable: Vec<Uid>,
 }
 
 /// Per-member animation tracking in voice channel lists: join entrance, FLIP stream-reorder glide,
@@ -321,30 +325,20 @@ impl ChannelSidebar {
         let Some(server) = self.nav.1 else { return Shown::default() };
         let model = &self.model;
         let mut nicknames: Vec<(Uid, SharedString)> = Vec::new();
-        let mut manageable: Vec<Uid> = Vec::new();
         if let Some(community) = model.community(server, cx) {
             let roster = community.roster.read(cx);
-            let me = model.auth.read(cx).uid;
-            let owner = community.meta.read(cx).owner;
-            let roles = community.roles.read(cx);
-            let hierarchy = Hierarchy::new(me, owner, roles.list(), Some(roster.members()));
             for uid in &self.people {
                 if let Some(nick) = roster.nickname(*uid) {
                     nicknames.push((*uid, nick.clone()));
                 }
-                if can_move_member(me, owner, *uid, true, &hierarchy) {
-                    manageable.push(*uid);
-                }
             }
         }
         nicknames.sort();
-        manageable.sort();
         Shown {
             manage_channels: model.has_permission(server, perm::MANAGE_CHANNELS, cx),
             invite: model.has_permission(server, perm::CREATE_INVITE, cx)
                 || model.has_permission(server, perm::MANAGE_INVITES, cx),
             nicknames,
-            manageable,
         }
     }
 
@@ -542,12 +536,18 @@ fn participant_badges(
         })
 }
 
-/// A member dropped on a voice channel's row or list: moved there (`memberDropHandlers.onDrop`).
+/// A member dropped on a voice channel's row or list: dragging ourselves joins/switches to that
+/// channel; dragging another member moves them via `VOICE_MOD_REQ`.
 fn member_drop(server: ServerId, target: ChannelId) -> impl Fn(&MemberDrag, &mut Window, &mut App) + 'static {
     move |drag: &MemberDrag, _, cx| {
         log::info!("[memberDrag] {} dropped on {target} (from {})", drag.uid, drag.from);
         if drag.lands_on(server, &target) {
-            actions::voice::drag_move_member(server, drag.uid, target.clone(), cx);
+            let me = Model::global(cx).auth.read(cx).uid;
+            if drag.uid == me {
+                actions::voice::click_voice_channel(server, target.clone(), cx);
+            } else {
+                actions::voice::drag_move_member(server, drag.uid, target.clone(), cx);
+            }
         }
     }
 }
@@ -770,13 +770,9 @@ impl Render for ChannelSidebar {
         let settings = model.settings.read(cx).get().clone();
         let participants = voice.participants.read(cx).list().to_vec();
         let can_move_in = |channel: &str| server.is_some_and(|s| is_owner || model.channel_permission(s, channel, perm::MOVE_MEMBERS, cx));
-        // `canMoveMember`'s hierarchy, once per render (the roster, the roles and the owner are
-        // observed: `Shown::manageable`).
         let owner = community.as_ref().map_or(0, |c| c.meta.read(cx).owner);
-        let roles = community.as_ref().map(|c| c.roles.read(cx).list().to_vec()).unwrap_or_default();
         let roster = community.as_ref().map(|c| c.roster.clone());
         let roster = roster.as_ref().map(|r| r.read(cx));
-        let hierarchy = Hierarchy::new(me, owner, &roles, roster.map(|r| r.members()));
         let member_drag = self.member_drag.clone();
         crate::probes::flag("member-drag", member_drag.is_some());
         let now_secs = std::time::SystemTime::now()
@@ -873,8 +869,9 @@ impl Render for ChannelSidebar {
             let manageable = row_manageable(c);
             let group: SharedString = format!("voice-row-{}", c.id).into();
             let drop_target = c.id.clone();
+            let can_join_self = !blocked_full && (is_owner || has_bits(c.my_permissions, perm::CONNECT_VOICE));
             // A member dragged from another channel could land here: contained pulse + crisp label.
-            let drop_open = member_drag.as_ref().is_some_and(|d| d.lands_on(server, &c.id));
+            let drop_open = member_drag.as_ref().is_some_and(|d| d.lands_on_for(server, &c.id, me, can_join_self));
             let (bg, fg, icon) = if drop_open {
                 (Some(t.color_accent_soft.opacity(0.14)), t.color_text_primary, t.color_accent)
             } else {
@@ -916,13 +913,17 @@ impl Render for ChannelSidebar {
                         }
                     }
                 }))
-                // A voice member dragged here moves them (MOVE_MEMBERS in their channel; the
-                // server checks the rest and refuses through `mod_action_responded`).
+                // A voice member dragged here moves them (or switches channel when dragging
+                // ourselves).
                 .drag_over::<MemberDrag>({
                     let target = drop_target.clone();
                     let (accent, on_accent) = (t.color_accent, t.color_on_accent);
                     move |style, drag: &MemberDrag, _, _| {
-                        if drag.lands_on(server, &target) { style.bg(accent).text_color(on_accent) } else { style }
+                        if drag.lands_on_for(server, &target, me, can_join_self) {
+                            style.bg(accent).text_color(on_accent)
+                        } else {
+                            style
+                        }
                     }
                 })
                 .on_drop::<MemberDrag>(member_drop(server, drop_target.clone()))
@@ -1129,7 +1130,7 @@ impl Render for ChannelSidebar {
                                 .tooltip(title_tooltip("In whisper list (middle-click to remove)")),
                         )
                     })
-                    .when(can_move_member(me, owner, uid, movable, &hierarchy), |this| {
+                    .when(can_move_member(me, owner, uid, movable), |this| {
                         let sidebar = sidebar.clone();
                         let bounds = bounds.clone();
                         let username = username.clone();
@@ -2706,24 +2707,24 @@ fn channel_context_menu(
 
 #[cfg(test)]
 mod member_drag_tests {
-    use decibell_model::stores::permissions::Hierarchy;
-
     use super::can_move_member;
 
     #[test]
     fn a_drag_starts_only_where_can_move_member_allows_it() {
-        // We own the community (uid 1): anyone but ourselves, MOVE_MEMBERS or not.
-        let owner = Hierarchy::new(1, 1, &[], None);
-        assert!(can_move_member(1, 1, 5, false, &owner));
-        assert!(!can_move_member(1, 1, 1, true, &owner), "ourselves");
-        assert!(!can_move_member(1, 1, 0, true, &owner), "no uid");
-        assert!(!can_move_member(0, 1, 5, true, &owner), "signed out");
-        // Someone else owns it (uid 9): never the owner; MOVE_MEMBERS in their channel and the
-        // hierarchy both needed (with no roles nobody outranks anybody).
-        let member = Hierarchy::new(2, 9, &[], None);
-        assert!(!can_move_member(2, 9, 9, true, &member), "the owner");
-        assert!(!can_move_member(2, 9, 5, false, &member), "no MOVE_MEMBERS");
-        assert!(!can_move_member(2, 9, 5, true, &member), "not above them");
+        // We own the community (uid 1): anyone (including ourselves), MOVE_MEMBERS or not.
+        assert!(can_move_member(1, 1, 5, false));
+        assert!(can_move_member(1, 1, 1, false), "ourselves as owner");
+        assert!(!can_move_member(1, 1, 0, true), "no uid");
+        assert!(!can_move_member(0, 1, 5, true), "signed out");
+        // Non-owner (uid 2, owner is uid 9):
+        // - Always allowed to drag ourselves regardless of MOVE_MEMBERS.
+        assert!(can_move_member(2, 9, 2, false), "ourselves without MOVE_MEMBERS");
+        // - Without MOVE_MEMBERS, cannot drag other members.
+        assert!(!can_move_member(2, 9, 5, false), "other without MOVE_MEMBERS");
+        assert!(!can_move_member(2, 9, 9, false), "owner without MOVE_MEMBERS");
+        // - With MOVE_MEMBERS, can drag anyone including higher roles and the server owner.
+        assert!(can_move_member(2, 9, 5, true), "other with MOVE_MEMBERS");
+        assert!(can_move_member(2, 9, 9, true), "owner with MOVE_MEMBERS");
     }
 
     #[test]

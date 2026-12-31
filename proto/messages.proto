@@ -2449,16 +2449,21 @@ message VoiceModRequest {
     SERVER_DEAFEN = 2;
     SERVER_UNDEAFEN = 3;
     MOVE = 4;          // requires channel_id; the actor must see it, the
-                       // target needs nothing there (a voice pass is granted)
+                       // target needs nothing there (a voice pass is granted);
+                       // MOVE_MEMBERS in target's channel, ignores role hierarchy
     DISCONNECT = 5;
+    SET_FREQUENCY = 6; // requires frequency (0..=9); MOVE_MEMBERS in target's
+                       // channel, ignores role hierarchy
   }
   // Permissions v3: MUTE_MEMBERS / DEAFEN_MEMBERS / MOVE_MEMBERS, resolved
-  // in the target's current voice channel, plus the role hierarchy
-  // (strictly above, or a peer via RoleInfo.manage_each_other).
+  // in the target's current voice channel. SERVER_MUTE and SERVER_DEAFEN also
+  // enforce role hierarchy (strictly above, or peer); MOVE, DISCONNECT, and
+  // SET_FREQUENCY work on any member including higher roles / owner.
   string username = 1;
   Action action = 2;
   string channel_id = 3;
   int64 uid = 4;   // preferred over username
+  uint32 frequency = 5; // SET_FREQUENCY only (0..=9)
 }
 
 // Sent to the affected user only.

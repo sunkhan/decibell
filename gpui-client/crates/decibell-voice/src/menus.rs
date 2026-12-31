@@ -22,8 +22,8 @@ use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
 use decibell_ui::{
-    ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, SectionLabel, Segment,
-    SegmentedControl, Side, Slider, Spinner, Switch, hsla,
+    ActiveTheme as _, DismissEvent, FontRole, Icon, IconName, Label, LinkButton, Placed, Placement, Popover,
+    SectionLabel, Segment, SegmentedControl, Side, Slider, Spinner, Switch, hsla,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
@@ -461,6 +461,122 @@ pub fn user_menu_moderation(uid: Uid, server: Option<ServerId>, kit: MenuKit, cx
         }
     }
     if m.can_move {
+        const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        let current_freq = m.frequency;
+        let accent_bright = theme.color_accent_bright;
+        let bg_dark = theme.color_bg_dark;
+        let border = theme.color_border;
+        let success = theme.color_success;
+        let freq_counts = m.freq_counts;
+        let cells = (0..10usize).map(move |f| {
+            let active = f as u8 == current_freq;
+            let count = freq_counts[f];
+            let tip = if active {
+                format!("Currently on frequency {f}")
+            } else if count > 0 {
+                format!("Move to frequency {f} ({count} in channel)")
+            } else {
+                format!("Move to frequency {f}")
+            };
+            let color = if active {
+                accent_bright
+            } else if count > 0 {
+                primary
+            } else {
+                muted
+            };
+            div()
+                .id(("menu-voice-freq", f))
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius_sm)
+                .when(active, |this| this.bg(accent.opacity(0.22)))
+                .when(!active, |this| {
+                    this.cursor_pointer()
+                        .hover(move |s| s.bg(hover).text_color(primary))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            actions::voice::set_member_voice_frequency(server, uid, f as u8, cx);
+                            close(cx);
+                        })
+                })
+                .tooltip(decibell_ui::title_tooltip(tip))
+                .child(
+                    Label::new(DIGITS[f])
+                        .font(FontRole::Meta)
+                        .size(11.)
+                        .line_height(12.)
+                        .weight(if active { 700. } else { 500. })
+                        .tabular()
+                        .color(color)
+                        .nowrap(),
+                )
+                .when(active, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .right(px(4.))
+                            .bottom(px(1.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                })
+                .when(!active && count > 0, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.))
+                            .w(px(3.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(success),
+                    )
+                })
+        });
+        rows.push(
+            div()
+                .px_2p5()
+                .pt_1p5()
+                .pb_1()
+                .child(
+                    div()
+                        .mb_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(Label::new("Frequency").size(12.).weight(500.).color(secondary))
+                        .child(
+                            Label::new(SharedString::from(format!("F{current_freq}")))
+                                .font(FontRole::Meta)
+                                .size(10.5)
+                                .weight(600.)
+                                .color(accent_bright),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("menu-voice-freq-bar")
+                        .flex()
+                        .w_full()
+                        .h(px(26.))
+                        .items_center()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg_dark)
+                        .p(px(2.))
+                        .children(cells),
+                )
+                .into_any_element(),
+        );
+    }
+    if m.can_move {
         rows.push(div().mt_1().child((kit.danger)("menu-voice-disconnect".into(), "Disconnect from voice".into(), cx).on_click(run("disconnect", None))).into_any_element());
     }
     Some(div().px(px(5.)).py_1().children(rows).into_any_element())
@@ -472,40 +588,64 @@ pub struct VoiceModeration {
     pub channel: ChannelId,
     pub server_muted: bool,
     pub server_deafened: bool,
+    pub frequency: u8,
+    /// Other members in `channel` currently on each frequency (`0..=9`).
+    pub freq_counts: [u16; 10],
     pub can_mute: bool,
     pub can_deafen: bool,
+    /// MOVE_MEMBERS in the target's channel (or owner): allows moving channels, changing
+    /// frequency, and disconnecting any member regardless of role hierarchy.
     pub can_move: bool,
     /// Every other voice channel we can see (the target needs nothing there: a voice pass).
     pub move_targets: Vec<(ChannelId, SharedString)>,
 }
 
-/// The renderer's gating, exactly: the target is in voice on this community, isn't us or the
-/// owner, we may manage them, and we hold at least one of MUTE / DEAFEN / MOVE in their channel.
+/// Voice moderation gating:
+/// - Server mute / deafen require the corresponding permission in the target's channel plus role
+///   hierarchy (`can_manage`), and never apply to the owner.
+/// - Moving between channels, changing frequency, and disconnecting (`can_move`) require only
+///   `MOVE_MEMBERS` in the target's channel (or being owner), ignoring role hierarchy and owner.
 pub fn voice_moderation(server: ServerId, uid: Uid, cx: &App) -> Option<VoiceModeration> {
     let model = Model::global(cx);
     let me = model.auth.read(cx).uid;
     let community = model.community(server, cx)?;
     let owner = community.meta.read(cx).owner;
-    if uid == me || uid == owner {
+    if uid == me {
         return None;
     }
     let channels = community.channels.read(cx);
     let voice_channels: Vec<_> = channels.list().iter().filter(|c| c.kind == ChannelKind::Voice).collect();
     let rosters = model.live.voice.rosters.read(cx);
     let target = voice_channels.iter().find(|c| rosters.roster(&(server, c.id.clone())).contains(&uid))?;
-    let state = rosters.channel(&(server, target.id.clone())).map(|c| c.state(uid)).unwrap_or_default();
+    let target_roster = rosters.channel(&(server, target.id.clone()));
+    let state = target_roster.map(|c| c.state(uid)).unwrap_or_default();
+    let mut freq_counts = [0u16; 10];
+    if let Some(ch_roster) = target_roster {
+        for &other_uid in &ch_roster.roster {
+            if other_uid == uid {
+                continue;
+            }
+            let f = (ch_roster.state(other_uid).frequency as usize).min(9);
+            freq_counts[f] = freq_counts[f].saturating_add(1);
+        }
+    }
     let roles = community.roles.read(cx);
     let roster = community.roster.read(cx);
     let hierarchy = Hierarchy::new(me, owner, roles.list(), Some(roster.members()));
     let holds = |bit: u64| hierarchy.is_owner || has_bits(target.my_permissions, bit);
-    let (can_mute, can_deafen, can_move) = (holds(perm::MUTE_MEMBERS), holds(perm::DEAFEN_MEMBERS), holds(perm::MOVE_MEMBERS));
-    if !hierarchy.can_manage(uid) || !(can_mute || can_deafen || can_move) {
+    let can_manage = uid != owner && hierarchy.can_manage(uid);
+    let can_mute = can_manage && holds(perm::MUTE_MEMBERS);
+    let can_deafen = can_manage && holds(perm::DEAFEN_MEMBERS);
+    let can_move = holds(perm::MOVE_MEMBERS);
+    if !(can_mute || can_deafen || can_move) {
         return None;
     }
     Some(VoiceModeration {
         channel: target.id.clone(),
         server_muted: state.server_muted,
         server_deafened: state.server_deafened,
+        frequency: state.frequency.min(9),
+        freq_counts,
         can_mute,
         can_deafen,
         can_move,

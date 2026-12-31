@@ -152,6 +152,7 @@ async fn argument_errors_keep_their_text() {
         uid: 2,
         action: "launch".into(),
         channel_id: None,
+        frequency: None,
     })
     .await
     .unwrap_err();

@@ -43,11 +43,13 @@ enum class Action {
     TransferOwnership,  // owner only
 
     // Voice moderation (v3): resolved in the TARGET's current voice
-    // channel (ctx.channel_id; "" = not in voice → server-wide bits),
-    // + can_manage(target), never the owner.
-    MuteMember,         // MUTE_MEMBERS
-    DeafenMember,       // DEAFEN_MEMBERS
-    MoveMember,         // MOVE_MEMBERS (move + disconnect)
+    // channel (ctx.channel_id; "" = not in voice → server-wide bits).
+    // Mute / Deafen enforce can_manage(target) and never allow targeting
+    // the owner; MoveMember (move, disconnect, set frequency) allows
+    // acting on anyone including higher roles and the owner.
+    MuteMember,         // MUTE_MEMBERS + can_manage
+    DeafenMember,       // DEAFEN_MEMBERS + can_manage
+    MoveMember,         // MOVE_MEMBERS (move + disconnect + set frequency; ignores hierarchy)
 
     // Channel-scoped (channel_permissions: base → overwrites).
     ViewChannel,
@@ -212,7 +214,9 @@ public:
             case Action::DeafenMember:
                 return voice_mod(ctx, perms::kDeafenMembers, "You don't have permission to server-deafen members.");
             case Action::MoveMember:
-                return voice_mod(ctx, perms::kMoveMembers, "You don't have permission to move members.");
+                return ctx.channel_id.empty()
+                    ? base(ctx, perms::kMoveMembers, "You don't have permission to move members.")
+                    : channel(ctx, perms::kMoveMembers, "You don't have permission to move members.");
             case Action::TransferOwnership:
                 return ctx.user == db_.owner_uid() ? ok() : deny("Only the server owner can transfer ownership.");
             case Action::KickMember: {
