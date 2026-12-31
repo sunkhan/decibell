@@ -31,6 +31,8 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Corners, Div, ElementId, Entity, Hsla, ImageSource, IntoElement,
     MouseButton, PathBuilder, Pixels, Point, Render, RenderImage, SharedString, Stateful, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +97,8 @@ const FREQUENCIES: usize = 10;
 const NEEDLE: motion::Transition = motion::Transition::new(180, motion::CubicBezier::new(0.22, 1., 0.36, 1.));
 /// The voice section arriving as we join.
 const ENTER: motion::Transition = motion::Transition::new(160, motion::EASE_OUT);
+/// The active-stream banner unfolding and collapsing at the top of the panel.
+const STREAM_BANNER: motion::Transition = motion::Transition::new(240, motion::CubicBezier::new(0.22, 1., 0.36, 1.));
 
 pub struct UserPanel {
     height: Entity<PanelHeight>,
@@ -103,6 +107,10 @@ pub struct UserPanel {
     identity_bounds: BoundsCell,
     /// The voice controls' bounds, for what they open ([`PanelAction`]).
     stream_banner_bounds: BoundsCell,
+    /// Measured natural height of the active-stream banner for smooth enter/exit height transitions.
+    stream_banner_h: Rc<Cell<f32>>,
+    /// Snapshot of the last live banner kept only while the exit collapse animation runs.
+    last_stream_banner: Option<ActiveStreamBanner>,
     latency_bounds: BoundsCell,
     audio_controls_bounds: BoundsCell,
     stream_bounds: BoundsCell,
@@ -185,6 +193,8 @@ impl UserPanel {
             status_menu: None,
             identity_bounds: BoundsCell::new(),
             stream_banner_bounds: BoundsCell::new(),
+            stream_banner_h: Rc::new(Cell::new(0.)),
+            last_stream_banner: None,
             latency_bounds: BoundsCell::new(),
             audio_controls_bounds: BoundsCell::new(),
             stream_bounds: BoundsCell::new(),
@@ -676,13 +686,15 @@ struct InVoice {
     studio_running: bool,
 }
 
-/// What the top active-stream strip renders while we are live.
+/// What the top active-stream strip renders while we are live (and briefly while collapsing out).
+#[derive(Clone)]
 struct ActiveStreamBanner {
     source_name: SharedString,
     is_window: bool,
     icon: Option<Arc<RenderImage>>,
     spec: SharedString,
     reconfiguring: bool,
+    show_audio: bool,
 }
 
 /// Format `"1440p 60FPS"` (or `"60FPS"` if height is unknown) for the user panel stream banner.
@@ -697,13 +709,26 @@ fn format_stream_spec(height: u32, fps: u32) -> SharedString {
 impl UserPanel {
     /// Compact active-stream strip at the top of the user panel (above the voice session row):
     /// streamed source badge, name + resolution/FPS spec (clicking opens quick stream controls),
+    /// an optional Stream Sound selector button (aligned over Audio Controls) when sharing audio,
     /// and a dedicated End Stream button aligned over Disconnect / Settings.
-    fn stream_banner(&self, b: ActiveStreamBanner, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    ///
+    /// Animates smoothly in height, vertical glide, border opacity, and content opacity on both
+    /// enter and exit (`progress` in `0.0..=1.0`); unclipped at rest (`progress >= 0.999`) so
+    /// keyboard focus rings never clip, and non-interactive while retracting (`!interactive`).
+    fn stream_banner(
+        &self,
+        b: ActiveStreamBanner,
+        interactive: bool,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let t = crate::ink::base(cx);
         let ring = cx.theme().shadow_ring.clone();
         let text = Type::session(cx);
         let columns = Columns::of(self.width);
-        let entered = motion::transition_from(window, cx, "user-panel-stream-banner-in", 0., 1., ENTER);
+        let settled = progress >= 0.999;
+        let content_opacity = if settled { 1. } else { ((progress - 0.12) / 0.88).clamp(0., 1.) };
+        let offset_y = if settled { 0. } else { 8. * (1. - progress) };
 
         let badge_icon = if b.is_window { IconName::SettingsAppWindow } else { IconName::SettingsMonitor };
         let source_tile = match b.icon {
@@ -770,10 +795,8 @@ impl UserPanel {
                 this.child(Spinner::ring().size(px(10.)).color(t.color_accent_bright))
             });
 
-        let info = opens(
-            div()
-                .id("user-panel-stream-info")
-                .relative()
+        let info_content = |container: Div| {
+            container
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -783,56 +806,149 @@ impl UserPanel {
                 .items_center()
                 .gap(px(SLOT_GAP))
                 .rounded(t.radius_md)
-                .hover(move |s| s.bg(t.color_surface_hover))
-                .map(|this| as_button(this, &ring))
-                .cursor_pointer()
-                .tooltip(title_tooltip("Stream quality & source"))
-                .children(crate::probes::probe("user-panel-stream-info")),
-            PanelAction::StreamControls,
-            &self.stream_banner_bounds,
-        )
-        .child(badge)
-        .child(
+                .child(badge)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text.title(b.source_name, &t))
+                        .child(spec_row),
+                )
+        };
+
+        let info: AnyElement = if interactive {
+            opens(
+                info_content(div())
+                    .id("user-panel-stream-info")
+                    .relative()
+                    .hover(move |s| s.bg(t.color_surface_hover))
+                    .map(|this| as_button(this, &ring))
+                    .cursor_pointer()
+                    .tooltip(title_tooltip("Stream quality & source"))
+                    .children(crate::probes::probe("user-panel-stream-info")),
+                PanelAction::StreamControls,
+                &self.stream_banner_bounds,
+            )
+            .into_any_element()
+        } else {
+            info_content(div()).into_any_element()
+        };
+
+        let stream_audio: Option<AnyElement> = b.show_audio.then(|| {
+            if interactive {
+                column(
+                    opens(
+                        cell(
+                            "user-panel-stream-audio",
+                            IconName::SettingsSpeaker,
+                            16.,
+                            "Stream sound",
+                            Tint::quiet(t.color_surface_hover, &t),
+                            &t,
+                            &ring,
+                        ),
+                        PanelAction::StreamAudio,
+                        &self.audio_bounds,
+                    ),
+                    Some(columns.cell),
+                )
+                .h(px(30.))
+                .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(columns.cell))
+                    .h(px(30.))
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::SettingsSpeaker).size(px(16.)).color(t.color_text_secondary))
+                    .into_any_element()
+            }
+        });
+
+        let stop: AnyElement = if interactive {
+            column(
+                cell(
+                    "user-panel-stop-stream",
+                    IconName::StageStopShare,
+                    16.,
+                    "Stop streaming",
+                    Tint::leave(&t),
+                    &t,
+                    &ring,
+                ),
+                Some(columns.cell),
+            )
+            .h(px(30.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| actions::voice::stop_stream(cx))
+            .into_any_element()
+        } else {
             div()
                 .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(text.title(b.source_name, &t))
-                .child(spec_row),
-        );
+                .flex_none()
+                .w(px(columns.cell))
+                .h(px(30.))
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::StageStopShare).size(px(16.)).color(t.color_error))
+                .into_any_element()
+        };
 
-        let stop = column(
-            cell(
-                "user-panel-stop-stream",
-                IconName::StageStopShare,
-                16.,
-                "Stop streaming",
-                Tint::leave(&t),
-                &t,
-                &ring,
-            ),
-            Some(columns.cell),
-        )
-        .h(px(30.))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| actions::voice::stop_stream(cx));
-
-        div()
-            .id("user-panel-stream-banner")
+        let h_slot = self.stream_banner_h.clone();
+        let inner_row = div()
             .relative()
-            .top(px(6. * (1. - entered)))
-            .opacity(entered)
+            .top(px(offset_y))
+            .opacity(content_opacity)
             .flex()
+            .w_full()
             .items_center()
             .gap(px(6.))
             .px(px(PAD_X))
             .py(px(PAD))
-            .border_b_1()
-            .border_color(t.color_border)
-            .children(crate::probes::probe("user-panel-stream-banner"))
+            .when(interactive, |this| {
+                this.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let h = f32::from(bounds.size.height);
+                            if h > 1. {
+                                h_slot.set(h + 1.);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .child(info)
-            .child(stop)
+            .child(div().flex().flex_none().gap(px(2.)).children(stream_audio).child(stop));
+
+        let wrapper = div()
+            .id("user-panel-stream-banner")
+            .relative()
+            .w_full()
+            .border_b_1()
+            .border_color(t.color_border.opacity(progress))
+            .when(interactive, |this| this.children(crate::probes::probe("user-panel-stream-banner")))
+            .child(inner_row);
+
+        if settled {
+            wrapper.into_any_element()
+        } else {
+            let est_h = 32.0_f32.max(text.title_line + text.detail_line) + 2. * PAD + 1.;
+            let natural_h = {
+                let measured = self.stream_banner_h.get();
+                if measured > 1. { measured } else { est_h }
+            };
+            wrapper
+                .h(px(natural_h * progress))
+                .overflow_hidden()
+                .into_any_element()
+        }
     }
 
     /// The session's section: its row, the engine's error, and in a voice channel the toolbar and
@@ -960,7 +1076,7 @@ impl UserPanel {
             .children(dial)
     }
 
-    /// Stream (or, while live, Stop with the stream's own controls in one lit group) beside
+    /// Stream (lit while live, with Clear annotations beside it when marks exist) beside
     /// Soundboard, separated by a vertical border divider inside a bordered strip.
     fn toolbar(&self, v: &InVoice, cx: &App) -> impl IntoElement + use<> {
         let t = crate::ink::base(cx);
@@ -968,12 +1084,8 @@ impl UserPanel {
         let narrow = self.width < NARROW_TOOLBAR;
         let extra_width = (!narrow).then_some(COLUMN);
         let streaming = v.streaming;
-        // The stream-audio button shows while streaming with audio where apps can be picked.
-        let audio = streaming
-            && actions::voice::can_pick_stream_audio_apps()
-            && decibell_model::live::voice::go_live::StreamSettings::of(Model::global(cx).settings.read(cx).get()).share_audio;
         let clear = streaming && actions::annotations::has_own_stream_annotations(cx);
-        let extra = audio as u8 as f32 + clear as u8 as f32;
+        let extra = clear as u8 as f32;
 
         // Inner width of the bordered toolbar strip.
         let inner = (self.width - 2. - 2. * PAD_X - 2.).max(0.);
@@ -1033,10 +1145,6 @@ impl UserPanel {
                 .rounded(t.radius_md - px(1.))
                 .bg(t.color_accent.opacity(0.15))
                 .child(stream)
-                .when(audio, |this| {
-                    let button = cell("user-panel-stream-audio", IconName::SettingsSpeaker, 16., "Stream sound", Tint::lit(live_hover, &t), &t, ring);
-                    this.child(opens(column(button, extra_width), PanelAction::StreamAudio, &self.audio_bounds))
-                })
                 .when(clear, |this| {
                     let button = cell("user-panel-clear-annotations", IconName::SettingsTrash, 16., "Clear all annotations", Tint::lit(live_hover, &t), &t, ring);
                     this.child(
@@ -1169,10 +1277,30 @@ impl Render for UserPanel {
                 icon: own_stream.source_icon.clone(),
                 spec: format_stream_spec(live.height, live.fps),
                 reconfiguring: own_stream.reconfiguring,
+                show_audio: live.has_audio && actions::voice::can_pick_stream_audio_apps(),
             });
             (data.is_some(), data)
         };
-        let stream_banner = stream_banner_data.map(|data| self.stream_banner(data, window, cx));
+        let stream_t = motion::transition_flag(window, cx, "user-panel-stream-banner-t", streaming, STREAM_BANNER);
+        let stream_animating = stream_t > 0.001 && stream_t < 0.999;
+        if let Some(data) = &stream_banner_data {
+            // Keep an icon-free snapshot for the exit collapse (OwnStream drops `source_icon`
+            // as soon as it transitions to Idle, so we never retain a dropped GPU image).
+            self.last_stream_banner = Some(ActiveStreamBanner {
+                icon: None,
+                reconfiguring: false,
+                ..data.clone()
+            });
+        } else if stream_t <= 0.001 {
+            self.last_stream_banner = None;
+        }
+        let stream_banner = (stream_t > 0.001).then(|| {
+            if let Some(data) = stream_banner_data {
+                Some(self.stream_banner(data, true, stream_t, cx))
+            } else {
+                self.last_stream_banner.clone().map(|data| self.stream_banner(data, false, stream_t, cx))
+            }
+        }).flatten();
         let speaking_store = voice.speaking.read(cx);
         let speaking = speaking_store.is_speaking(me);
         let soundboard_playing = speaking_store.is_soundboard(me);
@@ -1348,7 +1476,7 @@ impl Render for UserPanel {
         let identity_bounds = self.identity_bounds.get();
         let menu = self.status_menu.map(|at| status_menu(at, identity_bounds, own_status, message, cx));
 
-        div()
+        let card = div()
             .relative()
             .w_full()
             .min_h(px(PanelHeight::RESTING))
@@ -1359,10 +1487,14 @@ impl Render for UserPanel {
             .shadow(cx.theme().shadow_float.clone())
             // Where the self-tests read the panel's top: the sidebars' lists end 8 px above it.
             .children(crate::probes::probe("user-panel"))
-            // Publish the panel's height for the lists above it (one extra frame when it changes).
+            // Publish the settled panel height for the sidebar lists above it (skip mid-animation
+            // frames so channel/DM lists don't re-render every vsync while the banner unfolds).
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        if stream_animating {
+                            return;
+                        }
                         let h = f32::from(bounds.size.height);
                         if (height.read(cx).0 - h).abs() >= 0.5 {
                             let height = height.clone();
@@ -1388,7 +1520,12 @@ impl Render for UserPanel {
                     .child(identity)
                     .child(controls),
             )
-            .children(menu)
+            .children(menu);
+
+        // Fill our cached slot and pin the card to the bottom so height transitions grow upward on
+        // the exact same frame without waiting on a parent height update. No background or mouse
+        // handler here so pointer events above the card pass through to the sidebar underneath.
+        div().size_full().flex().flex_col().justify_end().child(card)
     }
 }
 
@@ -1790,11 +1927,12 @@ mod layout_tests {
                 });
             });
             cx.run_until_parked();
-            let (panel_rect, banner, stop, disconnect) = (
+            let (panel_rect, banner, stop, disconnect, audio_controls) = (
                 at("user-panel"),
                 at("user-panel-stream-banner"),
                 at("user-panel-stop-stream"),
                 at("user-panel-disconnect"),
+                at("user-panel-audio-controls"),
             );
             assert!(banner.bottom() <= disconnect.top(), "banner must sit above voice session row");
             assert!(stop.left() >= panel_rect.left() && stop.right() <= panel_rect.right());
@@ -1802,14 +1940,193 @@ mod layout_tests {
                 (f32::from(stop.center().x) - f32::from(disconnect.center().x)).abs() < 0.5,
                 "stop stream {stop:?} should align vertically with disconnect {disconnect:?}"
             );
+            if actions::voice::can_pick_stream_audio_apps() {
+                let stream_audio = at("user-panel-stream-audio");
+                assert!(
+                    stream_audio.right() <= stop.left(),
+                    "stream audio {stream_audio:?} must sit to the left of stop {stop:?}"
+                );
+                assert!(
+                    (f32::from(stream_audio.center().y) - f32::from(stop.center().y)).abs() < 0.5,
+                    "stream audio {stream_audio:?} should share the banner row with stop {stop:?}"
+                );
+                assert!(
+                    (f32::from(stream_audio.center().x) - f32::from(audio_controls.center().x)).abs() < 0.5,
+                    "stream audio {stream_audio:?} should align vertically with audio controls {audio_controls:?}"
+                );
+                // Toolbar Stream & Soundboard remain evenly split now that stream audio lives in the banner.
+                let (stream_btn, sounds_btn) = (at("user-panel-stream"), at("user-panel-soundboard"));
+                assert!((f32::from(stream_btn.size.width) - f32::from(sounds_btn.size.width)).abs() <= 1.);
+                asked.borrow_mut().clear();
+                cx.simulate_click(stream_audio.center(), Modifiers::none());
+                assert_eq!(asked.take(), [PanelAction::StreamAudio]);
+            }
             asked.borrow_mut().clear();
             cx.simulate_click(at("user-panel-stream").center(), Modifiers::none());
             cx.simulate_click(at("user-panel-stream-info").center(), Modifiers::none());
             assert_eq!(asked.take(), [PanelAction::StreamControls, PanelAction::StreamControls]);
+            // Turning stream audio off hides the stream-sound button from the banner.
+            cx.update(|_, cx| {
+                model.live.voice.own_stream.update(cx, |o, cx| {
+                    if let Some(cur) = o.live().cloned() {
+                        o.set_phase(OwnStreamPhase::Live(LiveStream { has_audio: false, ..cur }), cx);
+                    }
+                });
+            });
+            cx.run_until_parked();
+            probes::forget_all();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert!(probes::bounds("user-panel-stream-audio").is_none());
+            let stop = at("user-panel-stop-stream");
             // Clicking the top banner's Stop button ends the stream and removes the banner.
             cx.simulate_click(stop.center(), Modifiers::none());
             cx.run_until_parked();
             assert!(!cx.update(|_, cx| model.live.voice.own_stream.read(cx).is_live()));
         }
+    }
+
+    #[gpui::test]
+    fn stream_banner_animation_keeps_panel_bottom_locked_and_passes_clicks_above_card(cx: &mut TestAppContext) {
+        use decibell_model::live::voice::VideoCodec;
+        use decibell_model::live::voice::streams::{LiveStream, OwnStreamPhase};
+        use gpui::StyleRefinement;
+
+        struct CachedSidebarHost {
+            panel: Entity<UserPanel>,
+            sidebar_clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedSidebarHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.sidebar_clicks.clone();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("behind-sidebar-button")
+                            .w_full()
+                            .h(px(40.))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom(px(8.))
+                            .left(px(6.))
+                            .right(px(6.))
+                            .child(self.panel.clone().cached(StyleRefinement::default().size_full())),
+                    )
+            }
+        }
+
+        probes::enable_for_selftest();
+        probes::forget_all();
+        let model = cx.update(|cx| {
+            decibell_ui::init(cx, decibell_theme::ThemeId::default()).expect("the theme and fonts");
+            cx.set_reduce_motion(false);
+            let model = fixture::apply(Scene::Server, cx);
+            model.layout.update(cx, |l, cx| l.set_sidebar_width(240., cx));
+            model
+        });
+        let sidebar_clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let height = cx.new(|_| PanelHeight(PanelHeight::RESTING));
+            CachedSidebarHost {
+                panel: cx.new(|cx| UserPanel::new(height, cx)),
+                sidebar_clicks: sidebar_clicks.clone(),
+            }
+        });
+        cx.simulate_resize(size(px(240.), px(600.)));
+        cx.run_until_parked();
+
+        // Clicks in the transparent area above the card must still hit the sidebar underneath.
+        cx.simulate_click(point(px(120.), px(20.)), Modifiers::none());
+        assert_eq!(sidebar_clicks.get(), 1, "transparent area above UserPanel blocked sidebar click");
+
+        let base_rect = at("user-panel");
+        let expected_bottom = f32::from(base_rect.bottom());
+        let mut prev_top = f32::from(base_rect.top());
+
+        // Start streaming and step through the entire enter animation frame by frame.
+        cx.update(|_, cx| {
+            model.live.voice.own_stream.update(cx, |o, cx| {
+                o.set_source_display(Some("Screen 1".into()), false, None, cx);
+                o.set_phase(
+                    OwnStreamPhase::Live(LiveStream {
+                        codec: VideoCodec::H265,
+                        enforced: VideoCodec::Unknown,
+                        width: 2560,
+                        height: 1440,
+                        fps: 60,
+                        has_audio: true,
+                        encoder: "NVENC (NVIDIA)".into(),
+                        server: Some(ServerId::from_central(fixture::DAILY_GAMING)),
+                        channel: Some("squad".into()),
+                    }),
+                    cx,
+                );
+            });
+        });
+
+        cx.run_until_parked();
+
+        for step in 0..20 {
+            cx.background_executor.advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            let rect = at("user-panel");
+            let bottom = f32::from(rect.bottom());
+            let top = f32::from(rect.top());
+            assert!(
+                (bottom - expected_bottom).abs() < 0.01,
+                "enter frame {step}: bottom jumped from {expected_bottom} to {bottom}"
+            );
+            assert!(
+                top <= prev_top + 0.01,
+                "enter frame {step}: top moved downward from {prev_top} to {top}"
+            );
+            prev_top = top;
+        }
+        assert!(prev_top < f32::from(base_rect.top()) - 30., "banner should have expanded upward");
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "no frames should be requested once settled"
+        );
+
+        // Stop streaming and step through the entire exit animation frame by frame.
+        cx.update(|_, cx| {
+            model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
+        });
+        cx.run_until_parked();
+        for step in 0..20 {
+            cx.background_executor.advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            let rect = at("user-panel");
+            let bottom = f32::from(rect.bottom());
+            let top = f32::from(rect.top());
+            assert!(
+                (bottom - expected_bottom).abs() < 0.01,
+                "exit frame {step}: bottom jumped from {expected_bottom} to {bottom}"
+            );
+            assert!(
+                top >= prev_top - 0.01,
+                "exit frame {step}: top moved upward from {prev_top} to {top}"
+            );
+            prev_top = top;
+        }
+        assert!(
+            (prev_top - f32::from(base_rect.top())).abs() < 0.01,
+            "panel should return to exact resting top"
+        );
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "no frames should be requested once collapsed"
+        );
     }
 }

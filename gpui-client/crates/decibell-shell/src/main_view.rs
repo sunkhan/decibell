@@ -96,7 +96,6 @@ impl MainView {
             actions::friends::request_friend_list(cx);
             actions::servers::request_server_list(cx);
         });
-        watch.store(&panel, cx);
         Self {
             shown: shown(&model, cx),
             server_bar: cx.new(|cx| ServerBar::new(window, cx)),
@@ -125,7 +124,6 @@ impl Render for MainView {
                 .map(sign_in_notice_text)
         });
         let sidebar_width = Model::global(cx).layout.read(cx).prefs().sidebar_width as f32;
-        let panel_height = self.panel.read(cx).0;
         let ink = crate::ink::base(cx);
         let chrome = crate::ink::base(cx);
         // Inside the workspace's 1 px border: corners that paint must be rounded themselves
@@ -194,16 +192,20 @@ impl Render for MainView {
                         .h_full()
                         .rounded_l(inner)
                         .overflow_hidden()
-                        // A cached view is laid out at the size it is given: the sidebar's width,
-                        // the user panel's measured height.
+                        // A cached view is laid out at the size it is given. The user panel fills
+                        // the sidebar column above its 8 px bottom margin and pins its card to the
+                        // bottom inside its own layout, so height transitions (active-stream
+                        // banner, voice join/leave) grow upward on the same frame with zero
+                        // 1-frame jump. The empty area above the card is non-interactive so clicks
+                        // and scrolling pass straight through to the sidebar behind it.
                         .child(sidebar.cached(StyleRefinement::default().w(px(sidebar_width)).h_full()))
                         .child(
                             div()
                                 .absolute()
+                                .top_0()
                                 .bottom(px(8.))
                                 .left(px(6.))
                                 .right(px(6.))
-                                .h(px(panel_height))
                                 .child(self.user_panel.clone().cached(StyleRefinement::default().size_full())),
                         ),
                 )
