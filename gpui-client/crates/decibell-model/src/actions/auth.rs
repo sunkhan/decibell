@@ -25,7 +25,17 @@ pub(crate) async fn boot(model: &Model, core_running: bool, cx: &mut AsyncApp) {
             Ok(mut config) => {
                 saved_username = config["saved_username"].as_str().map(|s| s.to_string().into());
                 match serde_json::from_value::<AppSettings>(config["settings"].take()) {
-                    Ok(settings) => model.settings.update(cx, |s, cx| s.apply_loaded(settings, cx)),
+                    Ok(settings) => {
+                        let (self_muted, self_deafened) = (settings.self_muted, settings.self_deafened);
+                        model.settings.update(cx, |s, cx| s.apply_loaded(settings, cx));
+                        if self_muted || self_deafened {
+                            model
+                                .live
+                                .voice
+                                .session
+                                .update(cx, |s, cx| s.set_self_state(self_muted, self_deafened, cx));
+                        }
+                    }
                     Err(e) => {
                         log::warn!("[loadSettings] config doesn't parse; using defaults: {e}");
                         model.settings.update(cx, |s, cx| s.apply_loaded(AppSettings::default(), cx));

@@ -16,6 +16,18 @@ pub async fn load_config() -> Result<serde_json::Value, CoreError> {
     crate::rt::run(async move {
         let loaded = crate::config::load().map_err(CoreError::other)?;
         crate::media::clip::recorder().apply_settings(loaded.settings.clips.clone());
+        let mic = crate::media::mic_state::MicState::from_parts(
+            loaded.settings.self_muted,
+            loaded.settings.self_deafened,
+            loaded.settings.self_muted,
+        );
+        {
+            let state_arc = crate::state::shared();
+            let mut s = state_arc.lock().await;
+            if s.voice_engine.is_none() && s.active_call.is_none() {
+                s.voice_mic = mic;
+            }
+        }
         serde_json::to_value(loaded.public())
             .map_err(|e| CoreError::other(format!("Serialize config: {}", e)))
     })
@@ -32,17 +44,19 @@ pub async fn save_settings(settings: serde_json::Value) -> Result<(), CoreError>
     crate::rt::run(async move {
         let mut app_settings: crate::config::AppSettings = serde_json::from_value(settings)
             .map_err(|e| CoreError::invalid(format!("Invalid settings: {}", e)))?;
-        // The renderer's settings blob doesn't carry the codec preference
-        // toggles — those are owned by `set_codec_settings`, and serde
-        // defaults them to `true` when absent. Preserve whatever is currently
-        // on disk so a routine settings save (volume, mute, stream settings…)
-        // doesn't silently re-enable AV1/H.265 that the user turned off.
-        if let Ok(existing) = crate::config::load() {
-            app_settings.use_av1 = existing.settings.use_av1;
-            app_settings.use_h265 = existing.settings.use_h265;
-        }
         crate::media::clip::recorder().apply_settings(app_settings.clips.clone());
-        crate::config::save(None, &app_settings).map_err(CoreError::other)
+        // Preserve core-owned fields (codec toggles owned by `set_codec_settings`,
+        // and self mute/deafen owned by `set_voice_mute`/`set_voice_deafen`/`set_voice_mic`)
+        // atomically under `SAVE_LOCK` so a routine settings save never clobbers them.
+        crate::config::update_settings(|existing| {
+            app_settings.use_av1 = existing.use_av1;
+            app_settings.use_h265 = existing.use_h265;
+            app_settings.self_muted = existing.self_muted;
+            app_settings.self_deafened = existing.self_deafened;
+            *existing = app_settings;
+            true
+        })
+        .map_err(CoreError::other)
     })
     .await
 }

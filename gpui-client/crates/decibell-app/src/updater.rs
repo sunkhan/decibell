@@ -445,6 +445,7 @@ fn save_voice_rejoin(cx: &App) {
         channel_id: channel.to_string(),
         muted,
         deafened,
+        mic_persisted: true,
         saved_at,
     }
     .write(dir);
@@ -546,21 +547,47 @@ fn try_voice_rejoin(cx: &mut App) {
     cx.remove_global::<PendingVoiceRejoin>();
     let muted = target.muted;
     let deafened = target.deafened;
+    let mic_persisted = target.mic_persisted;
+    let (cur_muted, cur_deafened) = {
+        let s = model.live.voice.session.read(cx);
+        (s.muted, s.deafened)
+    };
+    let legacy_deafen = !mic_persisted && deafened && !cur_deafened;
+    let legacy_mute = !mic_persisted && !deafened && muted && !cur_muted;
     cx.defer(move |cx| {
         log::info!(
-            "[update] rejoining voice channel {} on server {} (muted={}, deafened={})",
+            "[update] rejoining voice channel {} on server {} (muted={}, deafened={}, mic_persisted={})",
             channel_id,
             server.wire(),
-            muted,
-            deafened
+            cur_muted || legacy_mute || legacy_deafen,
+            cur_deafened || legacy_deafen,
+            mic_persisted,
         );
-        if deafened {
-            decibell_model::actions::voice::set_deafen(true, cx);
-        } else if muted {
-            decibell_model::actions::voice::set_mute(true, cx);
+        if legacy_deafen || legacy_mute {
+            // Upgrading from a build that didn't persist self mute/deafen in config.json:
+            // apply and await the saved mic state before joining so the join packet carries it.
+            cx.spawn(async move |cx| {
+                if legacy_deafen {
+                    let _ = decibell_core::api::voice::set_voice_deafen(
+                        decibell_core::api::voice::SetVoiceDeafenArgs { deafened: true },
+                    )
+                    .await;
+                } else if legacy_mute {
+                    let _ = decibell_core::api::voice::set_voice_mute(
+                        decibell_core::api::voice::SetVoiceMuteArgs { muted: true },
+                    )
+                    .await;
+                }
+                cx.update(|cx| {
+                    decibell_model::actions::servers::open_server(server, cx);
+                    decibell_model::actions::voice::click_voice_channel(server, channel_id, cx);
+                });
+            })
+            .detach();
+        } else {
+            decibell_model::actions::servers::open_server(server, cx);
+            decibell_model::actions::voice::click_voice_channel(server, channel_id, cx);
         }
-        decibell_model::actions::servers::open_server(server, cx);
-        decibell_model::actions::voice::click_voice_channel(server, channel_id, cx);
     });
 }
 

@@ -142,6 +142,11 @@ pub struct VoiceRejoin {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// True when the saving build already persisted `self_muted` / `self_deafened` in
+    /// `config.json` (restored at boot before sign-in), so rejoin trusts the live mic state
+    /// instead of re-applying `muted` / `deafened` from this file.
+    #[serde(default)]
+    pub mic_persisted: bool,
     pub saved_at: u64,
 }
 
@@ -677,6 +682,7 @@ mod rejoin_tests {
             channel_id: "lounge".into(),
             muted: true,
             deafened: false,
+            mic_persisted: true,
             saved_at: 10_000,
         };
         rec.write(dir.path());

@@ -485,6 +485,26 @@ pub async fn set_voice_mic(args: SetVoiceMicArgs) -> Result<(), CoreError> {
     .await
 }
 
+/// Persist the user's mute/deafen switches to `config.json` so they survive restarts.
+/// No-op when `BootConfig` hasn't been initialized (unit tests).
+fn persist_mic_state(mic: crate::media::mic_state::MicState) {
+    if state::boot_opt().is_none() {
+        return;
+    }
+    let self_muted = mic.muted_before_deafen();
+    let self_deafened = mic.deafened();
+    if let Err(e) = config::update_settings(|s| {
+        if s.self_muted == self_muted && s.self_deafened == self_deafened {
+            return false;
+        }
+        s.self_muted = self_muted;
+        s.self_deafened = self_deafened;
+        true
+    }) {
+        log::warn!("[voice] failed to persist mute/deafen state: {e}");
+    }
+}
+
 /// One change of the record (`change_mic`), then its result to every community
 /// (`VOICE_STATE_NOTIFY`) and to the client (`voice_state_changed`).
 async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::MicState) + Send + 'static) -> Result<(), CoreError> {
@@ -492,6 +512,7 @@ async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::M
         let state_arc = state::shared();
         let mut s = state_arc.lock().await;
         let mic = change_mic(&mut s, change);
+        persist_mic_state(mic);
         let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
 
         let clip_opt_out = crate::media::clip::suppress_my_voice_in_others_clips();

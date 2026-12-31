@@ -141,6 +141,14 @@ pub struct AppSettings {
     /// a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]
     pub agc_enabled: bool,
+    /// Persisted self-mute choice (`MicState::muted_before_deafen`), restored across restarts.
+    /// Kept separate from `self_deafened` so undeafening after a restart restores the user's
+    /// prior mute choice.
+    #[serde(default)]
+    pub self_muted: bool,
+    /// Persisted self-deafen state (`MicState::deafened`), restored across restarts.
+    #[serde(default)]
+    pub self_deafened: bool,
     /// Per-user volume in dB by account uid (decimal). 0 = default,
     /// negative = quieter, positive = louder. (The name-keyed
     /// `user_volumes` / `local_muted_users` it replaced are dropped: a name
@@ -1183,6 +1191,22 @@ pub fn save(credentials: Option<&Credentials>, settings: &AppSettings) -> Result
     save_at(&config_path(), &CredKeys::current(), credentials, settings)
 }
 
+/// Atomically mutate `AppSettings` on disk under `SAVE_LOCK`, preserving saved credentials,
+/// `device_id`, and any fields written by concurrent saves. Return `false` from `f` to skip
+/// writing when nothing changed.
+pub fn update_settings(f: impl FnOnce(&mut AppSettings) -> bool) -> Result<(), String> {
+    update_settings_at(&config_path(), f)
+}
+
+fn update_settings_at(path: &Path, f: impl FnOnce(&mut AppSettings) -> bool) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = read_file(path).ok().flatten().unwrap_or_default();
+    if !f(&mut config.settings) {
+        return Ok(());
+    }
+    write_file(path, &config)
+}
+
 fn save_at(
     path: &Path,
     keys: &CredKeys,
@@ -1772,5 +1796,34 @@ mod tests {
         assert_eq!(clamped.stream.placement.offset_y, 16.0);
         assert!((clamped.style.opacity - 0.82).abs() < 1e-6);
         assert!((clamped.style.scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn self_mute_and_deafen_persist_and_preserve_other_fields() {
+        let path = tmp_config("self-mute-deafen");
+        let k = keys(false);
+        let c = creds();
+        let initial = AppSettings {
+            input_volume: 1.4,
+            ..AppSettings::default()
+        };
+        assert!(!initial.self_muted);
+        assert!(!initial.self_deafened);
+        save_at(&path, &k, Some(&c), &initial).unwrap();
+
+        update_settings_at(&path, |s| {
+            s.self_muted = true;
+            s.self_deafened = true;
+            true
+        })
+        .unwrap();
+
+        let loaded = load_at(&path, &k).unwrap();
+        assert_eq!(loaded.credentials, Some(c));
+        assert_eq!(loaded.settings.input_volume, 1.4);
+        assert!(loaded.settings.self_muted);
+        assert!(loaded.settings.self_deafened);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
