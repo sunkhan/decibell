@@ -119,11 +119,20 @@ pub async fn start_capture(
         // at encode time (NVENC takes BGRA at any size and scales for free).
         let width = output_w as u32;
         let height = output_h as u32;
+        let target_fps = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+            config.target_fps.clamp(1, 240),
+        ));
+        let fps_setter = {
+            let tfps = target_fps.clone();
+            super::capture::CaptureFpsSetter::new(move |fps| {
+                tfps.store(fps.clamp(1, 240), std::sync::atomic::Ordering::Relaxed);
+            })
+        };
 
         std::thread::Builder::new()
             .name("decibell-wlr-screencopy".to_string())
             .spawn(move || {
-                if let Err(e) = capture_loop(conn, output, config, tx) {
+                if let Err(e) = capture_loop(conn, output, config, target_fps, tx) {
                     log::info!("[wlr-screencopy] capture loop ended: {}", e);
                 }
             })
@@ -139,6 +148,7 @@ pub async fn start_capture(
             // as an unexplained capture failure.
             end: Default::default(),
             stopper: None,
+            fps_setter: Some(fps_setter),
         })
     })
     .await
@@ -469,6 +479,7 @@ fn capture_loop(
     conn: Connection,
     output: wl_output::WlOutput,
     config: CaptureConfig,
+    target_fps: std::sync::Arc<std::sync::atomic::AtomicU32>,
     tx: SyncSender<RawFrame>,
 ) -> Result<(), String> {
     let display = conn.display();
@@ -490,11 +501,8 @@ fn capture_loop(
     // shortfall — 60fps target landing on 56fps, 120fps on ~112fps.
     // Tracking the absolute deadline lets short-cycle catch-ups cancel
     // out long-cycle over-sleeps so the average rate hits target exactly.
-    let frame_interval = if config.target_fps > 0 {
-        Duration::from_micros(1_000_000 / config.target_fps as u64)
-    } else {
-        Duration::from_millis(16)
-    };
+    let mut current_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 240);
+    let mut frame_interval = Duration::from_micros(1_000_000 / current_fps as u64);
     // zwlr_screencopy capture_output's first arg is overlay_cursor (1 =
     // composite the cursor into the frame, 0 = omit).
     let overlay_cursor: i32 = if config.include_cursor { 1 } else { 0 };
@@ -539,6 +547,13 @@ fn capture_loop(
     log::info!("[wlr-screencopy] capture loop started, target {}fps", config.target_fps);
 
     loop {
+        let desired_fps = target_fps.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 240);
+        if desired_fps != current_fps {
+            current_fps = desired_fps;
+            frame_interval = Duration::from_micros(1_000_000 / current_fps as u64);
+            next_emit_target = Instant::now() + frame_interval;
+            log::info!("[wlr-screencopy] updated capture cadence to {current_fps} fps");
+        }
         // First-iteration bootstrap: queue the very first capture.
         if in_flight.is_none() {
             let f = mgr.capture_output(overlay_cursor, &output, &qh, ());

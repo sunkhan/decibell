@@ -23,7 +23,7 @@ use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
 use decibell_ui::{
     ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, SectionLabel, Segment,
-    SegmentedControl, Side, Slider, hsla,
+    SegmentedControl, Side, Slider, Spinner, Switch, hsla,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
@@ -601,10 +601,12 @@ impl PanelPopovers {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let ui = VoiceUi::global(cx);
+        let encoders = crate::codecs::Encoders::global(cx);
         let spatial = cx.new(SpatialStage::new);
         let mut watch = Watch::new();
         watch
             .store(&ui, cx)
+            .store_if(&encoders, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamControls(_))))
             .store_if(&model.live.voice.stats, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::Stats(_))))
             .store_if(&model.live.voice.devices, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::Devices { .. })))
             .store_if(&model.settings, cx, |this: &mut Self, _, cx| this.ui.read(cx).popover.is_some())
@@ -811,6 +813,8 @@ impl Render for PanelPopovers {
         let body: Option<AnyElement> = match popover {
             None => None,
             Some(PanelPopover::Stats(anchor)) => Some(stats_popover(anchor, cx).into_any_element()),
+            Some(PanelPopover::StreamControls(anchor)) if live => Some(stream_controls_popover(anchor, window, cx).into_any_element()),
+            Some(PanelPopover::StreamControls(_)) => None,
             Some(PanelPopover::Devices { input, anchor }) => Some(device_menu(input, anchor, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(anchor)) if live => Some(stream_audio_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(_)) => None,
@@ -1220,6 +1224,237 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
         point(anchor.left(), anchor.top()),
         Side::Above,
         toggles_device_menu(anchor),
+        content,
+        cx,
+    )
+}
+
+/// Compact on-the-go stream controls popover anchored to the lit Stream button (user panel,
+/// voice dock, DM call dock, or top stream banner): Resolution, FPS, Share sound toggle,
+/// Change source, and Stop streaming.
+fn stream_controls_popover(anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<PanelPopovers>) -> impl IntoElement + use<> {
+    use decibell_model::live::voice::go_live::{StreamQuality, StreamResolution, StreamSettings, step_bitrate};
+
+    let model = Model::global(cx).clone();
+    let s = StreamSettings::of(model.settings.read(cx).get());
+    let (live_spec, reconfiguring, is_window) = {
+        let own = model.live.voice.own_stream.read(cx);
+        let spec = own
+            .live()
+            .map(|l| {
+                if l.height > 0 {
+                    SharedString::from(format!("{}p · {} fps", l.height, l.fps))
+                } else {
+                    SharedString::from(format!("{} fps", l.fps))
+                }
+            })
+            .unwrap_or_default();
+        (spec, own.reconfiguring, own.source_is_window)
+    };
+    let encoders = crate::codecs::Encoders::global(cx).read(cx);
+    let sound_available = actions::voice::can_pick_stream_audio_apps();
+    let share_audio = sound_available && s.share_audio;
+    let may_not_keep_up = encoders.may_not_keep_up(&s);
+    let theme = cx.theme();
+
+    let resolution = SegmentedControl::new(
+        "stream-controls-resolution",
+        [StreamResolution::P720, StreamResolution::P1080, StreamResolution::P1440, StreamResolution::Source]
+            .into_iter()
+            .map(|r| Segment::new(r, r.label()).disabled(!encoders.can_encode(r, s.fps)))
+            .collect(),
+        s.resolution,
+    )
+    .probe("stream-controls-resolution")
+    .disabled(reconfiguring)
+    .on_change(|v, _, cx| {
+        let v = *v;
+        actions::voice::update_stream_settings(
+            |st| {
+                st.resolution = v;
+                if st.quality != StreamQuality::Custom {
+                    st.video_bitrate_kbps = step_bitrate(v, st.quality);
+                }
+            },
+            cx,
+        );
+        actions::voice::update_live_stream_params(cx);
+    });
+
+    let fps = SegmentedControl::new(
+        "stream-controls-fps",
+        [5u32, 15, 30, 60, 120]
+            .into_iter()
+            .map(|f| Segment::new(f, SharedString::from(f.to_string())).disabled(!encoders.can_encode(s.resolution, f)))
+            .collect(),
+        s.fps,
+    )
+    .probe("stream-controls-fps")
+    .disabled(reconfiguring)
+    .on_change(|v, _, cx| {
+        let v = *v;
+        actions::voice::update_stream_settings(|st| st.fps = v, cx);
+        actions::voice::update_live_stream_params(cx);
+    });
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(Label::new("STREAM CONTROLS").size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(reconfiguring, |this| this.child(Spinner::ring().size(px(11.)).color(theme.color_accent)))
+                .child(
+                    Label::new(if reconfiguring { SharedString::new_static("Updating…") } else { live_spec })
+                        .size(11.)
+                        .weight(500.)
+                        .color(if reconfiguring { theme.color_accent_bright } else { theme.color_text_secondary })
+                        .nowrap(),
+                ),
+        );
+
+    let sound_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border_divider)
+        .bg(theme.color_bg_light)
+        .px_2p5()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::SettingsSpeaker)
+                        .size(px(15.))
+                        .color(if share_audio { theme.color_accent } else { theme.color_text_muted }),
+                )
+                .child(Label::new("Share sound").size(13.).weight(500.).color(theme.color_text_primary)),
+        )
+        .child(
+            div()
+                .relative()
+                .children(decibell_shell::probes::probe("stream-controls-sound"))
+                .child(
+                    Switch::new("stream-controls-sound", share_audio)
+                        .disabled(!sound_available)
+                        .on_toggle(|on, _, cx| actions::voice::set_live_stream_audio(*on, cx)),
+                ),
+        );
+
+    let change_source = div()
+        .id("stream-controls-change-source")
+        .group("stream-controls-change-source")
+        .relative()
+        .children(decibell_shell::probes::probe("stream-controls-change-source"))
+        .flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .px_2p5()
+        .py_2()
+        .hover(|st| st.bg(theme.color_surface_hover))
+        .cursor_pointer()
+        .on_click(|_: &ClickEvent, _, cx| {
+            close_popover(cx);
+            if crate::sources::supported() {
+                crate::state::open_go_live_switch_source(cx);
+            } else {
+                actions::voice::switch_stream_source(None, None, None, false, None, cx);
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Icon::new(if is_window { IconName::SettingsAppWindow } else { IconName::SettingsMonitor })
+                        .size(px(15.))
+                        .color(theme.color_text_secondary)
+                        .group_hover("stream-controls-change-source", theme.color_text_bright),
+                )
+                .child(Label::new("Change source").size(13.).weight(500.).color(theme.color_text_primary)),
+        )
+        .child(
+            Icon::new(IconName::ChevronRight)
+                .size(px(13.))
+                .color(theme.color_text_muted)
+                .group_hover("stream-controls-change-source", theme.color_text_primary),
+        );
+
+    let stop_row = div()
+        .id("stream-controls-stop")
+        .relative()
+        .children(decibell_shell::probes::probe("stream-controls-stop"))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .px_2p5()
+        .py_2()
+        .hover(|st| st.bg(theme.color_error.opacity(0.12)))
+        .cursor_pointer()
+        .on_click(|_: &ClickEvent, _, cx| {
+            close_popover(cx);
+            actions::voice::stop_stream(cx);
+        })
+        .child(Icon::new(IconName::StageStopShare).size(px(15.)).color(theme.color_error))
+        .child(Label::new("Stop streaming").size(13.).weight(500.).color(theme.color_error));
+
+    let content = div()
+        .w(px(284.))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(Label::new("Resolution").size(11.5).weight(500.).color(theme.color_text_secondary))
+                .child(resolution),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(Label::new("Frame rate").size(11.5).weight(500.).color(theme.color_text_secondary))
+                .child(fps)
+                .when(may_not_keep_up, |this| {
+                    this.child(Label::new(crate::go_live::FPS_NOTE).size(11.).line_height(15.5).color(theme.color_text_muted))
+                }),
+        )
+        .child(sound_row)
+        .child(div().h(px(1.)).bg(theme.color_border_divider))
+        .child(div().flex().flex_col().gap_0p5().child(change_source).child(stop_row))
+        .into_any_element();
+
+    let viewport = decibell_ui::visible_window_bounds(window, cx);
+    let est = px(310.);
+    let above = anchor.bottom() + est + px(8.) > viewport.bottom() && anchor.top() - viewport.top() > est;
+    let at = if above { point(anchor.left(), anchor.top() - px(8.)) } else { point(anchor.left(), anchor.bottom() + px(8.)) };
+    floating(
+        "stream-controls",
+        at,
+        if above { Side::Above } else { Side::Below },
+        press_in(anchor, MouseButton::Left),
         content,
         cx,
     )

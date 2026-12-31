@@ -7,15 +7,20 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::capture::{
-    CaptureConfig, CaptureEnd, CaptureEndSlot, CaptureOutput, CaptureSource, CaptureSourceType,
-    CaptureStopper, DmaBufFrame, RawFrame, RawFramePool,
+    CaptureConfig, CaptureEnd, CaptureEndSlot, CaptureFpsSetter, CaptureOutput, CaptureSource,
+    CaptureSourceType, CaptureStopper, DmaBufFrame, RawFrame, RawFramePool,
 };
+
+enum PipeWireCmd {
+    Quit,
+    SetFps(u32),
+}
 use crate::remote_input::inject_linux::{
     is_wayland_session, WaylandPortalContext, WaylandPortalSession,
 };
@@ -117,26 +122,41 @@ pub async fn start_capture(
         let needs_resolution = config.target_width == 0 || config.target_height == 0;
         let known_dims = (config.target_width, config.target_height);
 
-        // Ending the capture from another thread: a message on this channel
-        // quits the PipeWire main loop. A paused stream never runs process(),
-        // so it would never notice a dropped frame receiver by itself.
-        let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-        let stopper = CaptureStopper::new(move || {
-            let _ = quit_tx.send(());
-        });
+        // Ending or re-pacing the capture from another thread: messages on
+        // this channel run on the PipeWire main loop. A paused stream never
+        // runs process(), so it would never notice a dropped frame receiver.
+        let (cmd_tx, cmd_rx) = pw::channel::channel::<PipeWireCmd>();
+        let target_fps = Arc::new(AtomicU32::new(config.target_fps.clamp(1, 240)));
+        let stopper = {
+            let tx = cmd_tx.clone();
+            CaptureStopper::new(move || {
+                let _ = tx.send(PipeWireCmd::Quit);
+            })
+        };
+        let fps_setter = {
+            let tx = cmd_tx;
+            let tfps = target_fps.clone();
+            CaptureFpsSetter::new(move |fps| {
+                let clamped = fps.clamp(1, 240);
+                tfps.store(clamped, Ordering::Relaxed);
+                let _ = tx.send(PipeWireCmd::SetFps(clamped));
+            })
+        };
         let end = Arc::new(CaptureEndSlot::default());
         // Dropped when the capture thread exits; ends the Session.Closed watch.
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let watch_conn = dbus_conn.inner().clone();
 
         let thread_end = end.clone();
+        let thread_fps = target_fps.clone();
         std::thread::Builder::new()
             .name("decibell-capture".to_string())
             .spawn(move || {
                 let _done = done_tx;
                 let loop_end = thread_end.clone();
                 if let Err(e) = pipewire_capture_loop(
-                    pw_fd, node_id, tx, gpu_tx, config, dbus_conn, dim_tx, quit_rx, loop_end,
+                    pw_fd, node_id, tx, gpu_tx, config, thread_fps, dbus_conn, dim_tx, cmd_rx,
+                    loop_end,
                 ) {
                     log::warn!("[capture] Capture loop error: {}", e);
                     thread_end.record(CaptureEnd::Failed(e));
@@ -186,6 +206,7 @@ pub async fn start_capture(
             gpu_receiver: Some(gpu_rx),
             end: end.clone(),
             stopper: Some(stopper.clone()),
+            fps_setter: Some(fps_setter),
         };
         Ok((output, (watch_conn, session, end, stopper, done_rx)))
     })
@@ -710,6 +731,8 @@ struct CaptureData {
     target_height: u32,
     frame_count: u64,
     pacer: FramePacer,
+    pacer_fps: u32,
+    target_fps: Arc<AtomicU32>,
     start: Instant,
     quit_mainloop: pw::main_loop::MainLoopWeak,
     /// Oneshot sender for resolved dimensions (used when target is 0x0 "source" quality).
@@ -738,6 +761,11 @@ struct FramePacer {
 impl FramePacer {
     fn new(fps: u32) -> Self {
         FramePacer { interval_us: 1_000_000 / fps.max(1) as u64, next_due_us: 0 }
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        self.interval_us = 1_000_000 / fps.max(1) as u64;
+        self.next_due_us = 0;
     }
 
     /// Whether a frame arriving at `now_us` should be sent.
@@ -1147,9 +1175,10 @@ fn pipewire_capture_loop(
     tx: SyncSender<RawFrame>,
     gpu_tx: SyncSender<DmaBufFrame>,
     config: CaptureConfig,
+    target_fps: Arc<AtomicU32>,
     _dbus_conn: zbus::blocking::Connection, // kept alive to preserve portal session
     dim_tx: std::sync::mpsc::SyncSender<(u32, u32)>,
-    quit_rx: pw::channel::Receiver<()>,
+    cmd_rx: pw::channel::Receiver<PipeWireCmd>,
     end: Arc<CaptureEndSlot>,
 ) -> Result<(), String> {
     // 0 means "source resolution" — will be resolved in param_changed once
@@ -1170,16 +1199,6 @@ fn pipewire_capture_loop(
         .map_err(|e| format!("PW Context: {:?}", e))?;
     let core = context.connect_fd_rc(fd, None)
         .map_err(|e| format!("PW connect_fd: {:?}", e))?;
-
-    // The stopper (stream stop, the portal session closing) quits the loop.
-    let _quit = quit_rx.attach(mainloop.loop_(), {
-        let ml = mainloop.downgrade();
-        move |()| {
-            if let Some(ml) = ml.upgrade() {
-                ml.quit();
-            }
-        }
-    });
 
     // The connection to PipeWire itself breaking (daemon restart, the remote
     // revoked) ends the capture.
@@ -1213,6 +1232,7 @@ fn pipewire_capture_loop(
         })
         .register();
 
+    let initial_fps = target_fps.load(Ordering::Relaxed).clamp(1, 240);
     let data = CaptureData {
         format: Default::default(),
         tx,
@@ -1221,7 +1241,9 @@ fn pipewire_capture_loop(
         target_width,
         target_height,
         frame_count: 0,
-        pacer: FramePacer::new(config.target_fps),
+        pacer: FramePacer::new(initial_fps),
+        pacer_fps: initial_fps,
+        target_fps,
         start: Instant::now(),
         quit_mainloop: mainloop.downgrade(),
         dim_tx: Some(dim_tx),
@@ -1242,6 +1264,42 @@ fn pipewire_capture_loop(
         },
     )
     .map_err(|e| format!("PW Stream: {:?}", e))?;
+
+    let prefer_dmabuf = std::env::var_os("DECIBELL_TRY_DMABUF").is_some();
+
+    // Control commands from outside: Quit ends the loop; SetFps updates
+    // VideoMaxFramerate in-place without closing the portal session.
+    let _cmd = cmd_rx.attach(mainloop.loop_(), {
+        let ml = mainloop.downgrade();
+        let stream_ctl = stream.clone();
+        move |cmd| match cmd {
+            PipeWireCmd::Quit => {
+                if let Some(ml) = ml.upgrade() {
+                    ml.quit();
+                }
+            }
+            PipeWireCmd::SetFps(fps) => {
+                let shm_bytes = build_format_pod(target_width, target_height, fps, false);
+                let dmabuf_bytes = build_format_pod(target_width, target_height, fps, true);
+                let mut params = if prefer_dmabuf {
+                    [
+                        Pod::from_bytes(&dmabuf_bytes).unwrap(),
+                        Pod::from_bytes(&shm_bytes).unwrap(),
+                    ]
+                } else {
+                    [
+                        Pod::from_bytes(&shm_bytes).unwrap(),
+                        Pod::from_bytes(&dmabuf_bytes).unwrap(),
+                    ]
+                };
+                if let Err(e) = stream_ctl.update_params(&mut params) {
+                    log::warn!("[capture] PipeWire SetFps({fps}) update_params failed: {:?}", e);
+                } else {
+                    log::info!("[capture] PipeWire updated VideoMaxFramerate to {fps} fps");
+                }
+            }
+        }
+    });
 
     let mainloop_weak = mainloop.downgrade();
 
@@ -1392,6 +1450,11 @@ fn pipewire_capture_loop(
             };
 
             // Rate-limit to the target FPS (see FramePacer).
+            let desired_fps = data.target_fps.load(Ordering::Relaxed).clamp(1, 240);
+            if desired_fps != data.pacer_fps {
+                data.pacer_fps = desired_fps;
+                data.pacer.set_fps(desired_fps);
+            }
             let now_us = data.start.elapsed().as_micros() as u64;
             if !data.pacer.is_due(now_us) {
                 data.diag_rate_limited = data.diag_rate_limited.saturating_add(1);
@@ -1575,17 +1638,8 @@ fn pipewire_capture_loop(
     // EGL to read. NVENC consumes BGRA and converts to NV12 internally on
     // the GPU, so per-frame CPU cost is one memcpy out of the PipeWire
     // buffer — a few ms at 1080p.
-    let shm_bytes = build_format_pod(target_width, target_height, config.target_fps, false);
-    let dmabuf_bytes = build_format_pod(target_width, target_height, config.target_fps, true);
-    // Format-pod order = producer preference. SHM-first (default) is the
-    // known-safe path. Setting DECIBELL_TRY_DMABUF=1 offers DMA-BUF first
-    // to probe what this compositor/driver negotiates — the log line
-    // "Negotiated format: ... dmabuf=<bool> modifier=0x<...>" then tells us
-    // whether KDE+NVIDIA hands out a LINEAR (mmappable; green light for
-    // CUDA zero-copy) or tiled DMA-BUF (the NVIDIA+Wayland+portal
-    // limitation — process() will bail with a FATAL note). Reversible:
-    // unset the env var to return to SHM.
-    let prefer_dmabuf = std::env::var_os("DECIBELL_TRY_DMABUF").is_some();
+    let shm_bytes = build_format_pod(target_width, target_height, initial_fps, false);
+    let dmabuf_bytes = build_format_pod(target_width, target_height, initial_fps, true);
     if prefer_dmabuf {
         log::info!("[capture] DECIBELL_TRY_DMABUF set — offering DMA-BUF before SHM");
     }

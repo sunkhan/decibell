@@ -73,6 +73,7 @@ const RING_SLOTS: usize = 4;
 pub struct Capture {
     stop: Arc<AtomicBool>,
     frames_dropped: Arc<AtomicU32>,
+    target_fps: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
     /// The source's size when the capture started.
     size: (u32, u32),
@@ -92,10 +93,12 @@ impl Capture {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let frames_dropped = Arc::new(AtomicU32::new(0));
+        let target_fps = Arc::new(AtomicU32::new(fps.clamp(1, 240)));
         let device = gpu.device.clone();
         let context = gpu.context.clone();
         let stop_t = stop.clone();
         let drops_t = frames_dropped.clone();
+        let fps_t = target_fps.clone();
 
         // The thread signals whether duplication came up (or the exact
         // failure) so monitor capture can degrade to WGC.
@@ -115,7 +118,7 @@ impl Capture {
                         stop_t,
                         drops_t,
                         include_cursor,
-                        fps,
+                        fps_t,
                         &ready_tx,
                     )
                 }));
@@ -135,6 +138,7 @@ impl Capture {
             Ok(Ok(size)) => Ok(Self {
                 stop,
                 frames_dropped,
+                target_fps,
                 thread: Some(thread),
                 size,
             }),
@@ -149,6 +153,10 @@ impl Capture {
                 Err("desktop duplication setup timed out".to_string())
             }
         }
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        self.target_fps.store(fps.clamp(1, 240), Ordering::Relaxed);
     }
 
     pub fn stop(mut self) {
@@ -427,7 +435,7 @@ fn run_capture_thread(
     stop: Arc<AtomicBool>,
     drops: Arc<AtomicU32>,
     include_cursor: bool,
-    fps: u32,
+    target_fps: Arc<AtomicU32>,
     ready_tx: &mpsc::SyncSender<Result<(u32, u32), String>>,
 ) -> Result<(), String> {
     let first = open_duplication(device, monitor_idx)?;
@@ -469,7 +477,8 @@ fn run_capture_thread(
     // earlier version dropped frames that arrived before the send was
     // due and went choppy whenever the game's presents ran out of phase
     // with the schedule). Mouse-only updates cost nothing but metadata.
-    let frame_interval = Duration::from_micros(1_000_000 / fps.clamp(1, 240) as u64);
+    let mut current_fps = target_fps.load(Ordering::Relaxed).clamp(1, 240);
+    let mut frame_interval = Duration::from_micros(1_000_000 / current_fps as u64);
     let mut have_clean = false;
     // Fold the next frame whatever its present info says (first frame of
     // a fresh duplication carries the whole desktop).
@@ -500,6 +509,13 @@ fn run_capture_thread(
     let mut tele_send_max_us = 0u128;
 
     while !stop.load(Ordering::Relaxed) {
+        let desired_fps = target_fps.load(Ordering::Relaxed).clamp(1, 240);
+        if desired_fps != current_fps {
+            current_fps = desired_fps;
+            frame_interval = Duration::from_micros(1_000_000 / current_fps as u64);
+            next_due = Instant::now();
+            log::info!("[capture_dxgi] updated capture cadence to {current_fps} fps");
+        }
         if let Some(d) = dup.as_ref() {
             // Wake for the next deadline (≤ 8ms) or a desktop change,
             // whichever comes first — a fixed 8ms wait would let sends

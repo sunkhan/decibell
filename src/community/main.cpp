@@ -7093,15 +7093,35 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
     chatproj::ClipRegisterResult clip_reg;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Enforce stream limit (0 = unlimited)
-        if (max_streams_per_channel_ > 0 && active_streams_[channel_id].size() >= max_streams_per_channel_) {
+        auto& ch_streams = active_streams_[channel_id];
+        auto existing = ch_streams.find(session->get_uid());
+        const bool is_update = existing != ch_streams.end();
+        // Enforce stream limit (0 = unlimited) only when starting a new stream;
+        // an already-live streamer updating resolution/FPS/source/audio in place
+        // keeps their slot and existing watchers.
+        if (!is_update && max_streams_per_channel_ > 0 && ch_streams.size() >= max_streams_per_channel_) {
             std::cout << "[Community] Stream limit reached in " << channel_id << ", rejecting " << session->get_username() << "\n";
             return;
         }
         if (clip_dvr_) {
-            clip_reg = clip_dvr_->register_stream(
-                channel_id, session->get_uid(), allow_clipping,
-                static_cast<int32_t>(chosen_codec), width, height, source_app);
+            const bool same_dvr_format = is_update
+                && existing->second.clippable
+                && allow_clipping
+                && existing->second.current_codec == chosen_codec
+                && existing->second.width == width
+                && existing->second.height == height;
+            if (same_dvr_format) {
+                // Keep the Live Rewind ring intact when only FPS, audio, or a
+                // same-resolution source changed.
+                clip_dvr_->update_stream_meta(
+                    channel_id, session->get_uid(),
+                    static_cast<int32_t>(chosen_codec), width, height, &source_app);
+                clip_reg.clippable = true;
+            } else {
+                clip_reg = clip_dvr_->register_stream(
+                    channel_id, session->get_uid(), allow_clipping,
+                    static_cast<int32_t>(chosen_codec), width, height, source_app);
+            }
         }
         StreamInfo info;
         info.has_audio = has_audio;
@@ -7123,7 +7143,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         }
         info.owner = session;
         info.owner_name = session->get_username();
-        active_streams_[channel_id][session->get_uid()] = info;
+        ch_streams[session->get_uid()] = std::move(info);
     }
     if (clip_reg.limit_hit) {
         chatproj::Packet np;

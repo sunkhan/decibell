@@ -106,7 +106,9 @@ pub enum PanelAction {
     Latency,
     /// "Stream" while not streaming: the Go Live dialog.
     GoLive,
-    /// The stream-audio button beside Stop.
+    /// "Stream" (or the top stream banner) while live: quick quality / audio / source popover.
+    StreamControls,
+    /// The stream-audio button beside Stream while live.
     StreamAudio,
     /// The Soundboard button beside Stream in the user panel island.
     Soundboard,

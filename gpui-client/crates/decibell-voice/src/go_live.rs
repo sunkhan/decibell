@@ -38,7 +38,7 @@ use gpui::{
 
 use crate::codecs::Encoders;
 use crate::sources::{self, ListedSource, SourceKind};
-use crate::state::VoiceUi;
+use crate::state::{GoLiveMode, VoiceUi};
 
 const BITRATE_MIN: f32 = 1000.;
 const BITRATE_MAX: f32 = 30000.;
@@ -115,6 +115,9 @@ struct GridSource {
     /// A hash of the still's pixels: a listing that brings the same picture changes nothing.
     still_hash: u64,
     icon: Option<Arc<RenderImage>>,
+    /// Raw 32×32 icon pixels so clicking a window can hand an independent `RenderImage`
+    /// to `OwnStream` (decoupled from this dialog's `drop_image` lifecycle).
+    icon_raw: Option<(u32, u32, Vec<u8>)>,
     /// The icon was asked for once (a window without one is not asked every five seconds).
     icon_asked: bool,
 }
@@ -142,6 +145,10 @@ pub struct GoLiveDialog {
     advanced: bool,
     /// The attempt this dialog started (closes when it goes live).
     started: bool,
+    /// True after picking a tile in `GoLiveMode::SwitchSource` (closes when swap finishes).
+    switching: bool,
+    /// Source id currently being switched to (shows spinner on that tile).
+    switching_id: Option<SharedString>,
     /// Bumped on every fresh open so width/drawer transitions begin settled.
     open_gen: u64,
     /// Bumped on each Launch ↔ Settings navigation to trigger a directional entrance.
@@ -207,6 +214,8 @@ impl GoLiveDialog {
             view: GoLiveView::Launch,
             advanced: false,
             started: false,
+            switching: false,
+            switching_id: None,
             open_gen: 0,
             view_gen: 0,
             view_dir: 0.,
@@ -306,6 +315,7 @@ impl GoLiveDialog {
                 still: None,
                 still_hash: 0,
                 icon: None,
+                icon_raw: None,
                 icon_asked: false,
             });
             if entry.name.as_ref() != source.name {
@@ -323,9 +333,13 @@ impl GoLiveDialog {
             }
             if source.kind == SourceKind::Window && !entry.icon_asked {
                 entry.icon_asked = true;
-                if let Some(icon) = source.icon.and_then(render_image) {
-                    entry.icon = Some(icon);
-                    changed = true;
+                if let Some(icon_bmp) = source.icon {
+                    let raw = (icon_bmp.width, icon_bmp.height, icon_bmp.bgra.clone());
+                    if let Some(icon) = render_image(icon_bmp) {
+                        entry.icon = Some(icon);
+                        entry.icon_raw = Some(raw);
+                        changed = true;
+                    }
                 }
             }
             self.sources.push(entry);
@@ -377,11 +391,28 @@ impl GoLiveDialog {
         actions::voice::go_live(cx);
     }
 
-    fn start_with_source(&mut self, id: String, app_name: Option<String>, cx: &mut Context<Self>) {
+    fn pick_source(
+        &mut self,
+        id: String,
+        display_name: SharedString,
+        is_window: bool,
+        icon_raw: Option<(u32, u32, Vec<u8>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let own_icon = icon_raw.and_then(|(width, height, bgra)| render_image(sources::Bitmap { width, height, bgra }));
+        let app_name = is_window.then(|| display_name.to_string());
+        if self.ui.read(cx).go_live_mode == GoLiveMode::SwitchSource {
+            self.switching = true;
+            self.switching_id = Some(SharedString::from(id.clone()));
+            actions::voice::switch_stream_source(Some(id), Some(display_name), app_name, is_window, own_icon, cx);
+            cx.notify();
+            return;
+        }
         let model = Model::global(cx).clone();
         model.live.voice.own_stream.update(cx, |own, cx| {
             own.set_source(Some(id), cx);
             own.set_source_app(app_name, cx);
+            own.set_source_display(Some(display_name), is_window, own_icon, cx);
         });
         self.start_stream(cx);
     }
@@ -521,6 +552,8 @@ impl Render for GoLiveDialog {
             self.view = if forced == Some(true) { GoLiveView::Settings } else { GoLiveView::Launch };
             self.advanced = forced.unwrap_or_else(|| settings(cx).advanced_open);
             self.started = false;
+            self.switching = false;
+            self.switching_id = None;
             self.open_gen = self.open_gen.wrapping_add(1);
             self.view_gen = 0;
             self.view_dir = 0.;
@@ -550,17 +583,34 @@ impl Render for GoLiveDialog {
         self.open = open;
         decibell_shell::probes::flag("go-live-open", open);
         let model = Model::global(cx).clone();
-        let phase = model.live.voice.own_stream.read(cx).phase.clone();
+        let (phase, reconfiguring, error) = {
+            let own = model.live.voice.own_stream.read(cx);
+            (own.phase.clone(), own.reconfiguring, own.error.clone())
+        };
+        let switch_mode = self.ui.read(cx).go_live_mode == GoLiveMode::SwitchSource;
         if open && self.started && matches!(phase, OwnStreamPhase::Live(_)) {
             self.started = false;
             let ui = self.ui.clone();
             cx.defer(move |cx| ui.update(cx, |u, cx| u.close_go_live(cx)));
         }
+        if open && switch_mode && !matches!(phase, OwnStreamPhase::Live(_)) {
+            self.switching = false;
+            self.switching_id = None;
+            let ui = self.ui.clone();
+            cx.defer(move |cx| ui.update(cx, |u, cx| u.close_go_live(cx)));
+        } else if open && self.switching && !reconfiguring {
+            self.switching = false;
+            self.switching_id = None;
+            if error.is_none() {
+                let ui = self.ui.clone();
+                cx.defer(move |cx| ui.update(cx, |u, cx| u.close_go_live(cx)));
+            }
+        }
         let s = settings(cx);
         let sound_available = actions::voice::can_pick_stream_audio_apps();
         let share_audio = sound_available && s.share_audio;
         let split = sources::supported();
-        let starting = phase == OwnStreamPhase::Starting;
+        let starting = phase == OwnStreamPhase::Starting || (switch_mode && reconfiguring);
         self.keep_apps_fresh(open && sound_available, cx);
         self.keep_sources_fresh(open, self.closing, cx);
 
@@ -583,7 +633,6 @@ impl Render for GoLiveDialog {
             return modal.into_any_element();
         }
 
-        let error = model.live.voice.own_stream.read(cx).error.clone();
         let visible = decibell_ui::visible_window_bounds(window, cx);
         let max_h = visible.size.height - px(48.);
         let avail_w = (f32::from(visible.size.width) - 48.).max(320.);
@@ -734,6 +783,7 @@ impl GoLiveDialog {
             .child(tab_button(SourceKind::Screen, "Screens", IconName::SettingsMonitor))
             .child(tab_button(SourceKind::Window, "Windows", IconName::SettingsAppWindow));
 
+        let switch_mode = self.ui.read(cx).go_live_mode == GoLiveMode::SwitchSource;
         let header = div()
             .flex()
             .flex_none()
@@ -752,14 +802,14 @@ impl GoLiveDialog {
                     .items_baseline()
                     .gap_2p5()
                     .child(
-                        Label::new("Go live")
+                        Label::new(if switch_mode { "Change stream source" } else { "Go live" })
                             .font(FontRole::Display)
                             .size(15.)
                             .weight(600.)
                             .tracking(theme.palette.tracking_title)
                             .color(theme.color_text_bright),
                     )
-                    .children(destination_inline(cx)),
+                    .children((!switch_mode).then(|| destination_inline(cx)).flatten()),
             )
             .child(
                 div()
@@ -857,7 +907,24 @@ impl GoLiveDialog {
                                     .truncate(),
                             ),
                     )
-                    .child(
+                    .child(if switch_mode {
+                        let cancel_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
+                        div()
+                            .id("go-live-switch-cancel")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .rounded(theme.radius_sm)
+                            .border_1()
+                            .border_color(theme.color_border)
+                            .px_3()
+                            .py_1p5()
+                            .hover(|st| st.bg(theme.color_surface_hover))
+                            .cursor_pointer()
+                            .on_click(cancel_click)
+                            .child(Label::new("Cancel").size(12.5).weight(500.).color(theme.color_text_primary))
+                            .into_any_element()
+                    } else {
                         div()
                             .flex()
                             .flex_none()
@@ -866,8 +933,9 @@ impl GoLiveDialog {
                             .child(quick_sound_button(sound_available, share_audio, starting, cx))
                             .child(quick_cursor_button(s.include_cursor, starting, cx))
                             .child(quick_clip_button(s.allow_clipping, starting, cx))
-                            .child(settings_button(true, starting, open_settings, cx)),
-                    ),
+                            .child(settings_button(true, starting, open_settings, cx))
+                            .into_any_element()
+                    }),
             );
 
         let slide_x = 16. * self.view_dir * (1. - view_t);
@@ -1366,6 +1434,7 @@ impl GoLiveDialog {
         tab_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let switch_mode = self.ui.read(cx).go_live_mode == GoLiveMode::SwitchSource;
         let theme = cx.theme();
         let style = theme.style;
         let tab = self.source_tab;
@@ -1429,7 +1498,13 @@ impl GoLiveDialog {
                 .grid_cols(columns)
                 .gap_2p5()
                 .children(shown.into_iter().map(|source| {
-                    let is_starting_this = starting && picked.as_deref() == Some(source.id.as_ref());
+                    let is_current_live = switch_mode && picked.as_deref() == Some(source.id.as_ref());
+                    let is_starting_this = starting
+                        && if switch_mode {
+                            self.switching_id.as_deref() == Some(source.id.as_ref())
+                        } else {
+                            picked.as_deref() == Some(source.id.as_ref())
+                        };
                     let dimmed = starting && !is_starting_this;
                     let id = source.id.clone();
                     let group = SharedString::from(format!("source:{id}"));
@@ -1465,7 +1540,12 @@ impl GoLiveDialog {
                                     .gap_2()
                                     .bg(gpui::black().opacity(0.75))
                                     .child(Spinner::ring().size(px(14.)).color(on_accent))
-                                    .child(Label::new("Starting…").size(12.).weight(500.).color(on_accent)),
+                                    .child(
+                                        Label::new(if switch_mode { "Switching…" } else { "Starting…" })
+                                            .size(12.)
+                                            .weight(500.)
+                                            .color(on_accent),
+                                    ),
                             )
                         });
 
@@ -1480,13 +1560,22 @@ impl GoLiveDialog {
                                     IconName::SettingsAppWindow
                                 })
                                 .size(px(13.))
-                                .color(if is_starting_this { accent } else { theme.color_text_muted }),
+                                .color(if is_starting_this || is_current_live { accent } else { theme.color_text_muted }),
                             )
                             .into_any_element(),
                     };
 
                     let tile_id = id.clone();
-                    let tile_app = (source.kind == SourceKind::Window).then(|| source.name.to_string());
+                    let tile_name = source.name.clone();
+                    let tile_is_window = source.kind == SourceKind::Window;
+                    let tile_icon_raw = source.icon_raw.clone();
+                    let action_label = if is_current_live {
+                        "Live"
+                    } else if switch_mode {
+                        "Switch"
+                    } else {
+                        "Share"
+                    };
                     div()
                         .id(SharedString::from(format!("source-tile:{id}")))
                         .group(group.clone())
@@ -1497,16 +1586,19 @@ impl GoLiveDialog {
                         .overflow_hidden()
                         .rounded(theme.radius_md)
                         .border_1()
-                        .border_color(if is_starting_this { hover_border } else { theme.color_border_divider })
-                        .bg(if is_starting_this { hover_bg } else { theme.color_bg_light })
+                        .border_color(if is_starting_this || is_current_live { hover_border } else { theme.color_border_divider })
+                        .bg(if is_starting_this || is_current_live { hover_bg } else { theme.color_bg_light })
                         .when(dimmed, |this| this.opacity(0.45))
                         .when(!starting, |this| {
                             this.cursor_pointer()
                                 .hover(move |st| st.bg(hover_bg).border_color(hover_border))
                                 .on_click(move |_: &ClickEvent, _, cx| {
                                     let id = tile_id.to_string();
-                                    let app = tile_app.clone();
-                                    let _ = this_entity.update(cx, |dialog, cx| dialog.start_with_source(id, app, cx));
+                                    let name = tile_name.clone();
+                                    let icon_raw = tile_icon_raw.clone();
+                                    let _ = this_entity.update(cx, |dialog, cx| {
+                                        dialog.pick_source(id, name, tile_is_window, icon_raw, cx)
+                                    });
                                 })
                         })
                         .tooltip(title_tooltip(source.name.clone()))
@@ -1533,7 +1625,7 @@ impl GoLiveDialog {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .text_color(if is_starting_this { bright } else { theme.color_text_primary })
+                                                .text_color(if is_starting_this || is_current_live { bright } else { theme.color_text_primary })
                                                 .group_hover(group.clone(), move |st| st.text_color(bright))
                                                 .child(Label::new(source.name.clone()).size(12.5).weight(500.).truncate()),
                                         ),
@@ -1541,12 +1633,12 @@ impl GoLiveDialog {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_color(if is_starting_this { accent_bright } else { theme.color_text_faint })
+                                        .text_color(if is_starting_this || is_current_live { accent_bright } else { theme.color_text_faint })
                                         .group_hover(group.clone(), move |st| st.text_color(accent_bright))
-                                        .child(Label::new("Share").size(11.).weight(500.)),
+                                        .child(Label::new(action_label).size(11.).weight(500.)),
                                 ),
                         )
-                        // Flush 2 px bottom accent rail on hover or while starting (matching server tiles).
+                        // Flush 2 px bottom accent rail on hover or while starting/live (matching server tiles).
                         .child(
                             div()
                                 .absolute()
@@ -1555,7 +1647,9 @@ impl GoLiveDialog {
                                 .right_0()
                                 .h(px(2.))
                                 .bg(accent)
-                                .when(!is_starting_this, |this| this.opacity(0.).group_hover(group.clone(), |st| st.opacity(1.))),
+                                .when(!is_starting_this && !is_current_live, |this| {
+                                    this.opacity(0.).group_hover(group.clone(), |st| st.opacity(1.))
+                                }),
                         )
                 }))
                 .into_any_element()

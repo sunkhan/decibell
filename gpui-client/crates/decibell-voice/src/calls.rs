@@ -939,21 +939,30 @@ impl Render for CallStage {
                                 |_, _, cx| actions::voice::toggle_deafen(cx),
                             ))
                             .child(dock_divider(over_video, cx))
-                            .child(dock_button(
-                                "call-share",
-                                if streaming { "Stop sharing" } else { "Share your screen" },
-                                if streaming { IconName::StageStopShare } else { IconName::StageScreen },
-                                if streaming { Tone::On } else { Tone::Soft },
-                                over_video,
-                                cx,
-                                move |_, _, cx| {
-                                    if streaming {
-                                        actions::voice::stop_stream(cx);
-                                    } else {
-                                        crate::state::open_go_live(cx);
-                                    }
-                                },
-                            ))
+                            .child({
+                                let share_bounds = decibell_common::BoundsCell::new();
+                                let sb = share_bounds.clone();
+                                dock_button(
+                                    "call-share",
+                                    if streaming { "Stream settings & source" } else { "Share your screen" },
+                                    IconName::StageScreen,
+                                    if streaming { Tone::On } else { Tone::Soft },
+                                    over_video,
+                                    cx,
+                                    move |_, _, cx| {
+                                        if streaming {
+                                            crate::codecs::ensure_caps(cx);
+                                            let ui = VoiceUi::global(cx);
+                                            ui.update(cx, |u, cx| {
+                                                u.toggle_popover(crate::state::PanelPopover::StreamControls(sb.get()), cx)
+                                            });
+                                        } else {
+                                            crate::state::open_go_live(cx);
+                                        }
+                                    },
+                                )
+                                .child(share_bounds.probe())
+                            })
                             .children(crate::dock::stream_audio_button("call-stream-audio", over_video, &audio_bounds, cx)),
                     )
                     .children(clip_slot)

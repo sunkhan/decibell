@@ -203,7 +203,7 @@ async fn go_live_now(cx: &TestCx) -> Result<()> {
 
 async fn stop_sharing(cx: &TestCx) -> Result<()> {
     draw_pending(cx)?;
-    click_probe(cx, "dock-share").await?;
+    click_probe(cx, "user-panel-stop-stream").await?;
     wait_for(cx, Duration::from_secs(10), "the stream to stop", |cx| model(cx).live.voice.own_stream.read(cx).phase == OwnStreamPhase::Idle).await?;
     Ok(())
 }

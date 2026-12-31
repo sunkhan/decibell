@@ -554,12 +554,22 @@ pub struct OwnStream {
     pub source_id: Option<String>,
     /// Non-empty when streaming a specific window/game directly; `None` for screenshares.
     pub source_app: Option<String>,
+    /// Human-readable name of what we are sharing (e.g. "Screen 1", "Entire screen", or a window title).
+    pub source_label: Option<SharedString>,
+    /// True when the active source is a single application window rather than a full display.
+    pub source_is_window: bool,
+    /// Independent 32×32 application icon for the user panel's active-stream banner (Windows window shares).
+    pub source_icon: Option<Arc<gpui::RenderImage>>,
+    /// True while an in-place quality reconfigure or source swap is in flight.
+    pub reconfiguring: bool,
     /// Windows: when streaming a window in "Only these" audio mode, the owning app's
     /// normalized identity automatically included for this stream without mutating saved settings.
     pub auto_audio_app: Option<String>,
     /// Bumped by every start: a start that finds a newer one when its answer lands
     /// is stale ("Stream ended while starting").
     pub(crate) attempt: u64,
+    /// Bumped by every in-place reconfigure / source switch so stale replies are ignored.
+    pub(crate) reconfig_seq: u64,
 }
 
 impl Default for OwnStream {
@@ -569,8 +579,13 @@ impl Default for OwnStream {
             error: None,
             source_id: None,
             source_app: None,
+            source_label: None,
+            source_is_window: false,
+            source_icon: None,
+            reconfiguring: false,
             auto_audio_app: None,
             attempt: 0,
+            reconfig_seq: 0,
         }
     }
 }
@@ -588,14 +603,68 @@ impl OwnStream {
         }
     }
 
+    /// Display label for the user panel's top streaming strip.
+    pub fn display_source_name(&self) -> SharedString {
+        if let Some(label) = &self.source_label
+            && !label.is_empty()
+        {
+            return label.clone();
+        }
+        if let Some(app) = &self.source_app
+            && !app.is_empty()
+        {
+            return SharedString::from(app.clone());
+        }
+        SharedString::new_static("Screen")
+    }
+
     pub fn set_phase(&mut self, phase: OwnStreamPhase, cx: &mut Context<Self>) {
-        let reset_auto = phase == OwnStreamPhase::Idle && (self.auto_audio_app.is_some() || self.source_app.is_some());
-        if self.phase != phase || reset_auto {
+        let going_idle = phase == OwnStreamPhase::Idle;
+        let reset_meta = going_idle
+            && (self.auto_audio_app.is_some()
+                || self.source_app.is_some()
+                || self.source_label.is_some()
+                || self.source_is_window
+                || self.source_icon.is_some()
+                || self.reconfiguring);
+        if self.phase != phase || reset_meta {
             self.phase = phase;
-            if self.phase == OwnStreamPhase::Idle {
+            if going_idle {
                 self.auto_audio_app = None;
                 self.source_app = None;
+                self.source_label = None;
+                self.source_is_window = false;
+                if let Some(icon) = self.source_icon.take() {
+                    cx.drop_image(icon, None);
+                }
+                self.reconfiguring = false;
+                self.reconfig_seq = self.reconfig_seq.wrapping_add(1);
             }
+            cx.notify();
+        }
+    }
+
+    pub fn set_source_display(
+        &mut self,
+        label: Option<SharedString>,
+        is_window: bool,
+        icon: Option<Arc<gpui::RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = label.filter(|s| !s.trim().is_empty());
+        let old_icon = self.source_icon.take();
+        self.source_label = clean;
+        self.source_is_window = is_window;
+        self.source_icon = icon;
+        if let Some(old) = old_icon {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+    }
+
+    pub fn set_reconfiguring(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.reconfiguring != on {
+            self.reconfiguring = on;
             cx.notify();
         }
     }
@@ -665,6 +734,40 @@ mod tests {
         own.read_with(cx, |o, _| {
             assert_eq!(o.auto_audio_app, None);
             assert_eq!(o.effective_audio_apps(&saved), vec!["spotify"]);
+        });
+    }
+
+    #[gpui::test]
+    fn source_display_metadata_falls_back_and_clears_on_idle(cx: &mut TestAppContext) {
+        let own = cx.new(|_| OwnStream::default());
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.display_source_name().as_ref(), "Screen");
+            assert!(!o.source_is_window);
+            assert!(!o.reconfiguring);
+        });
+        own.update(cx, |o, cx| {
+            o.set_phase(OwnStreamPhase::Starting, cx);
+            o.set_source_display(Some("Screen 1".into()), false, None, cx);
+            o.set_reconfiguring(true, cx);
+        });
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.display_source_name().as_ref(), "Screen 1");
+            assert!(!o.source_is_window);
+            assert!(o.reconfiguring);
+        });
+        own.update(cx, |o, cx| {
+            o.set_source_display(Some("Cyberpunk 2077".into()), true, None, cx);
+        });
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.display_source_name().as_ref(), "Cyberpunk 2077");
+            assert!(o.source_is_window);
+        });
+        own.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.display_source_name().as_ref(), "Screen");
+            assert!(!o.source_is_window);
+            assert!(!o.reconfiguring);
+            assert!(o.source_label.is_none());
         });
     }
 

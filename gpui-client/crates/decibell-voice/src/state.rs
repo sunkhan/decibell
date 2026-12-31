@@ -13,6 +13,8 @@ use crate::focus::StreamGain;
 pub enum PanelPopover {
     /// The connection-stats popover over the latency readout.
     Stats(Bounds<Pixels>),
+    /// Quick stream quality / FPS / audio toggle / change source popover while live.
+    StreamControls(Bounds<Pixels>),
     /// The stream-audio app picker over its button.
     StreamAudio(Bounds<Pixels>),
     /// The community Soundboard popover over the Soundboard button.
@@ -25,9 +27,18 @@ pub enum PanelPopover {
     StreamMenu { owner: Uid, anchor: Point<Pixels>, seq: u64 },
 }
 
+/// Whether `GoLiveDialog` is starting a new stream or switching the capture source of a live stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GoLiveMode {
+    #[default]
+    Start,
+    SwitchSource,
+}
+
 pub struct VoiceUi {
     /// The Go Live dialog (`CaptureSourcePicker`) is open.
     pub go_live: bool,
+    pub go_live_mode: GoLiveMode,
     pub popover: Option<PanelPopover>,
     /// Monotonic counter so each right-click stream menu gets fresh popover placement.
     menu_seq: u64,
@@ -62,6 +73,7 @@ impl Default for VoiceUi {
     fn default() -> Self {
         Self {
             go_live: false,
+            go_live_mode: GoLiveMode::Start,
             popover: None,
             menu_seq: 0,
             stream_gain: StreamGain::new(),
@@ -104,8 +116,13 @@ impl VoiceUi {
     }
 
     pub fn open_go_live(&mut self, cx: &mut Context<Self>) {
-        if !self.go_live {
+        self.open_go_live_with_mode(GoLiveMode::Start, cx);
+    }
+
+    pub fn open_go_live_with_mode(&mut self, mode: GoLiveMode, cx: &mut Context<Self>) {
+        if !self.go_live || self.go_live_mode != mode || self.popover.is_some() {
             self.go_live = true;
+            self.go_live_mode = mode;
             self.popover = None;
             cx.notify();
         }
@@ -114,6 +131,7 @@ impl VoiceUi {
     pub fn close_go_live(&mut self, cx: &mut Context<Self>) {
         if self.go_live {
             self.go_live = false;
+            self.go_live_mode = GoLiveMode::Start;
             cx.notify();
         }
     }
@@ -124,6 +142,7 @@ impl VoiceUi {
         let same = matches!(
             (self.popover, popover),
             (Some(PanelPopover::Stats(_)), PanelPopover::Stats(_))
+                | (Some(PanelPopover::StreamControls(_)), PanelPopover::StreamControls(_))
                 | (Some(PanelPopover::StreamAudio(_)), PanelPopover::StreamAudio(_))
                 | (Some(PanelPopover::Soundboard(_)), PanelPopover::Soundboard(_))
                 | (Some(PanelPopover::AudioControls(_)), PanelPopover::AudioControls(_))
@@ -133,13 +152,15 @@ impl VoiceUi {
     }
 
     /// The voice session ended: the popovers of the session's controls (connection stats, stream
-    /// audio, stream tile menu) and the Go Live dialog close, as the renderer unmounts them with
-    /// its in-session block. A device menu stays (mute and deafen exist outside voice too).
+    /// controls, stream audio, stream tile menu) and the Go Live dialog close, as the renderer
+    /// unmounts them with its in-session block. A device menu stays (mute and deafen exist outside
+    /// voice too).
     pub fn session_ended(&mut self, cx: &mut Context<Self>) {
         let session_popover = matches!(
             self.popover,
             Some(
                 PanelPopover::Stats(_)
+                    | PanelPopover::StreamControls(_)
                     | PanelPopover::StreamAudio(_)
                     | PanelPopover::Soundboard(_)
                     | PanelPopover::AudioControls(_)
@@ -290,6 +311,17 @@ pub fn open_go_live(cx: &mut App) {
     VoiceUi::global(cx).update(cx, |u, cx| u.open_go_live(cx));
 }
 
+/// Open the Go Live dialog in source-switching mode while a stream is live (Windows grid).
+pub fn open_go_live_switch_source(cx: &mut App) {
+    crate::codecs::ensure_caps(cx);
+    if let Some(model) = cx.try_global::<decibell_model::Model>().cloned() {
+        model.live.voice.own_stream.update(cx, |o, cx| {
+            o.set_error(None, cx);
+        });
+    }
+    VoiceUi::global(cx).update(cx, |u, cx| u.open_go_live_with_mode(GoLiveMode::SwitchSource, cx));
+}
+
 /// Open the right-click context menu for a watched stream tile, closing any open user menu.
 pub fn open_stream_menu(owner: Uid, anchor: Point<Pixels>, cx: &mut App) {
     if let Some(model) = cx.try_global::<Model>().cloned() {
@@ -313,6 +345,10 @@ pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
     let ui = VoiceUi::global(cx);
     match action {
         PanelAction::GoLive => open_go_live(cx),
+        PanelAction::StreamControls => {
+            crate::codecs::ensure_caps(cx);
+            ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamControls(anchor), cx));
+        }
         PanelAction::Latency => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Stats(anchor), cx)),
         PanelAction::StreamAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamAudio(anchor), cx)),
         PanelAction::Soundboard => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Soundboard(anchor), cx)),
@@ -375,11 +411,15 @@ mod tests {
     fn the_session_ending_closes_its_popovers_and_go_live_but_not_a_device_menu(cx: &mut TestAppContext) {
         let ui = cx.new(|_| VoiceUi::default());
         let at = Bounds::new(point(px(10.), px(10.)), size(px(20.), px(20.)));
-        for popover in [PanelPopover::Stats(at), PanelPopover::StreamAudio(at)] {
+        for popover in [PanelPopover::Stats(at), PanelPopover::StreamControls(at), PanelPopover::StreamAudio(at)] {
             ui.update(cx, |u, cx| u.toggle_popover(popover, cx));
             ui.update(cx, |u, cx| u.session_ended(cx));
             ui.read_with(cx, |u, _| assert!(u.popover.is_none(), "{popover:?} outlived the session"));
         }
+        ui.update(cx, |u, cx| u.open_go_live_with_mode(GoLiveMode::SwitchSource, cx));
+        ui.read_with(cx, |u, _| assert!(u.go_live && u.go_live_mode == GoLiveMode::SwitchSource));
+        ui.update(cx, |u, cx| u.close_go_live(cx));
+        ui.read_with(cx, |u, _| assert!(!u.go_live && u.go_live_mode == GoLiveMode::Start));
         ui.update(cx, |u, cx| u.open_go_live(cx));
         ui.update(cx, |u, cx| u.session_ended(cx));
         ui.read_with(cx, |u, _| assert!(!u.go_live, "Go Live outlived the session"));

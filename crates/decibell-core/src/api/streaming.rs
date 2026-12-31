@@ -137,6 +137,40 @@ fn resolve_blocked_annotators(passed: Option<&[i64]>) -> Vec<i64> {
     }
 }
 
+/// Build a `StartStreamReq` packet from the live engine's stored metadata
+/// (used for mid-stream resolution/FPS/source/audio updates).
+fn announced_meta_packet(
+    meta: &crate::media::AnnouncedStreamMeta,
+    channel_id: String,
+) -> Vec<u8> {
+    let (annotations_enabled, annotations_friends_only) = crate::annotations::host_policy();
+    build_packet(
+        packet::Type::StartStreamReq,
+        packet::Payload::StartStreamReq(StartStreamRequest {
+            channel_id,
+            target_fps: meta.fps as i32,
+            target_bitrate_kbps: meta.video_bitrate_kbps as i32,
+            has_audio: meta.has_audio,
+            resolution_width: meta.width,
+            resolution_height: meta.height,
+            chosen_codec: meta.chosen_codec as i32,
+            enforced_codec: meta.enforced_codec as i32,
+            takeover_enabled: meta.takeover_enabled
+                && matches!(
+                    crate::remote_input::host_support(),
+                    crate::remote_input::HostSupport::Supported
+                ),
+            takeover_friends_only: meta.takeover_friends_only,
+            annotations_enabled,
+            annotations_friends_only,
+            blocked_annotators: meta.blocked_annotators.clone(),
+            allow_clipping: meta.allow_clipping,
+            source_app: meta.source_app.clone(),
+        }),
+        None,
+    )
+}
+
 /// The StartStreamReq announcing this stream, with the size it encodes at
 /// and the codec it is encoded in.
 fn start_stream_packet(
@@ -406,6 +440,25 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             } else {
                 let own_uid = s.uid;
                 crate::media::clip::recorder().start_own_stream(own_uid, size.0, size.1);
+                engine.set_announced_meta(crate::media::AnnouncedStreamMeta {
+                    fps: args.fps,
+                    width: size.0,
+                    height: size.1,
+                    video_bitrate_kbps: announced_bitrate_kbps,
+                    has_audio: args.share_audio && s.audio_stream_engine.is_some(),
+                    chosen_codec: started_codec,
+                    enforced_codec: args.enforced_codec,
+                    takeover_enabled: args.takeover_enabled.unwrap_or(false),
+                    takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
+                    blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
+                    allow_clipping: args.allow_clipping.unwrap_or(true),
+                    source_app: args.source_app.clone().unwrap_or_default(),
+                    auto_bitrate,
+                    detail: args.detail.unwrap_or(false),
+                    chroma_444,
+                    clippable_gop: args.clippable_gop.unwrap_or(false),
+                    requested_size: (args.width, args.height),
+                });
                 s.video_engine = Some(engine);
                 (announce, None, session_id, size)
             }
@@ -529,6 +582,25 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             let mut s = state_arc.lock().await;
             let own_uid = s.uid;
             crate::media::clip::recorder().start_own_stream(own_uid, width, height);
+            engine.set_announced_meta(crate::media::AnnouncedStreamMeta {
+                fps: args.fps,
+                width,
+                height,
+                video_bitrate_kbps: eff_total_kbps,
+                has_audio: audio_engine.is_some(),
+                chosen_codec: started.codec as u8,
+                enforced_codec: args.enforced_codec,
+                takeover_enabled: args.takeover_enabled.unwrap_or(false),
+                takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
+                blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
+                allow_clipping: args.allow_clipping.unwrap_or(true),
+                source_app: args.source_app.clone().unwrap_or_default(),
+                auto_bitrate,
+                detail: args.detail.unwrap_or(false),
+                chroma_444,
+                clippable_gop: args.clippable_gop.unwrap_or(false),
+                requested_size: (args.width, args.height),
+            });
             s.video_engine = Some(engine);
             if let Some(a) = audio_engine {
                 s.audio_stream_engine = Some(a);
@@ -882,6 +954,17 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
             // A later stop, and the native thumbnails, follow to the NEW channel.
             if let Some(video) = s.video_engine.as_mut() {
                 video.set_announce_target(Some((args.server_id.clone(), args.channel_id.clone())));
+                let meta = video.announced_meta_mut();
+                meta.fps = args.fps;
+                meta.width = args.width;
+                meta.height = args.height;
+                meta.video_bitrate_kbps = args.video_bitrate_kbps;
+                meta.has_audio = args.share_audio;
+                meta.chosen_codec = args.initial_codec;
+                meta.enforced_codec = args.enforced_codec;
+                meta.blocked_annotators = blocked_annotators.clone();
+                meta.allow_clipping = args.allow_clipping.unwrap_or(true);
+                meta.source_app = args.source_app.clone().unwrap_or_default();
             }
 
             // Announce the stream in the new channel — the old channel's stream was
@@ -924,6 +1007,500 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                 "Not connected to community {}",
                 args.server_id
             ))),
+        }
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct UpdateStreamParamsArgs {
+    /// Requested output size; `(0, 0)` means "Source" (capture's own size).
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_bitrate_kbps: u32,
+    pub auto_bitrate: Option<bool>,
+    pub detail: Option<bool>,
+    pub chroma_444: Option<bool>,
+    pub clippable_gop: Option<bool>,
+}
+
+/// Update resolution, FPS, and bitrate on an already-live native stream in-place
+/// (keeps capture, audio, watchers, and the Linux portal session alive).
+pub async fn update_stream_params(
+    args: UpdateStreamParamsArgs,
+) -> Result<StartScreenShareResult, CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let (result, announce) = {
+            let mut s = state_arc.lock().await;
+            let in_call = s.active_call.is_some();
+            let video = s
+                .video_engine
+                .as_mut()
+                .ok_or_else(|| CoreError::other("Not currently streaming"))?;
+            let prev = video.announced_meta().clone();
+            let auto_bitrate = args.auto_bitrate.unwrap_or(prev.auto_bitrate);
+            let detail = args.detail.unwrap_or(args.fps == 5);
+            let chroma_444 = args.chroma_444.unwrap_or(prev.chroma_444);
+            let clippable_gop = args.clippable_gop.unwrap_or(prev.clippable_gop);
+
+            #[cfg(target_os = "windows")]
+            let (width, height, codec, encoder, eff_kbps) = video
+                .reconfigure_windows(
+                    args.width,
+                    args.height,
+                    args.fps,
+                    args.video_bitrate_kbps,
+                    auto_bitrate,
+                    detail,
+                    chroma_444,
+                    clippable_gop,
+                )
+                .map_err(CoreError::other)?;
+
+            #[cfg(target_os = "linux")]
+            let (width, height, codec, encoder, eff_kbps) = video
+                .reconfigure_linux(
+                    args.width,
+                    args.height,
+                    args.fps,
+                    args.video_bitrate_kbps,
+                    auto_bitrate,
+                    detail,
+                    chroma_444,
+                    clippable_gop,
+                )
+                .map_err(CoreError::other)?;
+
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let (width, height, codec, encoder, eff_kbps) = {
+                return Err(CoreError::other(
+                    "Live parameter updates are not supported on this platform",
+                ));
+            };
+
+            let meta = video.announced_meta_mut();
+            meta.fps = args.fps;
+            meta.width = width;
+            meta.height = height;
+            meta.video_bitrate_kbps = eff_kbps;
+            meta.chosen_codec = codec;
+            meta.auto_bitrate = auto_bitrate;
+            meta.detail = detail;
+            meta.chroma_444 = chroma_444;
+            meta.clippable_gop = clippable_gop;
+            meta.requested_size = (args.width, args.height);
+
+            let announce = if !in_call {
+                let target = video.announce_target();
+                let meta_snap = video.announced_meta().clone();
+                target.and_then(|(server_id, channel_id)| {
+                    s.communities
+                        .get(&server_id)
+                        .and_then(|c| c.connection_write_tx())
+                        .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                })
+            } else {
+                None
+            };
+
+            (
+                StartScreenShareResult {
+                    width,
+                    height,
+                    codec,
+                    encoder,
+                },
+                announce,
+            )
+        };
+
+        if let Some((tx, pkt)) = announce {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+        }
+        Ok(result)
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SwitchStreamSourceArgs {
+    /// Windows: `"screen:N:0"` or `"window:HWND:0"`. Linux: `None` opens the
+    /// XDG ScreenCast portal picker; `"wlr:..."` picks a wlroots output.
+    pub source_id: Option<String>,
+    /// Window/game title when streaming a specific window; `None` / empty for screens.
+    pub source_app: Option<String>,
+}
+
+/// Swap the capture source of an already-live native stream without dropping
+/// viewers, restarting stream audio, or tearing down `VideoEngine`. Starts the
+/// replacement capture *before* touching the active pipeline so a failure or
+/// cancelled Linux portal dialog leaves the live stream untouched.
+pub async fn switch_stream_source(
+    args: SwitchStreamSourceArgs,
+) -> Result<StartScreenShareResult, CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+
+        #[cfg(target_os = "windows")]
+        {
+            let source_id = args
+                .source_id
+                .as_deref()
+                .ok_or_else(|| CoreError::invalid("source_id required on Windows"))?
+                .to_string();
+            let target = crate::media::source_id::parse(&source_id)
+                .map_err(|e| CoreError::invalid(format!("source id '{source_id}': {e:?}")))?;
+
+            let (session_id, gpu, include_cursor, fps) = {
+                let s = state_arc.lock().await;
+                let video = s
+                    .video_engine
+                    .as_ref()
+                    .ok_or_else(|| CoreError::other("Not currently streaming"))?;
+                let (gpu, include_cursor, fps, _) =
+                    video.windows_switch_context().map_err(CoreError::other)?;
+                (video.session_id(), gpu, include_cursor, fps)
+            };
+
+            let (tx, new_rx) = std::sync::mpsc::sync_channel(2);
+            let new_capture = crate::rt::spawn_blocking(move || {
+                crate::media::WinCapture::start_for_target(&gpu, target, tx, include_cursor, fps)
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("capture switch join failed: {e}")))?
+            .map_err(CoreError::other)?;
+
+            let (old_capture, result, announce) = {
+                let mut s = state_arc.lock().await;
+                let in_call = s.active_call.is_some();
+                let Some(video) = s
+                    .video_engine
+                    .as_mut()
+                    .filter(|v| v.session_id() == session_id)
+                else {
+                    drop(s);
+                    crate::rt::spawn_blocking(move || new_capture.stop());
+                    return Err(CoreError::other("Stream ended while switching source"));
+                };
+                match video.commit_windows_source_switch(new_capture, new_rx) {
+                    Ok((old_cap, width, height, codec, encoder, eff_kbps)) => {
+                        let meta = video.announced_meta_mut();
+                        meta.width = width;
+                        meta.height = height;
+                        meta.video_bitrate_kbps = eff_kbps;
+                        meta.chosen_codec = codec;
+                        meta.source_app = args.source_app.clone().unwrap_or_default();
+                        let takeover_en = meta.takeover_enabled;
+                        let takeover_fo = meta.takeover_friends_only;
+                        let announce = if !in_call {
+                            let target_ch = video.announce_target();
+                            let meta_snap = video.announced_meta().clone();
+                            target_ch.and_then(|(server_id, channel_id)| {
+                                s.communities
+                                    .get(&server_id)
+                                    .and_then(|c| c.connection_write_tx())
+                                    .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                            })
+                        } else {
+                            None
+                        };
+                        crate::remote_input::set_host_streaming(
+                            true,
+                            Some(target),
+                            takeover_en,
+                            takeover_fo,
+                        );
+                        (
+                            old_cap,
+                            StartScreenShareResult {
+                                width,
+                                height,
+                                codec,
+                                encoder,
+                            },
+                            announce,
+                        )
+                    }
+                    Err((new_cap, err)) => {
+                        drop(s);
+                        crate::rt::spawn_blocking(move || new_cap.stop());
+                        return Err(CoreError::other(err));
+                    }
+                }
+            };
+
+            if let Some(old) = old_capture {
+                crate::rt::spawn_blocking(move || old.stop());
+            }
+            if let Some((tx, pkt)) = announce {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+            }
+            return Ok(result);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let (session_id, config) = {
+                let s = state_arc.lock().await;
+                let video = s
+                    .video_engine
+                    .as_ref()
+                    .ok_or_else(|| CoreError::other("Not currently streaming"))?;
+                (video.session_id(), video.linux_switch_config())
+            };
+
+            let src_id = args.source_id.as_deref().unwrap_or("");
+            let new_capture = if crate::media::capture_wlr_screencopy::is_available()
+                && crate::media::capture_wlr_screencopy::owns_source(src_id)
+            {
+                let cap = crate::media::capture_wlr_screencopy::start_capture(src_id, &config)
+                    .await
+                    .map_err(CoreError::other)?;
+                crate::remote_input::set_wayland_portal_session(None);
+                crate::remote_input::set_wayland_fallback_size(Some((cap.width, cap.height)));
+                cap
+            } else {
+                crate::media::capture_pipewire::start_capture(src_id, &config)
+                    .await
+                    .map_err(CoreError::other)?
+            };
+
+            let (result, announce) = {
+                let mut s = state_arc.lock().await;
+                let in_call = s.active_call.is_some();
+                let Some(video) = s
+                    .video_engine
+                    .as_mut()
+                    .filter(|v| v.session_id() == session_id)
+                else {
+                    if let Some(stopper) = new_capture.stopper {
+                        stopper.stop();
+                    }
+                    return Err(CoreError::other("Stream ended while switching source"));
+                };
+                let (width, height, codec, encoder, eff_kbps) = video
+                    .commit_linux_source_switch(new_capture)
+                    .map_err(CoreError::other)?;
+                let meta = video.announced_meta_mut();
+                meta.width = width;
+                meta.height = height;
+                meta.video_bitrate_kbps = eff_kbps;
+                meta.chosen_codec = codec;
+                meta.source_app = args.source_app.clone().unwrap_or_default();
+                let announce = if !in_call {
+                    let target_ch = video.announce_target();
+                    let meta_snap = video.announced_meta().clone();
+                    target_ch.and_then(|(server_id, channel_id)| {
+                        s.communities
+                            .get(&server_id)
+                            .and_then(|c| c.connection_write_tx())
+                            .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                    })
+                } else {
+                    None
+                };
+                (
+                    StartScreenShareResult {
+                        width,
+                        height,
+                        codec,
+                        encoder,
+                    },
+                    announce,
+                )
+            };
+
+            if let Some((tx, pkt)) = announce {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+            }
+            return Ok(result);
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = args;
+            Err(CoreError::other(
+                "Live source switching is not supported on this platform",
+            ))
+        }
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetStreamAudioEnabledArgs {
+    pub enabled: bool,
+    pub audio_bitrate_kbps: u32,
+    pub audio_mode: Option<String>,
+    pub audio_apps: Option<Vec<String>>,
+}
+
+/// Start or stop stream audio capture (`AudioStreamEngine`) mid-stream without
+/// touching the live video capture or encoder. Returns whether stream audio is
+/// now active.
+pub async fn set_stream_audio_enabled(
+    args: SetStreamAudioEnabledArgs,
+) -> Result<bool, CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        if !args.enabled {
+            let (old_audio, announce) = {
+                let mut s = state_arc.lock().await;
+                let in_call = s.active_call.is_some();
+                if s.video_engine.is_none() {
+                    return Err(CoreError::other("Not currently streaming"));
+                }
+                let old_audio = s.audio_stream_engine.take();
+                let (target, meta_snap) = {
+                    let video = s.video_engine.as_mut().unwrap();
+                    video.announced_meta_mut().has_audio = false;
+                    (video.announce_target(), video.announced_meta().clone())
+                };
+                let announce = if !in_call {
+                    target.and_then(|(server_id, channel_id)| {
+                        s.communities
+                            .get(&server_id)
+                            .and_then(|c| c.connection_write_tx())
+                            .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                    })
+                } else {
+                    None
+                };
+                (old_audio, announce)
+            };
+            if let Some(a) = old_audio {
+                crate::rt::spawn_blocking(move || drop(a));
+            }
+            if let Some((tx, pkt)) = announce {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+            }
+            return Ok(false);
+        }
+
+        // Turning audio ON: snapshot voice/filter context under lock, open the
+        // platform capture off-lock, then attach to AppState if still streaming.
+        let ctx = {
+            let mut s = state_arc.lock().await;
+            if args.audio_mode.is_some() || args.audio_apps.is_some() {
+                s.stream_audio_filter =
+                    crate::media::stream_audio_filter::StreamAudioFilter::from_args(
+                        args.audio_mode.as_deref(),
+                        args.audio_apps.as_deref(),
+                    );
+            }
+            let session_id = s
+                .video_engine
+                .as_ref()
+                .ok_or_else(|| CoreError::other("Not currently streaming"))?
+                .session_id();
+            if s.audio_stream_engine.is_some() {
+                return Ok(true);
+            }
+            let voice = s
+                .voice_engine
+                .as_ref()
+                .ok_or_else(|| CoreError::other("Not in a voice session"))?;
+            let voice_socket = voice.voice_socket();
+            let audio_sender_id = voice.sender_id().to_string();
+            let filter = s.stream_audio_filter.clone();
+            let mls_ring = s.voice_mls.as_ref().map(|h| h.ring.clone());
+            (session_id, voice_socket, audio_sender_id, filter, mls_ring)
+        };
+        let (session_id, voice_socket, audio_sender_id, filter, mls_ring) = ctx;
+
+        #[cfg(target_os = "windows")]
+        let audio_engine = {
+            let bitrate = args.audio_bitrate_kbps;
+            crate::rt::spawn_blocking(move || {
+                capture_audio_wasapi::ProcessLoopbackMixer::start(filter).map(|(frame_rx, mixer)| {
+                    log::info!("[stream-audio] process-loopback mixer started mid-stream");
+                    AudioStreamEngine::start(
+                        frame_rx,
+                        voice_socket,
+                        audio_sender_id,
+                        bitrate,
+                        Some(Box::new(mixer)),
+                        mls_ring,
+                    )
+                })
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("audio start join failed: {e}")))?
+            .map_err(CoreError::other)?
+        };
+
+        #[cfg(target_os = "linux")]
+        let audio_engine = {
+            let bitrate = args.audio_bitrate_kbps;
+            crate::rt::spawn_blocking(move || {
+                crate::media::capture_audio_pipewire::start_system_audio_capture(filter).map(
+                    |(frame_rx, tap)| {
+                        log::info!("[stream-audio] PipeWire app audio tap started mid-stream");
+                        crate::media::AudioStreamEngine::start(
+                            frame_rx,
+                            voice_socket,
+                            audio_sender_id,
+                            bitrate,
+                            Some(Box::new(tap)),
+                            mls_ring,
+                        )
+                    },
+                )
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("audio start join failed: {e}")))?
+            .map_err(CoreError::other)?
+        };
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (session_id, voice_socket, audio_sender_id, filter, mls_ring);
+            return Err(CoreError::other(
+                "Stream audio capture is not supported on this platform",
+            ));
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let announce = {
+                let mut s = state_arc.lock().await;
+                let in_call = s.active_call.is_some();
+                let still_same = s
+                    .video_engine
+                    .as_ref()
+                    .is_some_and(|v| v.session_id() == session_id);
+                if !still_same {
+                    drop(s);
+                    crate::rt::spawn_blocking(move || drop(audio_engine));
+                    return Err(CoreError::other("Stream ended while enabling audio"));
+                }
+                s.audio_stream_engine = Some(audio_engine);
+                let (target, meta_snap) = {
+                    let video = s.video_engine.as_mut().unwrap();
+                    video.announced_meta_mut().has_audio = true;
+                    (video.announce_target(), video.announced_meta().clone())
+                };
+                if !in_call {
+                    target.and_then(|(server_id, channel_id)| {
+                        s.communities
+                            .get(&server_id)
+                            .and_then(|c| c.connection_write_tx())
+                            .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((tx, pkt)) = announce {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+            }
+            Ok(true)
         }
     })
     .await

@@ -1807,6 +1807,289 @@ pub fn stop_stream(cx: &mut App) {
     super::calls::announce_stream_stop(&model, cx);
 }
 
+/// Apply the current saved `StreamSettings` (resolution, FPS, bitrate) to an already-live
+/// stream in-place without stopping capture, stream audio, or dropping viewers.
+pub fn update_live_stream_params(cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let (live, seq) = model.live.voice.own_stream.update(cx, |o, cx| {
+        let Some(live) = o.live().cloned() else {
+            return (None, o.reconfig_seq);
+        };
+        o.reconfig_seq = o.reconfig_seq.wrapping_add(1);
+        o.set_reconfiguring(true, cx);
+        (Some(live), o.reconfig_seq)
+    });
+    let Some(live) = live else { return };
+    let st = StreamSettings::of(model.settings.read(cx).get());
+    let (width, height) = st.resolution.request_size();
+    let clippable_gop = st.allow_clipping
+        && live.server.is_some_and(|srv| {
+            model
+                .community(srv, cx)
+                .is_some_and(|c| c.clips.read(cx).config.dvr_mode != 0)
+        });
+    let args = api::streaming::UpdateStreamParamsArgs {
+        width,
+        height,
+        fps: st.fps,
+        video_bitrate_kbps: st.effective_bitrate_kbps(live.codec),
+        auto_bitrate: Some(st.auto_bitrate),
+        detail: Some(st.detail()),
+        chroma_444: Some(st.chroma_444),
+        clippable_gop: Some(clippable_gop),
+    };
+    let fps = st.fps;
+    call(cx, api::streaming::update_stream_params(args), move |result, cx| {
+        let still_current = model.live.voice.own_stream.read(cx).reconfig_seq == seq
+            && model.live.voice.own_stream.read(cx).is_live();
+        if !still_current {
+            return;
+        }
+        match result {
+            Ok(res) => {
+                let updated = model.live.voice.own_stream.update(cx, |o, cx| {
+                    o.set_reconfiguring(false, cx);
+                    let Some(cur) = o.live().cloned() else { return None };
+                    let next = LiveStream {
+                        codec: match VideoCodec::from_wire(res.codec as i32) {
+                            VideoCodec::Unknown => cur.codec,
+                            c => c,
+                        },
+                        width: res.width,
+                        height: res.height,
+                        fps,
+                        encoder: if res.encoder.is_empty() { cur.encoder } else { res.encoder.into() },
+                        ..cur
+                    };
+                    o.set_phase(OwnStreamPhase::Live(next.clone()), cx);
+                    Some(next)
+                });
+                if let Some(next) = updated {
+                    super::calls::announce_stream_start(&model, &next, cx);
+                }
+            }
+            Err(e) => {
+                log::warn!("[stream] live parameter update failed: {e}");
+                model.live.voice.own_stream.update(cx, |o, cx| o.set_reconfiguring(false, cx));
+                model
+                    .toasts
+                    .update(cx, |t, cx| t.error("Couldn't update stream quality", Some(e.js_string()), cx));
+            }
+        }
+    });
+}
+
+/// Toggle stream audio on/off (saved to settings, and if a stream is currently live,
+/// starts or stops `AudioStreamEngine` immediately without touching video).
+pub fn set_live_stream_audio(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if enabled && !can_pick_stream_audio_apps() {
+        return;
+    }
+    update_stream_settings(|st| st.share_audio = enabled, cx);
+    if !model.live.voice.own_stream.read(cx).is_live() {
+        return;
+    }
+    let st = StreamSettings::of(model.settings.read(cx).get());
+    let source_id = model.live.voice.own_stream.read(cx).source_id.clone();
+
+    let resolve_window_audio = cfg!(target_os = "windows")
+        && enabled
+        && st.audio_mode == StreamAudioMode::Selected
+        && source_id.as_deref().is_some_and(|id| id.starts_with("window:"));
+    if resolve_window_audio {
+        let model_task = model.clone();
+        cx.spawn(async move |cx| {
+            let owner_id = list_stream_audio_apps(source_id)
+                .await
+                .ok()
+                .and_then(|(_, apps)| apps.into_iter().find(|a| a.owns_window_source).map(|a| normalize_app_id(&a.id)))
+                .filter(|id| !id.is_empty());
+            let _ = cx.update(|cx| {
+                if !model_task.live.voice.own_stream.read(cx).is_live() {
+                    return;
+                }
+                let latest = StreamSettings::of(model_task.settings.read(cx).get());
+                if !latest.share_audio {
+                    return;
+                }
+                if let Some(id) = owner_id
+                    && !latest.audio_apps.contains(&id)
+                {
+                    model_task.live.voice.own_stream.update(cx, |o, cx| o.set_auto_audio_app(Some(id), cx));
+                }
+                apply_live_stream_audio(&model_task, true, latest, cx);
+            });
+        })
+        .detach();
+        return;
+    }
+    apply_live_stream_audio(&model, enabled, st, cx);
+}
+
+fn apply_live_stream_audio(model: &Model, enabled: bool, st: StreamSettings, cx: &mut App) {
+    let model = model.clone();
+    let audio_apps = model.live.voice.own_stream.read(cx).effective_audio_apps(&st.audio_apps);
+    let args = api::streaming::SetStreamAudioEnabledArgs {
+        enabled,
+        audio_bitrate_kbps: st.audio_bitrate_kbps,
+        audio_mode: Some(st.audio_mode.as_setting().to_string()),
+        audio_apps: Some(audio_apps),
+    };
+    call(cx, api::streaming::set_stream_audio_enabled(args), move |result, cx| {
+        if !model.live.voice.own_stream.read(cx).is_live() {
+            return;
+        }
+        match result {
+            Ok(active) => {
+                let updated = model.live.voice.own_stream.update(cx, |o, cx| {
+                    let Some(cur) = o.live().cloned() else { return None };
+                    let next = LiveStream { has_audio: active, ..cur };
+                    o.set_phase(OwnStreamPhase::Live(next.clone()), cx);
+                    Some(next)
+                });
+                if let Some(next) = updated {
+                    super::calls::announce_stream_start(&model, &next, cx);
+                }
+            }
+            Err(e) => {
+                log::warn!("[stream-audio] mid-stream audio toggle failed: {e}");
+                update_stream_settings(|s| s.share_audio = !enabled, cx);
+                model
+                    .toasts
+                    .update(cx, |t, cx| t.warning("Couldn't change stream sound", Some(e.js_string()), cx));
+            }
+        }
+    });
+}
+
+/// Swap the capture source of a live stream in-place (Windows: picked from Go Live grid;
+/// Linux: opens the OS ScreenCast portal picker). Failure or portal cancellation leaves
+/// the existing stream running uninterrupted.
+pub fn switch_stream_source(
+    source_id: Option<String>,
+    source_label: Option<SharedString>,
+    source_app: Option<String>,
+    is_window: bool,
+    source_icon: Option<std::sync::Arc<gpui::RenderImage>>,
+    cx: &mut App,
+) {
+    let Some(model) = model(cx) else {
+        if let Some(icon) = source_icon {
+            cx.drop_image(icon, None);
+        }
+        return;
+    };
+    let seq = model.live.voice.own_stream.update(cx, |o, cx| {
+        if !o.is_live() {
+            return None;
+        }
+        o.reconfig_seq = o.reconfig_seq.wrapping_add(1);
+        o.set_error(None, cx);
+        o.set_reconfiguring(true, cx);
+        Some(o.reconfig_seq)
+    });
+    let Some(seq) = seq else {
+        if let Some(icon) = source_icon {
+            cx.drop_image(icon, None);
+        }
+        return;
+    };
+    let args = api::streaming::SwitchStreamSourceArgs {
+        source_id: source_id.clone(),
+        source_app: source_app.clone(),
+    };
+    call(cx, api::streaming::switch_stream_source(args), move |result, cx| {
+        let still_current = model.live.voice.own_stream.read(cx).reconfig_seq == seq
+            && model.live.voice.own_stream.read(cx).is_live();
+        if !still_current {
+            if let Some(icon) = source_icon {
+                cx.drop_image(icon, None);
+            }
+            return;
+        }
+        match result {
+            Ok(res) => {
+                let updated = model.live.voice.own_stream.update(cx, |o, cx| {
+                    o.set_reconfiguring(false, cx);
+                    o.set_error(None, cx);
+                    o.set_source(source_id.clone(), cx);
+                    o.set_source_app(source_app.clone(), cx);
+                    o.set_source_display(source_label, is_window, source_icon, cx);
+                    let Some(cur) = o.live().cloned() else { return None };
+                    let next = LiveStream {
+                        codec: match VideoCodec::from_wire(res.codec as i32) {
+                            VideoCodec::Unknown => cur.codec,
+                            c => c,
+                        },
+                        width: res.width,
+                        height: res.height,
+                        encoder: if res.encoder.is_empty() { cur.encoder } else { res.encoder.into() },
+                        ..cur
+                    };
+                    o.set_phase(OwnStreamPhase::Live(next.clone()), cx);
+                    Some(next)
+                });
+                if let Some(next) = updated {
+                    super::calls::announce_stream_start(&model, &next, cx);
+                    // On Windows, keep auto-included window audio aligned when switching windows/screens
+                    // in "Only these" audio mode without restarting the audio mixer.
+                    if cfg!(target_os = "windows") && next.has_audio {
+                        let st = StreamSettings::of(model.settings.read(cx).get());
+                        if st.audio_mode == StreamAudioMode::Selected {
+                            if source_id.as_deref().is_some_and(|id| id.starts_with("window:")) {
+                                let model_task = model.clone();
+                                cx.spawn(async move |cx| {
+                                    let owner_id = list_stream_audio_apps(source_id)
+                                        .await
+                                        .ok()
+                                        .and_then(|(_, apps)| {
+                                            apps.into_iter().find(|a| a.owns_window_source).map(|a| normalize_app_id(&a.id))
+                                        })
+                                        .filter(|id| !id.is_empty());
+                                    let _ = cx.update(|cx| {
+                                        if !model_task.live.voice.own_stream.read(cx).is_live() {
+                                            return;
+                                        }
+                                        let latest = StreamSettings::of(model_task.settings.read(cx).get());
+                                        let auto = owner_id.filter(|id| !latest.audio_apps.contains(id));
+                                        model_task.live.voice.own_stream.update(cx, |o, cx| o.set_auto_audio_app(auto, cx));
+                                        push_live_audio_filter(&model_task, cx);
+                                    });
+                                })
+                                .detach();
+                            } else {
+                                model.live.voice.own_stream.update(cx, |o, cx| o.set_auto_audio_app(None, cx));
+                                push_live_audio_filter(&model, cx);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(icon) = source_icon {
+                    cx.drop_image(icon, None);
+                }
+                let msg = e.js_string();
+                let lower = msg.to_lowercase();
+                let cancelled = lower.contains("cancel") || lower.contains("dismissed");
+                model.live.voice.own_stream.update(cx, |o, cx| {
+                    o.set_reconfiguring(false, cx);
+                    if !cancelled {
+                        o.set_error(Some(msg.clone()), cx);
+                    }
+                });
+                if !cancelled {
+                    log::warn!("[stream] source switch failed: {msg}");
+                    model
+                        .toasts
+                        .update(cx, |t, cx| t.error("Couldn't switch stream source", Some(msg), cx));
+                }
+            }
+        }
+    });
+}
+
 /// Why a stream ended without the user pressing Stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEnd {

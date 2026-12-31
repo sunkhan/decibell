@@ -81,6 +81,7 @@ const POOL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormaliz
 pub struct Capture {
     stop: Arc<AtomicBool>,
     frames_dropped: Arc<AtomicU32>,
+    target_fps: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
     /// The source's size when the capture started.
     size: (u32, u32),
@@ -99,10 +100,12 @@ impl Capture {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let frames_dropped = Arc::new(AtomicU32::new(0));
+        let target_fps = Arc::new(AtomicU32::new(fps.clamp(1, 240)));
         let device = gpu.device.clone();
         let context = gpu.context.clone();
         let stop_t = stop.clone();
         let drops_t = frames_dropped.clone();
+        let fps_t = target_fps.clone();
 
         // The thread reports whether the session came up (or the exact
         // setup failure), mirroring capture_dxgi.
@@ -123,7 +126,7 @@ impl Capture {
                         stop_t,
                         drops_t,
                         include_cursor,
-                        fps,
+                        fps_t,
                         &ready_tx,
                     )
                 }));
@@ -144,6 +147,7 @@ impl Capture {
             Ok(Ok(size)) => Ok(Self {
                 stop,
                 frames_dropped,
+                target_fps,
                 thread: Some(thread),
                 size,
             }),
@@ -158,6 +162,10 @@ impl Capture {
                 Err("window capture setup timed out".to_string())
             }
         }
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        self.target_fps.store(fps.clamp(1, 240), Ordering::Relaxed);
     }
 
     pub fn stop(mut self) {
@@ -331,7 +339,7 @@ fn run_capture_thread(
     stop: Arc<AtomicBool>,
     drops: Arc<AtomicU32>,
     include_cursor: bool,
-    fps: u32,
+    target_fps: Arc<AtomicU32>,
     ready_tx: &mpsc::SyncSender<Result<(u32, u32), String>>,
 ) -> Result<(), String> {
     let hwnd = match target {
@@ -413,9 +421,10 @@ fn run_capture_thread(
     // 120/144/165 Hz displays (e.g., 144 Hz drops to 72 fps when asking for
     // 120 fps). At high fps, let the compositor deliver at native cadence
     // and let the zero-copy TryGetNextFrame drain pick the newest frame.
-    if fps <= 30 {
+    let initial_fps = target_fps.load(Ordering::Relaxed).clamp(1, 240);
+    if initial_fps <= 30 {
         let _ = guard.session.SetMinUpdateInterval(TimeSpan {
-            Duration: (7_500_000u64 / fps.clamp(1, 30) as u64) as i64,
+            Duration: (7_500_000u64 / initial_fps as u64) as i64,
         });
     }
 
@@ -424,13 +433,14 @@ fn run_capture_thread(
         .StartCapture()
         .map_err(|e| format!("StartCapture: {e:?}"))?;
 
-    log::info!("[capture_wgc] StartCapture OK; entering poll loop ({fps} fps)");
+    log::info!("[capture_wgc] StartCapture OK; entering poll loop ({initial_fps} fps)");
     let _ = ready_tx.try_send(Ok((item_size.Width as u32, item_size.Height as u32)));
 
     poll_loop(
         d3d11_device,
         context,
         &guard.pool,
+        &guard.session,
         &winrt_device,
         item_size,
         hwnd,
@@ -438,7 +448,8 @@ fn run_capture_thread(
         &tx,
         &stop,
         &drops,
-        fps,
+        &target_fps,
+        initial_fps,
     )
     // `guard` drops here: Closed unhooked, session + pool closed.
 }
@@ -448,6 +459,7 @@ fn poll_loop(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     pool: &Direct3D11CaptureFramePool,
+    session: &GraphicsCaptureSession,
     winrt_device: &IDirect3DDevice,
     initial_size: SizeInt32,
     hwnd: Option<HWND>,
@@ -455,13 +467,14 @@ fn poll_loop(
     tx: &mpsc::SyncSender<Arc<ID3D11Texture2D>>,
     stop: &AtomicBool,
     drops: &AtomicU32,
-    fps: u32,
+    target_fps: &AtomicU32,
+    mut current_fps: u32,
 ) -> Result<(), String> {
     // Pacing: one send per frame interval from the newest frame the
     // compositor has delivered. Without this the encoder received every
     // pool frame — a 144 Hz monitor drove ~144 copies + encodes/s into a
     // 60 fps stream. Same deadline pacer as capture_dxgi.
-    let frame_interval = Duration::from_micros(1_000_000 / fps.clamp(1, 240) as u64);
+    let mut frame_interval = Duration::from_micros(1_000_000 / current_fps.clamp(1, 240) as u64);
     let started = Instant::now();
     let mut next_due = started;
     let mut pool_size = initial_size;
@@ -477,6 +490,19 @@ fn poll_loop(
     let mut last_source_check = started;
 
     while !stop.load(Ordering::Relaxed) {
+        let desired_fps = target_fps.load(Ordering::Relaxed).clamp(1, 240);
+        if desired_fps != current_fps {
+            current_fps = desired_fps;
+            frame_interval = Duration::from_micros(1_000_000 / current_fps as u64);
+            next_due = Instant::now();
+            let min_interval = if current_fps <= 30 {
+                (7_500_000u64 / current_fps as u64) as i64
+            } else {
+                0
+            };
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: min_interval });
+            log::info!("[capture_wgc] updated capture cadence to {current_fps} fps");
+        }
         if source_closed.load(Ordering::Relaxed) {
             return Err("capture source closed".to_string());
         }

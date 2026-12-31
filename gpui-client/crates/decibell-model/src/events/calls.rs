@@ -150,6 +150,7 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
         }
         "STREAM_START" => {
             let Some(meta) = sig.stream.as_ref().filter(|_| mine && status == CallStatus::Active) else { return };
+            let already_live = model.live.voice.streams.read(cx).is_live_in_call(from);
             let info = StreamInfo {
                 stream_id: call_stream_id(from),
                 owner_uid: from,
@@ -169,10 +170,12 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 source_app: SharedString::default(),
             };
             model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
-            let focused = model.live.voice.watching.read(cx).focused;
-            model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(from, focused, cx));
-            crate::actions::annotations::request_sync(from, cx);
-            play(model, Sound::StreamStart, cx);
+            if !already_live {
+                let focused = model.live.voice.watching.read(cx).focused;
+                model.live.voice.annotations.update(cx, |a, cx| a.clear_stream(from, focused, cx));
+                crate::actions::annotations::request_sync(from, cx);
+                play(model, Sound::StreamStart, cx);
+            }
         }
         "STREAM_STOP" => {
             if !mine {

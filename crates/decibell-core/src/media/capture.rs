@@ -356,6 +356,9 @@ pub struct CaptureOutput {
     /// Ends the capture from outside (stream stop, failed encoder open).
     /// None for a backend that ends once `receiver` is dropped.
     pub stopper: Option<CaptureStopper>,
+    /// Updates the capture's target frame rate without tearing down the
+    /// capture session (keeps Linux XDG ScreenCast portal sessions alive).
+    pub fps_setter: Option<CaptureFpsSetter>,
 }
 
 /// Why a native capture ended without being asked to.
@@ -410,6 +413,22 @@ impl CaptureStopper {
 
     pub fn stop(&self) {
         (self.0)()
+    }
+}
+
+/// Updates a running Linux capture's target frame rate from another thread.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct CaptureFpsSetter(std::sync::Arc<dyn Fn(u32) + Send + Sync>);
+
+#[cfg(target_os = "linux")]
+impl CaptureFpsSetter {
+    pub fn new(set: impl Fn(u32) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(set))
+    }
+
+    pub fn set_fps(&self, fps: u32) {
+        (self.0)(fps)
     }
 }
 

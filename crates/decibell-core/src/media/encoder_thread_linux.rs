@@ -33,14 +33,17 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jpeg_encoder::ColorType;
 
-use super::capture::{CaptureEnd, CaptureEndSlot, CaptureOutput, CaptureStopper, PixelFormat, RawFrame};
+use super::capture::{
+    CaptureEnd, CaptureEndSlot, CaptureFpsSetter, CaptureOutput, CaptureStopper, PixelFormat,
+    RawFrame,
+};
 use super::caps::CodecKind;
 use super::encoder_backend::{software_refusal, Backend, Candidate};
 pub use super::encoder_backend::StartedEncoder;
@@ -74,12 +77,38 @@ const SILENT_SECS: u32 = 2;
 /// the encoder/driver overruns this.
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub struct LinuxReconfigureParams {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: PictureKbps,
+    pub total_kbps: u32,
+    pub adaptive_bitrate: bool,
+    pub detail: bool,
+    pub chroma_444: bool,
+    pub clippable_gop: bool,
+}
+
+pub enum LinuxEncoderCmd {
+    Reconfigure {
+        params: LinuxReconfigureParams,
+        reply: mpsc::SyncSender<Result<(u32, u32, CodecKind, String), String>>,
+    },
+    SwapSource {
+        new_capture: CaptureOutput,
+        reconfigure: Option<LinuxReconfigureParams>,
+        reply: mpsc::SyncSender<Result<(u32, u32, CodecKind, String), String>>,
+    },
+}
+
 pub struct LinuxEncoderThread {
     started: StartedEncoder,
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
-    /// Ends the capture feeding the thread (taken by `stop`).
-    capture_stopper: Option<CaptureStopper>,
+    cmd_tx: mpsc::Sender<LinuxEncoderCmd>,
+    /// Active capture stopper + FPS setter (updated when source swaps).
+    capture_stopper: Arc<Mutex<Option<CaptureStopper>>>,
+    capture_fps: Arc<Mutex<Option<CaptureFpsSetter>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -193,7 +222,15 @@ impl LinuxEncoderThread {
             source_size: (0, 0),
         };
         // DMA-BUF frames are not consumed (the capture never sends any).
-        let CaptureOutput { receiver, end, stopper, width: source_w, height: source_h, .. } = capture;
+        let CaptureOutput {
+            receiver,
+            end,
+            stopper,
+            fps_setter,
+            width: source_w,
+            height: source_h,
+            ..
+        } = capture;
         let config = EncoderConfig { source_size: (source_w, source_h), ..config };
         // Open the encoder up front so a failure surfaces here in start()
         // rather than deep inside the thread: the first choice that opens.
@@ -214,8 +251,13 @@ impl LinuxEncoderThread {
 
         let stop = Arc::new(AtomicBool::new(false));
         let force_keyframe = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<LinuxEncoderCmd>();
+        let capture_stopper = Arc::new(Mutex::new(stopper));
+        let capture_fps = Arc::new(Mutex::new(fps_setter));
         let stop_t = stop.clone();
         let fk_t = force_keyframe.clone();
+        let stopper_t = capture_stopper.clone();
+        let fps_t = capture_fps.clone();
         let spawned = std::thread::Builder::new()
             .name("decibell-encoder-linux".to_string())
             .spawn(move || {
@@ -228,7 +270,21 @@ impl LinuxEncoderThread {
                 let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut pacer = FramePacer::start(cfg.video_sender.clone());
                     let mut next = |errors: &mut Vec<String>| open_next(&mut remaining, &config, errors);
-                    run_encode_loop(&mut encoder, &mut current, &mut next, input, &cfg, Some(&mut pacer), &stop_t, &fk_t, stream_start)
+                    run_encode_loop(
+                        &mut encoder,
+                        &mut current,
+                        &mut next,
+                        input,
+                        Some(cmd_rx),
+                        Some(&stopper_t),
+                        Some(&fps_t),
+                        (source_w, source_h),
+                        cfg,
+                        Some(&mut pacer),
+                        &stop_t,
+                        &fk_t,
+                        stream_start,
+                    )
                 }))
                 .unwrap_or_else(|panic| {
                     let msg = panic
@@ -256,20 +312,11 @@ impl LinuxEncoderThread {
                         events::emit_native_stream_failed(why);
                     }
                 }
-                // Flush only a requested stop. A stream that died is ending
-                // anyway, and a broken encoder may never return from it.
-                if exit == LoopExit::Stopped {
-                    let mut frames_sent = 0;
-                    let mut emit_scratch = EmitScratch::default();
-                    for ef in encoder.flush() {
-                        emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, None, stream_start, &mut frames_sent, &mut emit_scratch);
-                    }
-                }
             });
         let thread = match spawned {
             Ok(t) => t,
             Err(e) => {
-                if let Some(s) = &stopper {
+                if let Some(s) = capture_stopper.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     s.stop();
                 }
                 return Err(format!("spawn linux encoder thread: {e}"));
@@ -280,13 +327,55 @@ impl LinuxEncoderThread {
             started,
             stop,
             force_keyframe,
-            capture_stopper: stopper,
+            cmd_tx,
+            capture_stopper,
+            capture_fps,
             thread: Some(thread),
         })
     }
 
     pub fn force_keyframe_handle(&self) -> Arc<AtomicBool> {
         self.force_keyframe.clone()
+    }
+
+    pub fn set_capture_fps(&self, fps: u32) {
+        if let Some(setter) = self.capture_fps.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            setter.set_fps(fps);
+        }
+    }
+
+    pub fn reconfigure(
+        &self,
+        params: LinuxReconfigureParams,
+    ) -> Result<(u32, u32, CodecKind, String), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(LinuxEncoderCmd::Reconfigure {
+                params,
+                reply: reply_tx,
+            })
+            .map_err(|_| "linux encoder thread is no longer running".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for linux encoder reconfigure".to_string())?
+    }
+
+    pub fn swap_source(
+        &self,
+        new_capture: CaptureOutput,
+        reconfigure: Option<LinuxReconfigureParams>,
+    ) -> Result<(u32, u32, CodecKind, String), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(LinuxEncoderCmd::SwapSource {
+                new_capture,
+                reconfigure,
+                reply: reply_tx,
+            })
+            .map_err(|_| "linux encoder thread is no longer running".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for linux source swap".to_string())?
     }
 
     /// The encoder the stream started on (what is announced). A later
@@ -304,7 +393,7 @@ impl LinuxEncoderThread {
     /// keeps it from reporting anything) rather than hanging the caller.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(s) = self.capture_stopper.take() {
+        if let Some(s) = self.capture_stopper.lock().unwrap_or_else(|e| e.into_inner()).take() {
             s.stop();
         }
         let Some(t) = self.thread.take() else {
@@ -330,7 +419,7 @@ impl Drop for LinuxEncoderThread {
     /// capture's end isn't reported as a failure, then end the capture.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(s) = self.capture_stopper.take() {
+        if let Some(s) = self.capture_stopper.lock().unwrap_or_else(|e| e.into_inner()).take() {
             s.stop();
         }
     }
@@ -514,6 +603,9 @@ trait FrameEncoder {
     fn reopen_at_bitrate(&mut self, _choice: &EncoderChoice, _kbps: u32) -> Result<(), String> {
         Err("reopen unsupported".into())
     }
+    fn reopen_with_config(&mut self, _choice: &EncoderChoice, _cfg: &EncoderConfig) -> Result<(), String> {
+        Err("reopen unsupported".into())
+    }
 }
 
 impl FrameEncoder for H264Encoder {
@@ -542,7 +634,11 @@ impl FrameEncoder for H264Encoder {
     fn reopen_at_bitrate(&mut self, choice: &EncoderChoice, kbps: u32) -> Result<(), String> {
         let mut next_cfg = self.config().clone();
         next_cfg.bitrate_kbps = kbps;
-        let mut reopened = H264Encoder::open(&choice.target, choice.codec, &next_cfg)?;
+        self.reopen_with_config(choice, &next_cfg)
+    }
+
+    fn reopen_with_config(&mut self, choice: &EncoderChoice, next_cfg: &EncoderConfig) -> Result<(), String> {
+        let mut reopened = H264Encoder::open(&choice.target, choice.codec, next_cfg)?;
         reopened.force_keyframe();
         *self = reopened;
         Ok(())
@@ -556,24 +652,28 @@ fn run_encode_loop<E: FrameEncoder>(
     encoder: &mut E,
     current: &mut EncoderChoice,
     open_next: &mut dyn FnMut(&mut Vec<String>) -> Option<(E, EncoderChoice)>,
-    capture: CaptureInput,
-    cfg: &LinuxEncoderThreadConfig,
+    mut capture: CaptureInput,
+    cmd_rx: Option<Receiver<LinuxEncoderCmd>>,
+    capture_stopper: Option<&Arc<Mutex<Option<CaptureStopper>>>>,
+    capture_fps: Option<&Arc<Mutex<Option<CaptureFpsSetter>>>>,
+    mut source_size: (u32, u32),
+    mut cfg: LinuxEncoderThreadConfig,
     mut pacer: Option<&mut FramePacer>,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
     stream_start: Instant,
 ) -> LoopExit {
-    let frame_rx = capture.frames;
     // Until the open encoder has produced a packet it is on trial: failing
     // now falls through to the next choice instead of ending the stream.
     let mut proven = false;
     let mut frames_in = 0u32;
+    let own_uid = cfg.local_username.parse::<i64>().unwrap_or(0);
 
     // Re-encode the last frame if capture stalls (static screen) so the
     // GOP keeps flowing and receivers don't time out the stream. A source
     // that is gone ends the capture (see capture_pipewire), so this never
     // repeats a frame for a share that no longer exists.
-    let repeat_interval = Duration::from_millis((1000 / cfg.fps.max(1)).max(1) as u64);
+    let mut repeat_interval = Duration::from_millis((1000 / cfg.fps.max(1)).max(1) as u64);
     let mut last_frame: Option<RawFrame> = None;
     let mut last_frame_time = Instant::now();
 
@@ -602,9 +702,167 @@ fn run_encode_loop<E: FrameEncoder>(
     let mut last_failure_warn: Option<Instant> = None;
     let mut emit_scratch = EmitScratch::default();
 
+    let apply_reconfigure = |params: LinuxReconfigureParams,
+                             src_sz: (u32, u32),
+                             encoder: &mut E,
+                             current: &EncoderChoice,
+                             cfg: &mut LinuxEncoderThreadConfig,
+                             repeat_interval: &mut Duration,
+                             bitrate_ctrl: &mut BitrateController,
+                             encoder_open_kbps: &mut u32,
+                             last_bitrate_reopen: &mut Option<Instant>|
+     -> Result<(u32, u32, CodecKind, String), String> {
+        if current.candidate.backend == Backend::Software {
+            if let Some(why) = software_refusal(
+                params.width,
+                params.height,
+                params.fps,
+                super::encoder_probe::logical_cpus(),
+            ) {
+                return Err(why);
+            }
+        }
+        let enc_cfg = EncoderConfig {
+            width: params.width,
+            height: params.height,
+            fps: params.fps,
+            bitrate_kbps: params.bitrate_kbps.get(),
+            keyframe_interval_secs: super::bitrate_preset::stream_keyframe_secs(
+                params.detail,
+                params.chroma_444,
+                params.clippable_gop,
+            ),
+            detail: params.detail,
+            chroma_444: params.chroma_444,
+            source_size: src_sz,
+        };
+        encoder.reopen_with_config(current, &enc_cfg)?;
+        cfg.width = params.width;
+        cfg.height = params.height;
+        cfg.fps = params.fps;
+        cfg.bitrate_kbps = params.bitrate_kbps;
+        cfg.adaptive_bitrate = params.adaptive_bitrate;
+        cfg.detail = params.detail;
+        cfg.chroma_444 = params.chroma_444;
+        cfg.clippable_gop = params.clippable_gop;
+        *repeat_interval = Duration::from_millis((1000 / params.fps.max(1)).max(1) as u64);
+        cfg.video_sender.set_frame_rate(params.fps);
+        cfg.video_sender.set_total_bitrate(params.total_kbps);
+        *bitrate_ctrl = BitrateController::new(params.bitrate_kbps.get());
+        *encoder_open_kbps = params.bitrate_kbps.get();
+        *last_bitrate_reopen = None;
+        super::stream_counters::set_outgoing_bitrate(
+            *encoder_open_kbps,
+            bitrate_ctrl.configured_kbps(),
+            cfg.adaptive_bitrate,
+            false,
+        );
+        if own_uid > 0 {
+            super::clip::recorder().start_own_stream(own_uid, params.width, params.height);
+        }
+        log::info!(
+            "[encoder-linux/{}] reconfigured in-place to {}x{}@{} ({} kbps, {})",
+            current.label,
+            params.width,
+            params.height,
+            params.fps,
+            params.total_kbps,
+            if params.adaptive_bitrate { "auto" } else { "manual" }
+        );
+        Ok((params.width, params.height, current.codec, current.label.clone()))
+    };
+
     loop {
         if stop.load(Ordering::Relaxed) {
             return LoopExit::Stopped;
+        }
+        if let Some(rx) = &cmd_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    LinuxEncoderCmd::Reconfigure { params, reply } => {
+                        let res = apply_reconfigure(
+                            params,
+                            source_size,
+                            encoder,
+                            current,
+                            &mut cfg,
+                            &mut repeat_interval,
+                            &mut bitrate_ctrl,
+                            &mut encoder_open_kbps,
+                            &mut last_bitrate_reopen,
+                        );
+                        let _ = reply.try_send(res);
+                    }
+                    LinuxEncoderCmd::SwapSource {
+                        new_capture,
+                        reconfigure,
+                        reply,
+                    } => {
+                        let new_src_size = (new_capture.width, new_capture.height);
+                        let res = if let Some(params) = reconfigure {
+                            apply_reconfigure(
+                                params,
+                                new_src_size,
+                                encoder,
+                                current,
+                                &mut cfg,
+                                &mut repeat_interval,
+                                &mut bitrate_ctrl,
+                                &mut encoder_open_kbps,
+                                &mut last_bitrate_reopen,
+                            )
+                        } else if new_src_size != source_size {
+                            let enc_cfg = EncoderConfig {
+                                width: cfg.width,
+                                height: cfg.height,
+                                fps: cfg.fps,
+                                bitrate_kbps: encoder_open_kbps,
+                                keyframe_interval_secs: super::bitrate_preset::stream_keyframe_secs(
+                                    cfg.detail,
+                                    cfg.chroma_444,
+                                    cfg.clippable_gop,
+                                ),
+                                detail: cfg.detail,
+                                chroma_444: cfg.chroma_444,
+                                source_size: new_src_size,
+                            };
+                            encoder
+                                .reopen_with_config(current, &enc_cfg)
+                                .map(|()| (cfg.width, cfg.height, current.codec, current.label.clone()))
+                        } else {
+                            Ok((cfg.width, cfg.height, current.codec, current.label.clone()))
+                        };
+                        if res.is_ok() {
+                            source_size = new_src_size;
+                            let CaptureOutput {
+                                receiver,
+                                end,
+                                stopper,
+                                fps_setter,
+                                ..
+                            } = new_capture;
+                            capture = CaptureInput { frames: receiver, end };
+                            if let Some(slot) = capture_stopper {
+                                let old = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(stopper.unwrap_or_else(|| CaptureStopper::new(|| {})));
+                                if let Some(old) = old {
+                                    old.stop();
+                                }
+                            }
+                            if let Some(slot) = capture_fps {
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = fps_setter;
+                            }
+                            last_frame = None;
+                            encoder.force_keyframe();
+                            thumb_schedule.force_now();
+                            consecutive_failures = 0;
+                            log::info!("[encoder-linux/{}] swapped capture source in-place", current.label);
+                        } else if let Some(s) = new_capture.stopper {
+                            s.stop();
+                        }
+                        let _ = reply.try_send(res);
+                    }
+                }
+            }
         }
         if force_keyframe.swap(false, Ordering::Relaxed) {
             encoder.force_keyframe();
@@ -612,7 +870,7 @@ fn run_encode_loop<E: FrameEncoder>(
 
         // This pass re-encodes the last frame (nothing new from the capture).
         let mut repeat = false;
-        match frame_rx.recv_timeout(Duration::from_millis(50)) {
+        match capture.frames.recv_timeout(Duration::from_millis(25)) {
             Ok(f) => last_frame = Some(f),
             Err(RecvTimeoutError::Timeout) => {
                 repeat = true;
@@ -675,7 +933,7 @@ fn run_encode_loop<E: FrameEncoder>(
                             super::encoder_probe::note_working(current.candidate, current.codec);
                         }
                     }
-                    if emit_encoded(ef, current.codec as u8, current.candidate.backend, cfg, pacer.as_deref_mut(), stream_start, &mut frames_sent, &mut emit_scratch) {
+                    if emit_encoded(ef, current.codec as u8, current.candidate.backend, &cfg, pacer.as_deref_mut(), stream_start, &mut frames_sent, &mut emit_scratch) {
                         force_keyframe.store(true, Ordering::Relaxed);
                     }
                     next = encoder.receive_pending();
@@ -1032,7 +1290,11 @@ mod tests {
             &mut current,
             &mut next,
             CaptureInput { frames: frame_rx, end },
-            &cfg,
+            None,
+            None,
+            None,
+            (64, 64),
+            cfg,
             None,
             &AtomicBool::new(false),
             &AtomicBool::new(false),
@@ -1139,7 +1401,11 @@ mod tests {
             &mut choice(Backend::Nvenc, None),
             &mut next,
             CaptureInput { frames: frame_rx, end },
-            &cfg,
+            None,
+            None,
+            None,
+            (64, 64),
+            cfg,
             None,
             &AtomicBool::new(false),
             &AtomicBool::new(false),
@@ -1182,6 +1448,7 @@ mod tests {
             gpu_receiver: None,
             end: Arc::new(CaptureEndSlot::default()),
             stopper: None,
+            fps_setter: None,
         };
         let (thumbnail_tx, _thumbnail_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         let cfg = LinuxEncoderThreadConfig {

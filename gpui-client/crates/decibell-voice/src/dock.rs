@@ -125,6 +125,7 @@ pub struct Dock {
     has_own_annotations: bool,
     ann_active: bool,
     ann_focused_blocked: bool,
+    share_bounds: BoundsCell,
     audio_bounds: BoundsCell,
     soundboard_bounds: BoundsCell,
     on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, bool, &mut App)>>,
@@ -190,6 +191,7 @@ impl Dock {
             has_own_annotations: actions::annotations::has_own_stream_annotations(cx),
             ann_active: model.live.voice.annotations.read(cx).active,
             ann_focused_blocked: false,
+            share_bounds: BoundsCell::new(),
             audio_bounds: BoundsCell::new(),
             soundboard_bounds: BoundsCell::new(),
             on_hover_cb: None,
@@ -467,21 +469,25 @@ impl Render for Dock {
         let mid_divider_slot = animated_slot(mid_divider_t, DIVIDER, dock_divider(false, cx));
         let share_slot = (share_t > 0.001).then(|| {
             let btn = if show_share {
+                let share_bounds = self.share_bounds.clone();
                 dock_button(
                     "dock-share",
-                    if streaming { "Stop sharing" } else { "Share your screen" },
-                    if streaming { IconName::StageStopShare } else { IconName::StageScreen },
+                    if streaming { "Stream settings & source" } else { "Share your screen" },
+                    IconName::StageScreen,
                     if streaming { Tone::On } else { Tone::Soft },
                     false,
                     cx,
                     move |_, _, cx| {
                         if streaming {
-                            actions::voice::stop_stream(cx);
+                            crate::codecs::ensure_caps(cx);
+                            let ui = VoiceUi::global(cx);
+                            ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamControls(share_bounds.get()), cx));
                         } else {
                             crate::state::open_go_live(cx);
                         }
                     },
                 )
+                .child(self.share_bounds.probe())
                 .into_any_element()
             } else {
                 departing_dock_button(IconName::StageScreen, Tone::Soft, false, cx).into_any_element()

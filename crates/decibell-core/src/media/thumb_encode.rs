@@ -51,6 +51,13 @@ impl ThumbnailSchedule {
         let wait = if self.taken == 1 { THUMBNAIL_FOLLOWUP } else { THUMBNAIL_INTERVAL };
         self.next = Some(now + wait);
     }
+
+    /// Ask for an immediate thumbnail on the next frame (e.g. after switching
+    /// capture source) followed by a quick follow-up once the new source settles.
+    pub fn force_now(&mut self) {
+        self.next = None;
+        self.taken = 0;
+    }
 }
 
 impl Default for ThumbnailSchedule {
@@ -322,6 +329,11 @@ mod tests {
         s.taken(t2);
         assert!(!s.due(t2 + Duration::from_secs(14)));
         assert!(s.due(t2 + THUMBNAIL_INTERVAL));
+        // Forcing after a source switch makes it due immediately with a 2 s follow-up.
+        s.force_now();
+        assert!(s.due(t2 + Duration::from_millis(1)));
+        s.taken(t2 + Duration::from_millis(1));
+        assert!(s.due(t2 + Duration::from_millis(1) + THUMBNAIL_FOLLOWUP));
     }
 
     #[test]

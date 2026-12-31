@@ -1057,6 +1057,31 @@ fn run_video_recv_thread(
 /// packetisation onto the media UDP socket. No native capture, no
 /// native encoder, no codec selector inside the engine — Plan C
 /// codec negotiation now lives in the renderer too (CodecSelector
+/// Snapshot of the community-announced metadata for a live stream so
+/// mid-stream updates (resolution, FPS, source, audio toggle) can re-announce
+/// an exact `StartStreamRequest` without losing policy flags.
+#[derive(Clone, Debug, Default)]
+pub struct AnnouncedStreamMeta {
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub video_bitrate_kbps: u32,
+    pub has_audio: bool,
+    pub chosen_codec: u8,
+    pub enforced_codec: u8,
+    pub takeover_enabled: bool,
+    pub takeover_friends_only: bool,
+    pub blocked_annotators: Vec<i64>,
+    pub allow_clipping: bool,
+    pub source_app: String,
+    pub auto_bitrate: bool,
+    pub detail: bool,
+    pub chroma_444: bool,
+    pub clippable_gop: bool,
+    /// Requested dimensions (`(0, 0)` for "Source", else fixed `(w, h)`).
+    pub requested_size: (u32, u32),
+}
+
 /// reads watcher caps from the voice presence event and asks the
 /// VideoEncoder to reconfigure when the LCD changes).
 pub struct VideoEngine {
@@ -1072,6 +1097,8 @@ pub struct VideoEngine {
     /// native thumbnail sender where to post, so a stream carried into
     /// another channel posts there.
     announce_target: AnnounceTarget,
+    /// Last announced metadata for in-place re-announcements.
+    announced_meta: AnnouncedStreamMeta,
     /// Keeps the voice session's video receive thread running while we
     /// stream (watchers' keyframe requests come in on it). Swapped for the
     /// new session's on a channel move (`retarget`).
@@ -1087,6 +1114,12 @@ pub struct VideoEngine {
     #[cfg(target_os = "windows")]
     win_capture: Option<WinCapture>,
     #[cfg(target_os = "windows")]
+    win_gpu: Option<gpu_pipeline::GpuDevice>,
+    #[cfg(target_os = "windows")]
+    win_ceiling: (u32, u32),
+    #[cfg(target_os = "windows")]
+    win_include_cursor: bool,
+    #[cfg(target_os = "windows")]
     win_encoder_thread: Option<encoder_thread::EncoderThread>,
     #[cfg(target_os = "windows")]
     win_force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1098,6 +1131,14 @@ pub struct VideoEngine {
     /// (NVENC/VAAPI/libx264) encode thread, the keyframe flag handle, and
     /// the thumbnail drain task. None unless the native path is engaged
     /// (the renderer WebCodecs path stays as the fallback).
+    #[cfg(target_os = "linux")]
+    lin_ceiling: (u32, u32),
+    #[cfg(target_os = "linux")]
+    lin_source_size: (u32, u32),
+    #[cfg(target_os = "linux")]
+    lin_include_cursor: bool,
+    #[cfg(target_os = "linux")]
+    lin_couple_remote_desktop: bool,
     #[cfg(target_os = "linux")]
     lin_encoder_thread: Option<encoder_thread_linux::LinuxEncoderThread>,
     #[cfg(target_os = "linux")]
@@ -1116,21 +1157,62 @@ pub struct VideoEngine {
 /// HDR-without-DuplicateOutput1 display, exclusive fullscreen). Single
 /// windows always use WGC — duplication only does whole outputs.
 #[cfg(target_os = "windows")]
-enum WinCapture {
+pub(crate) enum WinCapture {
     Wgc(capture_wgc::Capture),
     Dxgi(capture_dxgi::Capture),
 }
 
 #[cfg(target_os = "windows")]
 impl WinCapture {
-    fn stop(self) {
+    pub(crate) fn start_for_target(
+        gpu: &gpu_pipeline::GpuDevice,
+        target: source_id::CaptureTarget,
+        tx: std::sync::mpsc::SyncSender<Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>>,
+        include_cursor: bool,
+        fps: u32,
+    ) -> Result<Self, String> {
+        match target {
+            source_id::CaptureTarget::Monitor(idx) if !capture_wgc::borderless_supported() => {
+                match capture_dxgi::Capture::start(gpu, idx, tx.clone(), include_cursor, fps) {
+                    Ok(c) => {
+                        log::info!("[stream] monitor capture via DXGI duplication (Win10 borderless)");
+                        Ok(WinCapture::Dxgi(c))
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "[stream] DXGI duplication unavailable ({e}); falling back to WGC"
+                        );
+                        capture_wgc::Capture::start(
+                            gpu,
+                            source_id::CaptureTarget::Monitor(idx),
+                            tx,
+                            include_cursor,
+                            fps,
+                        )
+                        .map(WinCapture::Wgc)
+                    }
+                }
+            }
+            _ => capture_wgc::Capture::start(gpu, target, tx, include_cursor, fps)
+                .map(WinCapture::Wgc),
+        }
+    }
+
+    pub(crate) fn stop(self) {
         match self {
             WinCapture::Wgc(c) => c.stop(),
             WinCapture::Dxgi(c) => c.stop(),
         }
     }
 
-    fn size(&self) -> (u32, u32) {
+    pub(crate) fn set_fps(&self, fps: u32) {
+        match self {
+            WinCapture::Wgc(c) => c.set_fps(fps),
+            WinCapture::Dxgi(c) => c.set_fps(fps),
+        }
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
         match self {
             WinCapture::Wgc(c) => c.size(),
             WinCapture::Dxgi(c) => c.size(),
@@ -1211,16 +1293,31 @@ impl VideoEngine {
             self_username,
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             announce_target: AnnounceTarget::default(),
+            announced_meta: AnnouncedStreamMeta::default(),
             recv_demand: std::sync::Mutex::new(recv_demand),
             _phantom: std::marker::PhantomData,
             #[cfg(target_os = "windows")]
             win_capture: None,
+            #[cfg(target_os = "windows")]
+            win_gpu: None,
+            #[cfg(target_os = "windows")]
+            win_ceiling: (3840, 2160),
+            #[cfg(target_os = "windows")]
+            win_include_cursor: true,
             #[cfg(target_os = "windows")]
             win_encoder_thread: None,
             #[cfg(target_os = "windows")]
             win_force_keyframe: None,
             #[cfg(target_os = "windows")]
             win_thumbnail_task: None,
+            #[cfg(target_os = "linux")]
+            lin_ceiling: (3840, 2160),
+            #[cfg(target_os = "linux")]
+            lin_source_size: (0, 0),
+            #[cfg(target_os = "linux")]
+            lin_include_cursor: true,
+            #[cfg(target_os = "linux")]
+            lin_couple_remote_desktop: false,
             #[cfg(target_os = "linux")]
             lin_encoder_thread: None,
             #[cfg(target_os = "linux")]
@@ -1276,6 +1373,18 @@ impl VideoEngine {
     /// (server_id, channel_id) the stream is announced in, if any.
     pub fn announce_target(&self) -> Option<(String, String)> {
         self.announce_target.load_full().map(|t| (*t).clone())
+    }
+
+    pub fn set_announced_meta(&mut self, meta: AnnouncedStreamMeta) {
+        self.announced_meta = meta;
+    }
+
+    pub fn announced_meta(&self) -> &AnnouncedStreamMeta {
+        &self.announced_meta
+    }
+
+    pub fn announced_meta_mut(&mut self) -> &mut AnnouncedStreamMeta {
+        &mut self.announced_meta
     }
 
     /// Windows-only: spin up the native capture + encoder pipeline.
@@ -1402,40 +1511,8 @@ impl VideoEngine {
             Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         >(2);
 
-        // WGC wherever it can go borderless (Win11+ — better cursor/HDR/
-        // rotation handling); on Win10, where the WGC border is mandatory,
-        // monitors switch to DXGI Desktop Duplication, degrading back to
-        // WGC when duplication can't start. Window capture is WGC-only —
-        // duplication does whole outputs.
-        let capture = match *target {
-            source_id::CaptureTarget::Monitor(idx) if !capture_wgc::borderless_supported() => {
-                match capture_dxgi::Capture::start(&gpu, idx, tx.clone(), include_cursor, fps) {
-                    Ok(c) => {
-                        log::info!("[stream] monitor capture via DXGI duplication (Win10 borderless)");
-                        WinCapture::Dxgi(c)
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "[stream] DXGI duplication unavailable ({e}); falling back to WGC"
-                        );
-                        WinCapture::Wgc(
-                            capture_wgc::Capture::start(
-                                &gpu,
-                                source_id::CaptureTarget::Monitor(idx),
-                                tx,
-                                include_cursor,
-                                fps,
-                            )
-                            .map_err(WinStartError::Capture)?,
-                        )
-                    }
-                }
-            }
-            _ => WinCapture::Wgc(
-                capture_wgc::Capture::start(&gpu, *target, tx, include_cursor, fps)
-                    .map_err(WinStartError::Capture)?,
-            ),
-        };
+        let capture = WinCapture::start_for_target(&gpu, *target, tx, include_cursor, fps)
+            .map_err(WinStartError::Capture)?;
         let (width, height) = if orig_width == 0 || orig_height == 0 {
             let (src_w, src_h) = capture.size();
             let size = encode_util::source_encode_size(src_w, src_h, choice.ceiling.0, choice.ceiling.1);
@@ -1484,10 +1561,11 @@ impl VideoEngine {
         let (thumb_tx, thumb_task) = spawn_thumbnail_sender(self.announce_target.clone());
 
         let encoder_thread = match encoder_thread::EncoderThread::start(
-            gpu,
+            gpu.clone(),
             encoder_thread::EncoderThreadConfig {
                 candidate: choice.candidate,
                 codec: choice.codec,
+                encoder_label: choice.label.clone(),
                 software_fallback,
                 encoder_name: encoder_name.to_string(),
                 codec_wire_byte: choice.codec as u8,
@@ -1520,9 +1598,139 @@ impl VideoEngine {
         set_active_force_keyframe(kf_flag.clone());
         self.win_force_keyframe = Some(kf_flag);
         self.win_capture = Some(capture);
+        self.win_gpu = Some(gpu);
+        self.win_ceiling = choice.ceiling;
+        self.win_include_cursor = include_cursor;
         self.win_encoder_thread = Some(encoder_thread);
         self.win_thumbnail_task = Some(thumb_task);
         Ok((width, height, eff_total_kbps))
+    }
+
+    /// Windows-only: reconfigure the live encoder and capture pacing in-place.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_windows(
+        &mut self,
+        orig_width: u32,
+        orig_height: u32,
+        fps: u32,
+        requested_total_kbps: u32,
+        auto_bitrate: bool,
+        detail: bool,
+        chroma_444: bool,
+        clippable_gop: bool,
+    ) -> Result<(u32, u32, u8, String, u32), String> {
+        let capture = self
+            .win_capture
+            .as_ref()
+            .ok_or_else(|| "Windows capture is not running".to_string())?;
+        let encoder = self
+            .win_encoder_thread
+            .as_ref()
+            .ok_or_else(|| "Windows encoder is not running".to_string())?;
+        let (width, height) = if orig_width == 0 || orig_height == 0 {
+            let (src_w, src_h) = capture.size();
+            encode_util::source_encode_size(src_w, src_h, self.win_ceiling.0, self.win_ceiling.1)
+        } else {
+            (orig_width, orig_height)
+        };
+        let active_codec = self.announced_meta.chosen_codec.max(1);
+        let eff_total_kbps = resolve_stream_bitrate_kbps(
+            auto_bitrate,
+            orig_width,
+            orig_height,
+            width,
+            height,
+            fps,
+            active_codec,
+            active_codec,
+            requested_total_kbps,
+            chroma_444,
+        );
+        let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
+        let (out_w, out_h, codec, label) = encoder.reconfigure(encoder_thread::ReconfigureParams {
+            width,
+            height,
+            fps,
+            bitrate_kbps: picture_kbps,
+            total_kbps: eff_total_kbps,
+            adaptive_bitrate: auto_bitrate,
+            detail,
+            chroma_444,
+            clippable_gop,
+        })?;
+        capture.set_fps(fps);
+        Ok((out_w, out_h, codec as u8, label, eff_total_kbps))
+    }
+
+    /// Windows-only: snapshot the parameters needed to open a replacement capture
+    /// off the AppState lock.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn windows_switch_context(
+        &self,
+    ) -> Result<(gpu_pipeline::GpuDevice, bool, u32, (u32, u32)), String> {
+        let gpu = self
+            .win_gpu
+            .clone()
+            .ok_or_else(|| "Windows GPU device is not available".to_string())?;
+        Ok((gpu, self.win_include_cursor, self.announced_meta.fps.max(1), self.win_ceiling))
+    }
+
+    /// Windows-only: atomically install a pre-started capture into the live
+    /// encoder thread, returning the old capture to stop off-lock.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn commit_windows_source_switch(
+        &mut self,
+        new_capture: WinCapture,
+        new_rx: std::sync::mpsc::Receiver<Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>>,
+    ) -> Result<(Option<WinCapture>, u32, u32, u8, String, u32), (WinCapture, String)> {
+        let Some(encoder) = self.win_encoder_thread.as_ref() else {
+            return Err((new_capture, "Windows encoder is not running".to_string()));
+        };
+        let meta = &self.announced_meta;
+        let (req_w, req_h) = meta.requested_size;
+        let (target_w, target_h) = if req_w == 0 || req_h == 0 {
+            let (src_w, src_h) = new_capture.size();
+            encode_util::source_encode_size(src_w, src_h, self.win_ceiling.0, self.win_ceiling.1)
+        } else {
+            (req_w, req_h)
+        };
+        let need_reopen = target_w != meta.width || target_h != meta.height;
+        let active_codec = meta.chosen_codec.max(1);
+        let eff_total_kbps = if need_reopen {
+            resolve_stream_bitrate_kbps(
+                meta.auto_bitrate,
+                req_w,
+                req_h,
+                target_w,
+                target_h,
+                meta.fps.max(1),
+                active_codec,
+                active_codec,
+                meta.video_bitrate_kbps,
+                meta.chroma_444,
+            )
+        } else {
+            meta.video_bitrate_kbps
+        };
+        let reconfig = need_reopen.then(|| encoder_thread::ReconfigureParams {
+            width: target_w,
+            height: target_h,
+            fps: meta.fps.max(1),
+            bitrate_kbps: video_pipeline::PictureKbps::of_total(eff_total_kbps),
+            total_kbps: eff_total_kbps,
+            adaptive_bitrate: meta.auto_bitrate,
+            detail: meta.detail,
+            chroma_444: meta.chroma_444,
+            clippable_gop: meta.clippable_gop,
+        });
+        match encoder.swap_source(new_rx, reconfig) {
+            Ok((out_w, out_h, codec, label)) => {
+                let old = self.win_capture.replace(new_capture);
+                Ok((old, out_w, out_h, codec as u8, label, eff_total_kbps))
+            }
+            Err(e) => Err((new_capture, e)),
+        }
     }
 
     /// Windows-only: stop the native pipeline. Joins both threads (the
@@ -1552,6 +1760,7 @@ impl VideoEngine {
         if let Some(flag) = self.win_force_keyframe.take() {
             clear_active_force_keyframe_if(&flag);
         }
+        self.win_gpu = None;
     }
 
     /// Windows-only: nudge the encoder thread to emit a keyframe on the
@@ -1651,6 +1860,7 @@ impl VideoEngine {
             picture_kbps.get()
         );
 
+        let source_size = (capture.width, capture.height);
         let thread = encoder_thread_linux::LinuxEncoderThread::start(
             encoder_thread_linux::LinuxEncoderThreadConfig {
                 choices,
@@ -1673,9 +1883,141 @@ impl VideoEngine {
         let kf_flag = thread.force_keyframe_handle();
         set_active_force_keyframe(kf_flag.clone());
         self.lin_force_keyframe = Some(kf_flag);
+        self.lin_ceiling = ceiling;
+        self.lin_source_size = source_size;
+        self.lin_include_cursor = include_cursor;
+        self.lin_couple_remote_desktop = couple_remote_desktop;
         self.lin_encoder_thread = Some(thread);
         self.lin_thumbnail_task = Some(thumb_task);
         Ok((width, height, started, eff_total_kbps))
+    }
+
+    /// Linux-only: reconfigure the live encoder and PipeWire/wlr FPS in-place
+    /// without closing the XDG ScreenCast portal session.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_linux(
+        &mut self,
+        orig_width: u32,
+        orig_height: u32,
+        fps: u32,
+        requested_total_kbps: u32,
+        auto_bitrate: bool,
+        detail: bool,
+        chroma_444: bool,
+        clippable_gop: bool,
+    ) -> Result<(u32, u32, u8, String, u32), String> {
+        let thread = self
+            .lin_encoder_thread
+            .as_ref()
+            .ok_or_else(|| "Linux encoder is not running".to_string())?;
+        let (width, height) = if orig_width == 0 || orig_height == 0 {
+            let (src_w, src_h) = self.lin_source_size;
+            encode_util::source_encode_size(src_w, src_h, self.lin_ceiling.0, self.lin_ceiling.1)
+        } else {
+            (orig_width, orig_height)
+        };
+        let active_codec = self.announced_meta.chosen_codec.max(1);
+        let eff_total_kbps = resolve_stream_bitrate_kbps(
+            auto_bitrate,
+            orig_width,
+            orig_height,
+            width,
+            height,
+            fps,
+            active_codec,
+            active_codec,
+            requested_total_kbps,
+            chroma_444,
+        );
+        let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
+        let (out_w, out_h, codec, label) =
+            thread.reconfigure(encoder_thread_linux::LinuxReconfigureParams {
+                width,
+                height,
+                fps,
+                bitrate_kbps: picture_kbps,
+                total_kbps: eff_total_kbps,
+                adaptive_bitrate: auto_bitrate,
+                detail,
+                chroma_444,
+                clippable_gop,
+            })?;
+        thread.set_capture_fps(fps);
+        Ok((out_w, out_h, codec as u8, label, eff_total_kbps))
+    }
+
+    /// Linux-only: snapshot capture config needed to open a new portal/wlr
+    /// capture off the AppState lock.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_switch_config(&self) -> capture::CaptureConfig {
+        let (target_width, target_height) = self.announced_meta.requested_size;
+        capture::CaptureConfig {
+            target_fps: self.announced_meta.fps.max(1),
+            target_width,
+            target_height,
+            include_cursor: self.lin_include_cursor,
+            couple_remote_desktop: self.lin_couple_remote_desktop,
+        }
+    }
+
+    /// Linux-only: install a pre-started capture into the live encoder thread.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn commit_linux_source_switch(
+        &mut self,
+        new_capture: capture::CaptureOutput,
+    ) -> Result<(u32, u32, u8, String, u32), String> {
+        let Some(thread) = self.lin_encoder_thread.as_ref() else {
+            if let Some(s) = new_capture.stopper {
+                s.stop();
+            }
+            return Err("Linux encoder is not running".to_string());
+        };
+        let new_src_size = (new_capture.width, new_capture.height);
+        let meta = &self.announced_meta;
+        let (req_w, req_h) = meta.requested_size;
+        let (target_w, target_h) = if req_w == 0 || req_h == 0 {
+            encode_util::source_encode_size(
+                new_src_size.0,
+                new_src_size.1,
+                self.lin_ceiling.0,
+                self.lin_ceiling.1,
+            )
+        } else {
+            (req_w, req_h)
+        };
+        let need_reopen = target_w != meta.width || target_h != meta.height;
+        let active_codec = meta.chosen_codec.max(1);
+        let eff_total_kbps = if need_reopen {
+            resolve_stream_bitrate_kbps(
+                meta.auto_bitrate,
+                req_w,
+                req_h,
+                target_w,
+                target_h,
+                meta.fps.max(1),
+                active_codec,
+                active_codec,
+                meta.video_bitrate_kbps,
+                meta.chroma_444,
+            )
+        } else {
+            meta.video_bitrate_kbps
+        };
+        let reconfig = need_reopen.then(|| encoder_thread_linux::LinuxReconfigureParams {
+            width: target_w,
+            height: target_h,
+            fps: meta.fps.max(1),
+            bitrate_kbps: video_pipeline::PictureKbps::of_total(eff_total_kbps),
+            total_kbps: eff_total_kbps,
+            adaptive_bitrate: meta.auto_bitrate,
+            detail: meta.detail,
+            chroma_444: meta.chroma_444,
+            clippable_gop: meta.clippable_gop,
+        });
+        let (out_w, out_h, codec, label) = thread.swap_source(new_capture, reconfig)?;
+        self.lin_source_size = new_src_size;
+        Ok((out_w, out_h, codec as u8, label, eff_total_kbps))
     }
 
     /// Linux-only: tear down the native pipeline. The encode thread's

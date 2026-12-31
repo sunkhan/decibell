@@ -283,13 +283,15 @@ public:
                             int64_t streamer_uid,
                             int32_t codec,
                             uint32_t width,
-                            uint32_t height) {
+                            uint32_t height,
+                            const std::string* source_app = nullptr) {
         std::lock_guard<std::mutex> lock(state_mu_);
         auto it = streams_.find(StreamKey{channel_id, streamer_uid});
         if (it == streams_.end()) return;
         it->second.codec = codec;
         if (width > 0) it->second.width = width;
         if (height > 0) it->second.height = height;
+        if (source_app != nullptr) it->second.source_app = *source_app;
     }
 
     void unregister_stream(const std::string& channel_id, int64_t streamer_uid) {

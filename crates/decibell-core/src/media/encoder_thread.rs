@@ -68,9 +68,34 @@ const READBACK_POLL: Duration = Duration::from_millis(4);
 /// (app quit runs this under the AppState lock).
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub struct ReconfigureParams {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: PictureKbps,
+    pub total_kbps: u32,
+    pub adaptive_bitrate: bool,
+    pub detail: bool,
+    pub chroma_444: bool,
+    pub clippable_gop: bool,
+}
+
+pub enum EncoderCmd {
+    Reconfigure {
+        params: ReconfigureParams,
+        reply: mpsc::SyncSender<Result<(u32, u32, CodecKind, String), String>>,
+    },
+    SwapSource {
+        new_rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
+        reconfigure: Option<ReconfigureParams>,
+        reply: mpsc::SyncSender<Result<(u32, u32, CodecKind, String), String>>,
+    },
+}
+
 pub struct EncoderThread {
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<EncoderCmd>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -78,6 +103,8 @@ pub struct EncoderThreadConfig {
     /// What the probe cache knows this encoder as, and its codec.
     pub candidate: Candidate,
     pub codec: CodecKind,
+    /// Human-readable encoder label ("NVENC (NVIDIA)", ...).
+    pub encoder_label: String,
     /// The software encoder may take over if this one fails before its
     /// first packet (it is in the start's plan after this one, and the
     /// stream's size is within its limits). The stream then becomes AV1.
@@ -170,6 +197,7 @@ impl EncoderThread {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = stop.clone();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EncoderCmd>();
         let thread = std::thread::Builder::new()
             .name("decibell-encoder".to_string())
             .spawn(move || {
@@ -179,7 +207,16 @@ impl EncoderThread {
                 // claiming to stream. Contained, logged, and surfaced
                 // to the renderer below.
                 let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_encode_loop(&mut encoder, &gpu, &mut thumb, rx, &cfg, &stop_t, &force_keyframe_t)
+                    run_encode_loop(
+                        &mut encoder,
+                        &gpu,
+                        &mut thumb,
+                        rx,
+                        cmd_rx,
+                        cfg,
+                        &stop_t,
+                        &force_keyframe_t,
+                    )
                 }));
                 let failure = match exit {
                     Ok(LoopExit::Stopped) => None,
@@ -213,12 +250,51 @@ impl EncoderThread {
         Ok(Self {
             stop,
             force_keyframe,
+            cmd_tx,
             thread: Some(thread),
         })
     }
 
     pub fn force_keyframe_handle(&self) -> Arc<AtomicBool> {
         self.force_keyframe.clone()
+    }
+
+    /// Reconfigure the live encoder in-place (resolution / FPS / bitrate / 4:4:4)
+    /// without stopping capture or the video sender.
+    pub fn reconfigure(
+        &self,
+        params: ReconfigureParams,
+    ) -> Result<(u32, u32, CodecKind, String), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EncoderCmd::Reconfigure {
+                params,
+                reply: reply_tx,
+            })
+            .map_err(|_| "encoder thread is no longer running".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for encoder reconfigure".to_string())?
+    }
+
+    /// Swap the capture frame channel feeding this encoder thread (optionally
+    /// reopening the encoder if resolved dimensions changed).
+    pub fn swap_source(
+        &self,
+        new_rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
+        reconfigure: Option<ReconfigureParams>,
+    ) -> Result<(u32, u32, CodecKind, String), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EncoderCmd::SwapSource {
+                new_rx,
+                reconfigure,
+                reply: reply_tx,
+            })
+            .map_err(|_| "encoder thread is no longer running".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "timed out waiting for source swap".to_string())?
     }
 
     /// Mark the thread as stopping without waiting for it. Call before
@@ -260,12 +336,14 @@ impl Drop for EncoderThread {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_encode_loop(
     encoder: &mut StreamEncoder,
     gpu: &GpuDevice,
     thumb: &mut ThumbnailGenerator,
-    rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
-    cfg: &EncoderThreadConfig,
+    mut rx: mpsc::Receiver<Arc<ID3D11Texture2D>>,
+    cmd_rx: mpsc::Receiver<EncoderCmd>,
+    mut cfg: EncoderThreadConfig,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
 ) -> LoopExit {
@@ -275,7 +353,12 @@ fn run_encode_loop(
     let wire_encoder_tag = Cell::new(super::video_packet::EncoderWireTag::from_backend(
         cfg.candidate.backend,
     ));
+    let active_w = Cell::new(cfg.width);
+    let active_h = Cell::new(cfg.height);
+    let active_fps = Cell::new(cfg.fps);
+    let own_uid = cfg.local_username.parse::<i64>().unwrap_or(0);
     let mut current = (cfg.candidate, cfg.codec);
+    let mut current_label = cfg.encoder_label.clone();
     let mut encoder_name = cfg.encoder_name.clone();
     let mut encoder_keyframe = encoder.force_keyframe_handle();
     // Until the encoder has produced a packet it is on trial.
@@ -307,15 +390,6 @@ fn run_encode_loop(
     let mut frames_dropped = 0u32;
     let mut consecutive_failures = 0u32;
     let mut last_drop_warn: Option<Instant> = None;
-    // Wall-clock anchor for pts. The encoder time_base is 1/fps, so
-    // each frame's pts = elapsed_us * fps / 1_000_000. This makes
-    // timestamps track real time instead of encoded-frame count —
-    // critical for the receiver's lag check (StreamVideoPlayer drops
-    // any non-keyframe more than 500ms behind wall-clock). A monotonic
-    // pts breaks that whenever capture stalls (NVENC buffer hiccup,
-    // GPU contention with a game, scheduling jitter) because pts
-    // falls behind real time and accumulates as lag until the next
-    // GOP keyframe re-syncs the receiver clock.
     let stream_start = Instant::now();
     let mut last_pts: i64 = -1;
 
@@ -327,6 +401,7 @@ fn run_encode_loop(
     // Reusable scratch buffer for injecting our codec-standard encoder tag
     // into keyframes (delta frames bypass it completely with zero copies).
     let mut tagged_key: Vec<u8> = Vec::new();
+    let local_username = cfg.local_username.clone();
     // Every encoded packet — from the per-frame drain and from the drain
     // send_bgra does when the encoder input is full — goes through here.
     let mut on_packet = |data: &[u8], is_key: bool, pkt_pts: i64| {
@@ -349,21 +424,18 @@ fn run_encode_loop(
         if let PacerSubmit::Shed { request_keyframe: true } = pacer.submit(codec_byte, is_key, payload) {
             force_keyframe.store(true, Ordering::Relaxed);
         }
-        super::clip::recorder().record_own_video(codec_byte, is_key, cfg.width, cfg.height, payload, None);
-        // Self-preview: ship same encoded bytes to renderer via per-
-        // stream Buffer TSFN keyed by local username. Convert
-        // packet pts (in time_base = 1/fps units) back to microseconds.
-        // Because we set pts from wall-clock above, this round-trips
-        // to ~ stream_start.elapsed().as_micros().
-        // Only when a player is subscribed to our own stream — checked
-        // before the copy so an unwatched self-preview copies nothing. The
-        // packet is FFmpeg's, so its bytes are copied, into a frame-pool
-        // buffer when the host enabled the pool (`data.to_vec()` otherwise).
-        // The player force_keyframe()s on subscribe to resume on an IDR.
-        if events::is_stream_frame_sink(&cfg.local_username) {
-            let timestamp_us = pkt_pts.saturating_mul(1_000_000) / cfg.fps.max(1) as i64;
+        super::clip::recorder().record_own_video(
+            codec_byte,
+            is_key,
+            active_w.get(),
+            active_h.get(),
+            payload,
+            None,
+        );
+        if events::is_stream_frame_sink(&local_username) {
+            let timestamp_us = pkt_pts.saturating_mul(1_000_000) / active_fps.get().max(1) as i64;
             events::send_stream_frame(events::StreamFrame {
-                key: cfg.local_username.clone(),
+                key: local_username.clone(),
                 codec: codec_byte,
                 keyframe: is_key,
                 timestamp: timestamp_us,
@@ -376,13 +448,148 @@ fn run_encode_loop(
         frames_sent.set(frames_sent.get() + 1);
     };
 
+    let apply_reconfigure = |params: ReconfigureParams,
+                             encoder: &mut StreamEncoder,
+                             encoder_keyframe: &mut Arc<AtomicBool>,
+                             encoder_name: &str,
+                             current: (Candidate, CodecKind),
+                             current_label: &str,
+                             cfg: &mut EncoderThreadConfig,
+                             bitrate_ctrl: &mut BitrateController,
+                             encoder_open_kbps: &mut u32,
+                             last_bitrate_reopen: &mut Option<Instant>,
+                             last_pts: &mut i64,
+                             active_w: &Cell<u32>,
+                             active_h: &Cell<u32>,
+                             active_fps: &Cell<u32>|
+     -> Result<(u32, u32, CodecKind, String), String> {
+        if current.0.backend == Backend::Software {
+            if let Some(why) = super::encoder_backend::software_refusal(
+                params.width,
+                params.height,
+                params.fps,
+                super::encoder_probe::logical_cpus(),
+            ) {
+                return Err(why);
+            }
+        }
+        let reopened = StreamEncoder::open(
+            gpu,
+            encoder_name,
+            params.width,
+            params.height,
+            params.fps,
+            params.bitrate_kbps.get(),
+            params.detail,
+            params.chroma_444,
+            params.clippable_gop,
+        )?;
+        *encoder = reopened;
+        *encoder_keyframe = encoder.force_keyframe_handle();
+        encoder_keyframe.store(true, Ordering::Relaxed);
+        cfg.width = params.width;
+        cfg.height = params.height;
+        cfg.fps = params.fps;
+        cfg.bitrate_kbps = params.bitrate_kbps;
+        cfg.adaptive_bitrate = params.adaptive_bitrate;
+        cfg.detail = params.detail;
+        cfg.chroma_444 = params.chroma_444;
+        cfg.clippable_gop = params.clippable_gop;
+        active_w.set(params.width);
+        active_h.set(params.height);
+        active_fps.set(params.fps);
+        cfg.video_sender.set_frame_rate(params.fps);
+        cfg.video_sender.set_total_bitrate(params.total_kbps);
+        *bitrate_ctrl = BitrateController::new(params.bitrate_kbps.get());
+        *encoder_open_kbps = params.bitrate_kbps.get();
+        *last_bitrate_reopen = None;
+        let elapsed_us = stream_start.elapsed().as_micros() as i64;
+        *last_pts = (elapsed_us.saturating_mul(params.fps as i64) / 1_000_000) - 1;
+        super::stream_counters::set_outgoing_bitrate(
+            *encoder_open_kbps,
+            bitrate_ctrl.configured_kbps(),
+            cfg.adaptive_bitrate,
+            false,
+        );
+        if own_uid > 0 {
+            super::clip::recorder().start_own_stream(own_uid, params.width, params.height);
+        }
+        log::info!(
+            "[encoder/{}] reconfigured in-place to {}x{}@{} ({} kbps, {})",
+            encoder_name,
+            params.width,
+            params.height,
+            params.fps,
+            params.total_kbps,
+            if params.adaptive_bitrate { "auto" } else { "manual" }
+        );
+        Ok((params.width, params.height, current.1, current_label.to_string()))
+    };
+
     loop {
         if stop.load(Ordering::Relaxed) {
             return LoopExit::Stopped;
         }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                EncoderCmd::Reconfigure { params, reply } => {
+                    let res = apply_reconfigure(
+                        params,
+                        encoder,
+                        &mut encoder_keyframe,
+                        &encoder_name,
+                        current,
+                        &current_label,
+                        &mut cfg,
+                        &mut bitrate_ctrl,
+                        &mut encoder_open_kbps,
+                        &mut last_bitrate_reopen,
+                        &mut last_pts,
+                        &active_w,
+                        &active_h,
+                        &active_fps,
+                    );
+                    let _ = reply.try_send(res);
+                }
+                EncoderCmd::SwapSource {
+                    new_rx,
+                    reconfigure,
+                    reply,
+                } => {
+                    let res = if let Some(params) = reconfigure {
+                        apply_reconfigure(
+                            params,
+                            encoder,
+                            &mut encoder_keyframe,
+                            &encoder_name,
+                            current,
+                            &current_label,
+                            &mut cfg,
+                            &mut bitrate_ctrl,
+                            &mut encoder_open_kbps,
+                            &mut last_bitrate_reopen,
+                            &mut last_pts,
+                            &active_w,
+                            &active_h,
+                            &active_fps,
+                        )
+                    } else {
+                        Ok((active_w.get(), active_h.get(), current.1, current_label.clone()))
+                    };
+                    if res.is_ok() {
+                        rx = new_rx;
+                        encoder_keyframe.store(true, Ordering::Relaxed);
+                        thumb_schedule.force_now();
+                        consecutive_failures = 0;
+                        log::info!("[encoder/{}] swapped capture source in-place", encoder_name);
+                    }
+                    let _ = reply.try_send(res);
+                }
+            }
+        }
         // Software: a picture is encoded once the GPU has finished reading
         // it back, so look again soon while one is in flight.
-        let wait = if encoder.pending_readbacks() > 0 { READBACK_POLL } else { Duration::from_millis(100) };
+        let wait = if encoder.pending_readbacks() > 0 { READBACK_POLL } else { Duration::from_millis(25) };
         let bgra = match rx.recv_timeout(wait) {
             Ok(t) => t,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -405,7 +612,7 @@ fn run_encode_loop(
         };
 
         let elapsed_us = stream_start.elapsed().as_micros() as i64;
-        let raw_pts = elapsed_us.saturating_mul(cfg.fps as i64) / 1_000_000;
+        let raw_pts = elapsed_us.saturating_mul(active_fps.get() as i64) / 1_000_000;
         let pts = raw_pts.max(last_pts + 1);
         last_pts = pts;
 
@@ -482,6 +689,7 @@ fn run_encode_loop(
                     *encoder = software;
                     encoder_keyframe = encoder.force_keyframe_handle();
                     encoder_name = SOFTWARE_ENCODER.to_string();
+                    current_label = "Software (SVT-AV1)".to_string();
                     current = (Candidate { backend: Backend::Software, adapter: None }, CodecKind::Av1);
                     wire_codec.set(CodecKind::Av1 as u8);
                     wire_encoder_tag.set(super::video_packet::EncoderWireTag::SoftwareSvtAv1);
