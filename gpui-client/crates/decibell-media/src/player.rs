@@ -420,6 +420,15 @@ impl Player {
             let inner = inner.clone();
             let (source, output) = (open.source, open.output);
             move || {
+                #[cfg(target_os = "macos")]
+                {
+                    unsafe extern "C" {
+                        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                    }
+                    unsafe {
+                        let _ = pthread_set_qos_class_self_np(0x21, 0); // QOS_CLASS_USER_INTERACTIVE
+                    }
+                }
                 let _ = inner.control.set(std::thread::current());
                 Control::run(inner, source, output, stream);
             }

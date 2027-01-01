@@ -51,6 +51,8 @@ pub mod stream_dump;
 pub mod jitter;
 pub mod media_socket;
 pub mod mic_state;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_qos;
 pub mod mic_test;
 pub mod ogg_opus;
 pub mod packet;

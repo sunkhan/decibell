@@ -992,7 +992,18 @@ impl HubInner {
         let hub = self.clone();
         let spawned = std::thread::Builder::new().name(name).spawn({
             let stream = stream.clone();
-            move || decoder_thread(hub, stream)
+            move || {
+                #[cfg(target_os = "macos")]
+                {
+                    unsafe extern "C" {
+                        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                    }
+                    unsafe {
+                        let _ = pthread_set_qos_class_self_np(0x19, 0); // QOS_CLASS_USER_INITIATED
+                    }
+                }
+                decoder_thread(hub, stream)
+            }
         });
         if let Err(error) = spawned {
             log::error!("video: starting a decoder thread: {error}");

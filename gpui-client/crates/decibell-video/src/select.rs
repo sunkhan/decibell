@@ -69,7 +69,7 @@ pub(crate) fn forced_by_environment() -> Option<Order> {
         match Order::parse(&names) {
             Some(order) => return Some(order),
             None => log::warn!(
-                "video: DECIBELL_VIDEO_DECODER={names:?} is not vulkan, nvdec, vaapi, d3d11va or software (or a list of them); ignored"
+                "video: DECIBELL_VIDEO_DECODER={names:?} is not vulkan, nvdec, vaapi, d3d11va, videotoolbox or software (or a list of them); ignored"
             ),
         }
     }

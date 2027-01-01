@@ -74,6 +74,8 @@ mod decode;
 mod hub;
 #[cfg(vk)]
 mod linux;
+#[cfg(metal)]
+mod macos;
 mod orient;
 mod packet;
 mod probe;
@@ -99,6 +101,12 @@ pub(crate) mod surface {
 pub(crate) mod surface {
     pub(crate) use gpui_windows::{
         D3d11Surface as Surface, D3d11SurfaceView as SurfaceView, SurfaceFit, SurfaceOrientation,
+    };
+}
+#[cfg(metal)]
+pub(crate) mod surface {
+    pub(crate) use gpui_apple::{
+        MetalSurface as Surface, MetalSurfaceView as SurfaceView, SurfaceFit, SurfaceOrientation,
     };
 }
 
@@ -131,6 +139,8 @@ mod platform {
         return Arc::new(crate::linux::LinuxBackend::new());
         #[cfg(d3d)]
         return Arc::new(crate::windows::WindowsBackend::new());
+        #[cfg(metal)]
+        return Arc::new(crate::macos::MacosBackend::new());
         #[cfg(not(gpu))]
         Arc::new(crate::cpu::CpuBackend::default())
     }
@@ -158,6 +168,10 @@ impl VideoDevice {
         if std::env::var("DECIBELL_VIDEO_FASTPATH").is_ok_and(|value| value == "0") {
             gpui_wgpu::set_frame_reuse(false);
         }
+        #[cfg(metal)]
+        if std::env::var("DECIBELL_VIDEO_FASTPATH").is_ok_and(|value| value == "0") {
+            gpui_apple::set_frame_reuse(false);
+        }
         #[cfg(vk)]
         return linux::install_device_hook();
         #[cfg(not(vk))]
@@ -166,7 +180,7 @@ impl VideoDevice {
 
     /// The renderer's GPU, once a window drew: its name, PCI vendor id and driver (with the
     /// driver's own version string). `None` before the first window and where the renderer isn't
-    /// wgpu's (Windows' Direct3D 11).
+    /// wgpu's or Metal's.
     pub fn adapter() -> Option<(String, u32, String)> {
         #[cfg(vk)]
         {
@@ -174,7 +188,12 @@ impl VideoDevice {
             let info = context.adapter.get_info();
             Some((info.name, info.vendor, format!("{} {}", info.driver, info.driver_info).trim().to_string()))
         }
-        #[cfg(not(vk))]
+        #[cfg(metal)]
+        {
+            let device = gpui_apple::shared_device()?;
+            Some((objc2_metal::MTLDevice::name(&*device).to_string(), 0x106B, "Metal".into()))
+        }
+        #[cfg(not(any(vk, metal)))]
         None
     }
 }

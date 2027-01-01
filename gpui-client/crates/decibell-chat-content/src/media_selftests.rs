@@ -430,9 +430,24 @@ impl Stage {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// The window's next frame, read back from the Metal renderer.
+    #[cfg(target_os = "macos")]
     pub async fn shot(&self) -> Result<Shot> {
-        bail!("reading a window's frame back is built for the wgpu renderer only")
+        let receiver = gpui_apple::capture_next_surface_frame(true);
+        self.cx.app().update(|cx| self.window.update(cx, |_, window, _| window.request_present()).context("the media test window is closed"))?;
+        let started = Instant::now();
+        loop {
+            if let Ok(frame) = receiver.try_recv() {
+                return Ok(Shot { width: frame.width, height: frame.height, rgba: frame.pixels, bgr: true });
+            }
+            ensure!(started.elapsed() < Duration::from_secs(5), "no captured frame");
+            self.cx.sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub async fn shot(&self) -> Result<Shot> {
+        bail!("reading a window's frame back is built for the wgpu and Metal renderers only")
     }
 
     pub fn close(self) {

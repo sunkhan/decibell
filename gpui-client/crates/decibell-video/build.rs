@@ -12,6 +12,7 @@ fn main() {
     // `cfg(d3d)`: the Direct3D 11 backend (Windows, likewise). `cfg(gpu)`: either.
     println!("cargo::rustc-check-cfg=cfg(vk)");
     println!("cargo::rustc-check-cfg=cfg(d3d)");
+    println!("cargo::rustc-check-cfg=cfg(metal)");
     println!("cargo::rustc-check-cfg=cfg(gpu)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let no_gpu = std::env::var_os("CARGO_FEATURE_NO_GPU").is_some();
@@ -23,7 +24,10 @@ fn main() {
     if target_os == "windows" && !no_gpu {
         println!("cargo::rustc-cfg=d3d");
     }
-    if (linux || target_os == "windows") && !no_gpu {
+    if target_os == "macos" && !no_gpu {
+        println!("cargo::rustc-cfg=metal");
+    }
+    if (linux || target_os == "windows" || target_os == "macos") && !no_gpu {
         println!("cargo::rustc-cfg=gpu");
     }
     #[cfg(target_os = "linux")]

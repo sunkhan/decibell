@@ -497,12 +497,12 @@ impl Backend for WindowsBackend {
                         target.reorder(),
                     )?))
                 }
-                DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => {
-                    Err(DecodeError::decoder(format!(
-                        "{} decode is not built for this platform",
-                        backend.label()
-                    )))
-                }
+                DecodeBackend::VulkanVideo
+                | DecodeBackend::Vaapi
+                | DecodeBackend::VideoToolbox => Err(DecodeError::decoder(format!(
+                    "{} decode is not built for this platform",
+                    backend.label()
+                ))),
             }
         })();
         opened.map_err(|error| classify(&device, error))
@@ -550,7 +550,7 @@ impl Backend for WindowsBackend {
                 }
                 .filter(listed)
             }
-            DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => {
+            DecodeBackend::VulkanVideo | DecodeBackend::Vaapi | DecodeBackend::VideoToolbox => {
                 CodecSupport::none(codec)
             }
         }

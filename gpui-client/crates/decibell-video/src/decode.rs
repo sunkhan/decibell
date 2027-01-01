@@ -531,7 +531,12 @@ impl FfDecoder {
                     depth,
                     transfer,
                 },
-                data: [(*frame).data[0], (*frame).data[1], (*frame).data[2]],
+                data: [
+                    (*frame).data[0],
+                    (*frame).data[1],
+                    (*frame).data[2],
+                    (*frame).data[3],
+                ],
                 linesize: [
                     (*frame).linesize[0],
                     (*frame).linesize[1],
@@ -598,7 +603,7 @@ pub(crate) struct FrameInfo {
     /// For a hardware frame: what its image holds.
     pub sw_format: c_int,
     pub color: ColorInfo,
-    pub data: [*mut u8; 3],
+    pub data: [*mut u8; 4],
     pub linesize: [c_int; 3],
 }
 
@@ -1131,7 +1136,7 @@ impl SoftwareDecoder {
         let cw = width.div_ceil(1usize << wide.shift_w);
         if width == 0
             || height == 0
-            || info.data.iter().any(|p| p.is_null())
+            || info.data.iter().take(3).any(|p| p.is_null())
             || info.linesize[0] <= 0
             || (info.linesize[0] as usize) < width * sample
             || info.linesize[1] <= 0
@@ -1303,7 +1308,12 @@ mod tests {
             format: format as c_int,
             sw_format: format as c_int,
             color: ColorInfo { matrix: Matrix::Bt709, full_range: false, chroma_centered: false, depth: 8, transfer: Transfer::Sdr },
-            data: [planes[0].as_mut_ptr(), planes[1].as_mut_ptr(), planes[2].as_mut_ptr()],
+            data: [
+                planes[0].as_mut_ptr(),
+                planes[1].as_mut_ptr(),
+                planes[2].as_mut_ptr(),
+                std::ptr::null_mut(),
+            ],
             linesize: strides.map(|stride| stride as c_int),
         }
     }

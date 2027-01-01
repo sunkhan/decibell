@@ -46,6 +46,14 @@ ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avco
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_windows.workspace = true
 
+# The Metal renderer whose device video is decoded on (VideoToolbox + MTLStorageModeShared).
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_apple.workspace = true
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }
+
 [target.'cfg(target_os = "linux")'.build-dependencies]
 cc = "1"
 pkg-config = "0.3"

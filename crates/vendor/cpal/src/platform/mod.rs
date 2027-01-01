@@ -610,6 +610,16 @@ mod platform_impl {
 
     impl_platform_host!(CoreAudio coreaudio "CoreAudio");
 
+    #[cfg(target_os = "macos")]
+    impl Device {
+        /// Returns the underlying CoreAudio `AudioDeviceID` for this device.
+        pub fn audio_device_id(&self) -> u32 {
+            match self.0 {
+                DeviceInner::CoreAudio(ref d) => d.audio_device_id(),
+            }
+        }
+    }
+
     /// The default host for the current compilation target platform.
     pub fn default_host() -> Host {
         CoreAudioHost::new()

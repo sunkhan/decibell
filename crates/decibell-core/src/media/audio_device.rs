@@ -1403,6 +1403,8 @@ pub struct OutputHandle {
     #[allow(dead_code)]
     pub(crate) stream: Box<dyn std::any::Any>,
     pub rate: u32,
+    #[cfg(target_os = "macos")]
+    pub(crate) audio_device_id: u32,
     pub ctl: Arc<OutputCtl>,
     /// Where interface sounds are sent while this stream is the voice
     /// output; None for the stream-audio-only output.
@@ -1460,8 +1462,18 @@ pub fn build_output_stream(
             return None;
         }
     };
+    #[cfg(target_os = "macos")]
+    let audio_device_id = output_device.audio_device_id();
     let stream = started(built, what, event_tx)?;
-    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: Some(cues), soundboard: Some(soundboard_bus) })
+    Some(OutputHandle {
+        stream: Box::new(stream),
+        rate,
+        #[cfg(target_os = "macos")]
+        audio_device_id,
+        ctl,
+        cues: Some(cues),
+        soundboard: Some(soundboard_bus),
+    })
 }
 
 /// Stream audio only (with stereo support), for when it is routed to a
@@ -1490,8 +1502,18 @@ pub fn build_stream_output_stream(
             return None;
         }
     };
+    #[cfg(target_os = "macos")]
+    let audio_device_id = output_device.audio_device_id();
     let stream = started(built, "stream output", event_tx)?;
-    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: None, soundboard: None })
+    Some(OutputHandle {
+        stream: Box::new(stream),
+        rate,
+        #[cfg(target_os = "macos")]
+        audio_device_id,
+        ctl,
+        cues: None,
+        soundboard: None,
+    })
 }
 
 fn cue_cb<T>(mix: &SharedMix<CueMix>) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo)

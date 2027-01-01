@@ -162,6 +162,11 @@ pub struct Device {
 }
 
 impl Device {
+    /// Returns the underlying CoreAudio `AudioDeviceID` for this device.
+    pub fn audio_device_id(&self) -> u32 {
+        self.audio_device_id
+    }
+
     fn name(&self) -> Result<String, DeviceNameError> {
         let property_address = AudioObjectPropertyAddress {
             mSelector: kAudioDevicePropertyDeviceNameCFString,

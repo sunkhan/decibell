@@ -1002,8 +1002,8 @@ impl Backend for LinuxBackend {
                     target,
                 )?))
             }
-            DecodeBackend::D3d11va => Err(DecodeError::decoder(
-                "D3D11VA decode is not built for this platform",
+            DecodeBackend::D3d11va | DecodeBackend::VideoToolbox => Err(DecodeError::decoder(
+                format!("{} decode is not built for this platform", backend.label()),
             )),
             DecodeBackend::Software => {
                 let uploader: Box<dyn crate::decode::Uploader> =
@@ -1069,7 +1069,7 @@ impl Backend for LinuxBackend {
                 device.has_extension(EXTERNAL_MEMORY_DMA_BUF)
                     && device.has_extension(IMAGE_DRM_FORMAT_MODIFIER),
             ),
-            DecodeBackend::D3d11va => CodecSupport::none(codec),
+            DecodeBackend::D3d11va | DecodeBackend::VideoToolbox => CodecSupport::none(codec),
             DecodeBackend::Software => software_support(codec),
         }
     }

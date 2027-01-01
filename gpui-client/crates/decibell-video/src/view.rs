@@ -115,7 +115,11 @@ impl Still {
         {
             crate::linux::still_from_rgba(width, height, rgba)
         }
-        #[cfg(not(vk))]
+        #[cfg(metal)]
+        {
+            crate::macos::still_from_rgba(width, height, rgba)
+        }
+        #[cfg(not(any(vk, metal)))]
         {
             let _ = (width, height, rgba);
             None

@@ -184,6 +184,15 @@ pub(crate) fn start(hub: &Arc<HubInner>, done: Callback) {
     let spawned = std::thread::Builder::new()
         .name("decibell-video-probe".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                }
+                unsafe {
+                    let _ = pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY (E-cores)
+                }
+            }
             let hub = thread_hub;
             let result = run(&hub, &key);
             let waiting = hub.probe.waiting.lock().take().unwrap_or_default();

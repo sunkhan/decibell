@@ -483,6 +483,8 @@ pub fn run_audio_pipeline(
     use crate::media::frame_crypto::{
         self, Kind, PACKET_TYPE_AUDIO_SEALED, PACKET_TYPE_WHISPER_AUDIO_SEALED,
     };
+    #[cfg(target_os = "macos")]
+    super::macos_qos::set_thread_qos_user_interactive();
     // Community channel (ring present): every voice frame is sealed under
     // the MLS epoch keys and plaintext audio from others is ignored. Until
     // the group's first epoch is ready nothing is sent at all — the sealer
@@ -630,6 +632,10 @@ pub fn run_audio_pipeline(
     };
     // Interface sounds play in this output's mix while it is live (cue.rs).
     main_output_changed(None, None, &output_stream);
+    #[cfg(target_os = "macos")]
+    let mut _audio_workgroup = output_stream
+        .as_ref()
+        .and_then(|out| super::macos_qos::AudioWorkgroupGuard::join_device(out.audio_device_id));
 
     // ── Build input (capture) stream ──────────────────────────────────────────
     let capture_pull_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -801,6 +807,8 @@ pub fn run_audio_pipeline(
     let voice_recv_handle = std::thread::Builder::new()
         .name("decibell-voice-recv".to_string())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            super::macos_qos::set_thread_qos_user_interactive();
             // Guarded like the audio and video threads: a panic here would
             // end incoming voice with nothing on screen.
             let panic_tx = recv_event_tx.clone();
@@ -1045,6 +1053,13 @@ pub fn run_audio_pipeline(
                         None => log::info!("[pipeline] Warning: no output device after hot-swap"),
                     }
                     main_output_changed(old_cues, old_sb, &output_stream);
+                    #[cfg(target_os = "macos")]
+                    {
+                        _audio_workgroup = None;
+                        _audio_workgroup = output_stream.as_ref().and_then(|out| {
+                            super::macos_qos::AudioWorkgroupGuard::join_device(out.audio_device_id)
+                        });
+                    }
                     output_device_changed(&mut main_pull_frames, &main_pull);
                     aec_render_rate = output_sample_rate;
                     chain.set_render_rate(aec_render_rate);
@@ -1108,6 +1123,13 @@ pub fn run_audio_pipeline(
                         }
                     }
                     main_output_changed(old_cues, old_sb, &output_stream);
+                    #[cfg(target_os = "macos")]
+                    {
+                        _audio_workgroup = None;
+                        _audio_workgroup = output_stream.as_ref().and_then(|out| {
+                            super::macos_qos::AudioWorkgroupGuard::join_device(out.audio_device_id)
+                        });
+                    }
                     output_device_changed(&mut main_pull_frames, &main_pull);
                     output_device_changed(&mut stream_pull_frames, &stream_pull);
                     aec_render_rate = output_sample_rate;

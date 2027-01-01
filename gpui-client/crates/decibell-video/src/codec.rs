@@ -108,16 +108,20 @@ pub enum DecodeBackend {
     /// Direct3D 11 Video Acceleration on the renderer's own device (Windows: every vendor's
     /// hardware decoder), one GPU copy into the renderer's textures.
     D3d11va,
+    /// Apple VideoToolbox hardware decode into zero-copy `IOSurface`-backed `CVPixelBuffer`s
+    /// composited directly in GPUI's Metal renderer via `CVMetalTextureCache`.
+    VideoToolbox,
     /// FFmpeg's software decoders / dav1d, one upload per picture.
     Software,
 }
 
 impl DecodeBackend {
-    pub const ALL: [DecodeBackend; 5] = [
+    pub const ALL: [DecodeBackend; 6] = [
         DecodeBackend::VulkanVideo,
         DecodeBackend::Nvdec,
         DecodeBackend::Vaapi,
         DecodeBackend::D3d11va,
+        DecodeBackend::VideoToolbox,
         DecodeBackend::Software,
     ];
 
@@ -129,13 +133,14 @@ impl DecodeBackend {
     }
 
     /// Whether this build has the decoder at all (Vulkan Video and VA-API are Linux's,
-    /// D3D11VA is Windows', and NVDEC is built on both Linux and Windows). One that is not
-    /// built fails to open with a reason like any other.
+    /// D3D11VA is Windows', VideoToolbox is macOS', and NVDEC is built on Linux and Windows).
+    /// One that is not built fails to open with a reason like any other.
     pub fn built_here(self) -> bool {
         match self {
             DecodeBackend::VulkanVideo | DecodeBackend::Vaapi => cfg!(vk),
             DecodeBackend::Nvdec => cfg!(vk) || cfg!(d3d),
             DecodeBackend::D3d11va => cfg!(d3d),
+            DecodeBackend::VideoToolbox => cfg!(metal),
             DecodeBackend::Software => true,
         }
     }
@@ -147,19 +152,21 @@ impl DecodeBackend {
             DecodeBackend::Nvdec => "nvdec",
             DecodeBackend::Vaapi => "vaapi",
             DecodeBackend::D3d11va => "d3d11va",
+            DecodeBackend::VideoToolbox => "videotoolbox",
             DecodeBackend::Software => "software",
         }
     }
 
     /// What the client shows for this decoder of `codec` (Settings → Codecs, the stats
-    /// overlay): "Vulkan Video", "NVDEC", "VA-API", "D3D11VA", "Software (dav1d)" /
-    /// "Software (FFmpeg)".
+    /// overlay): "Vulkan Video", "NVDEC", "VA-API", "D3D11VA", "VideoToolbox",
+    /// "Software (dav1d)" / "Software (FFmpeg)".
     pub fn display_name(self, codec: Codec) -> &'static str {
         match (self, codec) {
             (DecodeBackend::VulkanVideo, _) => "Vulkan Video",
             (DecodeBackend::Nvdec, _) => "NVDEC",
             (DecodeBackend::Vaapi, _) => "VA-API",
             (DecodeBackend::D3d11va, _) => "D3D11VA",
+            (DecodeBackend::VideoToolbox, _) => "VideoToolbox",
             (DecodeBackend::Software, Codec::Av1) => "Software (dav1d)",
             (DecodeBackend::Software, _) => "Software (FFmpeg)",
         }

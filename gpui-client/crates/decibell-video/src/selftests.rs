@@ -399,9 +399,12 @@ impl Stage {
     /// The window's next frame as the renderer draws it, read back from the GPU. `rebuild`:
     /// the scene is written to the GPU again for it; else the frame the renderer kept is
     /// reused if it can be.
-    #[cfg(vk)]
-    async fn capture(&self, rebuild: bool) -> Result<gpui_wgpu::CapturedFrame> {
+    #[cfg(any(vk, metal))]
+    async fn capture(&self, rebuild: bool) -> Result<Shot> {
+        #[cfg(vk)]
         let receiver = gpui_wgpu::capture_next_surface_frame(rebuild);
+        #[cfg(metal)]
+        let receiver = gpui_apple::capture_next_surface_frame(rebuild);
         self.cx.app().update(|cx| {
             self.window
                 .update(cx, |_, window, _| window.request_present())
@@ -533,7 +536,9 @@ const CODEC_FILES: [(Codec, &str); 3] = [
 /// What a window showed when a stream's last frame was up.
 #[cfg(vk)]
 type Shot = gpui_wgpu::CapturedFrame;
-#[cfg(not(vk))]
+#[cfg(metal)]
+type Shot = gpui_apple::CapturedFrame;
+#[cfg(not(any(vk, metal)))]
 type Shot = ();
 
 /// Plays `frames` frames of each of `codecs` with whatever the hub's order gives, expecting
@@ -574,7 +579,10 @@ async fn play_codecs(
             // and of a burst only the newest picture reaches the screen.
             let burst = match expect {
                 DecodeBackend::Nvdec | DecodeBackend::Vaapi => 40,
-                DecodeBackend::VulkanVideo | DecodeBackend::D3d11va | DecodeBackend::Software => 0,
+                DecodeBackend::VulkanVideo
+                | DecodeBackend::D3d11va
+                | DecodeBackend::VideoToolbox
+                | DecodeBackend::Software => 0,
             };
             ensure_all_presented(
                 cx,
@@ -585,9 +593,9 @@ async fn play_codecs(
                 frames / 50 + 1 + burst,
             )?;
             // The last frame stays up: what the window shows now is frame `frames - 1`.
-            #[cfg(vk)]
+            #[cfg(any(vk, metal))]
             return stage.capture(true).await;
-            #[cfg(not(vk))]
+            #[cfg(not(any(vk, metal)))]
             Ok(())
         }
         .await;
@@ -606,7 +614,7 @@ const SAME_PICTURE: f64 = 1.0;
 
 /// Checks that `shots` (a hardware decoder's) show what the software decoder shows for the same
 /// frames: the colours are right, not only the luma barcode.
-#[cfg(vk)]
+#[cfg(any(vk, metal))]
 async fn same_as_software(
     cx: &TestCx,
     hub: &VideoHub,
@@ -694,9 +702,9 @@ async fn hardware(cx: TestCx) -> Result<()> {
         }
         played = true;
         let shots = play_codecs(&cx, &codecs, backend, frames).await?;
-        #[cfg(vk)]
+        #[cfg(any(vk, metal))]
         same_as_software(&cx, &hub, backend, &shots, frames).await?;
-        #[cfg(not(vk))]
+        #[cfg(not(any(vk, metal)))]
         let _ = shots;
     }
     if !played {
@@ -754,9 +762,9 @@ async fn vendor_decoder(cx: TestCx, backend: DecodeBackend) -> Result<()> {
         let frames = 180;
         let shots = play_codecs(&cx, &codecs, backend, frames).await?;
         drop(forced);
-        #[cfg(vk)]
+        #[cfg(any(vk, metal))]
         same_as_software(&cx, &hub, backend, &shots, frames).await?;
-        #[cfg(not(vk))]
+        #[cfg(not(any(vk, metal)))]
         let _ = shots;
         Ok(())
     }
@@ -1298,14 +1306,18 @@ fn allocation_count() -> Option<u64> {
     None
 }
 
-#[cfg(not(vk))]
+#[cfg(not(any(vk, metal)))]
 async fn fast_path(cx: TestCx) -> Result<()> {
     cx.log("SKIPPED: the renderer of this platform draws no video surfaces yet");
     Ok(())
 }
 
-#[cfg(vk)]
+#[cfg(any(vk, metal))]
 async fn fast_path(cx: TestCx) -> Result<()> {
+    #[cfg(vk)]
+    let frame_stats = gpui_wgpu::frame_stats;
+    #[cfg(metal)]
+    let frame_stats = gpui_apple::frame_stats;
     let Some(files) = streams(&cx, &["1080p60_hevc.dbv"]) else {
         return Ok(());
     };
@@ -1364,7 +1376,7 @@ async fn fast_path(cx: TestCx) -> Result<()> {
 
         // Something else changes mid-stream (a resize: new layout, new scene, new size): the
         // next frame is built, and the one after reuses it again.
-        let frames_before = gpui_wgpu::frame_stats();
+        let frames_before = frame_stats();
         stage.cx.app().update(|cx| {
             stage
                 .window
@@ -1372,7 +1384,7 @@ async fn fast_path(cx: TestCx) -> Result<()> {
         })?;
         stage.cx.sleep(Duration::from_millis(400)).await;
         ensure!(
-            gpui_wgpu::frame_stats().built > frames_before.built,
+            frame_stats().built > frames_before.built,
             "a resized window was not drawn from its scene"
         );
         let built = stage.capture(true).await?;
@@ -1385,7 +1397,7 @@ async fn fast_path(cx: TestCx) -> Result<()> {
 
         // Then a stream plays: every picture is a present of the kept frame.
         let frames: u64 = 240;
-        let before = gpui_wgpu::frame_stats();
+        let before = frame_stats();
         let presented_before = stream.stats().presented;
         let allocations_before = allocation_count();
         let feeder = feed(&stage, 0, &files[0], Some(frames))?;
@@ -1397,7 +1409,7 @@ async fn fast_path(cx: TestCx) -> Result<()> {
         let allocations = allocation_count()
             .zip(allocations_before)
             .map(|(after, before)| after - before);
-        let after = gpui_wgpu::frame_stats();
+        let after = frame_stats();
         ensure!(feeder.finished(), "the feeder did not finish in time");
         let presented = stream.stats().presented - presented_before;
         let (built, reused) = (after.built - before.built, after.reused - before.reused);

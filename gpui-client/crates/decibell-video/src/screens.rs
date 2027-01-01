@@ -278,6 +278,18 @@ fn renderer_frames() -> String {
             mean_us(frames.reused_ns, frames.reused),
         )
     }
-    #[cfg(not(vk))]
+    #[cfg(metal)]
+    {
+        let frames = gpui_apple::frame_stats();
+        let mean_us = |ns: u64, count: u64| ns as f64 / 1000.0 / count.max(1) as f64;
+        format!(
+            " frames_built={} frames_reused={} built_us={:.0} reused_us={:.0}",
+            frames.built,
+            frames.reused,
+            mean_us(frames.built_ns, frames.built),
+            mean_us(frames.reused_ns, frames.reused),
+        )
+    }
+    #[cfg(not(any(vk, metal)))]
     String::new()
 }
