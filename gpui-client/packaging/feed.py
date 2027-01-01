@@ -18,6 +18,7 @@ import sys
 ARTIFACTS = {
     "linux-x86_64-appimage": "Decibell-{v}-x86_64.AppImage",
     "windows-x86_64-nsis": "Decibell-{v}-x64-setup.exe",
+    "macos-arm64-app": "Decibell-{v}-macos-arm64.zip",
 }
 
 

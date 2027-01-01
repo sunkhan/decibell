@@ -8,6 +8,8 @@ a statically linked FFmpeg; and the bundled assets (fonts, Twemoji, emoji data, 
 
     python3 -I packaging/licenses.py --target x86_64-unknown-linux-gnu --c-licenses vendor/ffmpeg \\
         --out THIRD_PARTY_LICENSES.md          # from gpui-client/
+    python3 -I packaging/licenses.py --target aarch64-apple-darwin --c-licenses vendor/ffmpeg \\
+        --out THIRD_PARTY_LICENSES.md          # macOS (Apple Silicon)
     python3 -I packaging/licenses.py --target x86_64-pc-windows-msvc \\
         --vcpkg "$VCPKG_ROOT/installed/x64-windows" --out THIRD_PARTY_LICENSES.md
 
@@ -107,8 +109,8 @@ LGPL_TERMS = """\
 ### What the LGPL asks of this binary, and how this package answers it
 
 FFmpeg is licensed under the GNU Lesser General Public License, version 2.1 or later (the text is
-below). The Linux `decibell` executable links it **statically**; the Windows package ships it as
-**DLLs** beside `decibell.exe`. The build is configured LGPL-only: no `--enable-gpl`,
+below). The Linux and macOS `decibell` executables link it **statically**; the Windows package ships
+it as **DLLs** beside `decibell.exe`. The build is configured LGPL-only: no `--enable-gpl`,
 `--enable-nonfree` or `--enable-version3` (`gpui-client/tools/build-ffmpeg.sh` refuses them and checks
 FFmpeg's `config.h`; the Windows overlay ports in `gpui-client/tools/vcpkg-overlay` request no GPL
 feature).
@@ -117,8 +119,8 @@ For a work that uses the Library linked into one executable (LGPL-2.1 §6), the 
 
 1. give **prominent notice** with each copy that the Library is used in it and is covered by the LGPL,
    and supply a **copy of the licence** — this section and the text below, installed with the
-   package (`/usr/share/licenses/decibell-native/`, the AppImage's and tarball's `licenses/`, the
-   Windows install folder);
+   package (`/usr/share/licenses/decibell-native/`, the AppImage's and tarball's `licenses/`,
+   the macOS bundle's `Contents/Resources/THIRD_PARTY_LICENSES.md`, the Windows install folder);
 2. if the work displays copyright notices while it runs, include the Library's among them — the
    client shows none (About shows only its own name and version);
 3. **let the user modify the Library and relink** the work with the modified Library, by one of:
@@ -126,7 +128,7 @@ For a work that uses the Library linked into one executable (LGPL-2.1 §6), the 
    can be relinked; (b) a shared-library mechanism (the Windows package: the FFmpeg DLLs can be
    replaced in place); (c) a written offer, valid for three years, to give those materials;
    (d) offering equivalent access to copy them from the same place as the binary. **This package uses
-   (d) on Linux**: every release on the same GitHub release page carries
+   (d) on Linux and macOS**: every release on the same GitHub release page carries
    - the exact FFmpeg, dav1d and SVT-AV1 source archives the binary was built from
      (`ffmpeg-<version>.tar.xz`, `dav1d-<version>.tar.bz2`, `SVT-AV1-<version>.tar.gz`, checked against the
      SHA-256 values pinned in `tools/build-ffmpeg.sh`), and the script with the exact configure line;
@@ -154,7 +156,7 @@ def header_comment(path: pathlib.Path) -> str:
     return "\n".join(line.strip().lstrip("*").rstrip() for line in match.group(1).splitlines()).strip()
 
 
-def c_section_linux(prefix: pathlib.Path) -> list:
+def read_ffmpeg_stamp(prefix: pathlib.Path) -> dict:
     stamp = {}
     stamp_file = prefix / ".decibell-ffmpeg-stamp"
     if stamp_file.is_file():
@@ -162,6 +164,11 @@ def c_section_linux(prefix: pathlib.Path) -> list:
             parts = line.split()
             if len(parts) == 3 and not line.startswith("--"):
                 stamp[parts[0]] = (parts[1], parts[2])
+    return stamp
+
+
+def c_section_linux(prefix: pathlib.Path) -> list:
+    stamp = read_ffmpeg_stamp(prefix)
     lic = prefix / "share/licenses"
     out = ["## C libraries linked statically (Linux)", ""]
 
@@ -192,6 +199,34 @@ def c_section_linux(prefix: pathlib.Path) -> list:
             "Linked dynamically from the system, never bundled: libc, libm, libgcc_s, libxkbcommon(-x11), libxcb, "
             "libva / libva-drm, libdrm, libopus, libpipewire-0.3, libasound; loaded at run time: the Vulkan loader, "
             "the GPU driver (NVIDIA's libnvidia-encode / libnvcuvid for NVENC / NVDEC), libwayland, libEGL.", ""]
+    return out
+
+
+def c_section_macos(prefix: pathlib.Path) -> list:
+    stamp = read_ffmpeg_stamp(prefix)
+    lic = prefix / "share/licenses"
+    out = ["## C libraries linked statically (macOS)", ""]
+
+    def version(name):
+        v = stamp.get(name)
+        return f"{v[0]} (source SHA-256 `{v[1]}`)" if v else "(see tools/build-ffmpeg.sh)"
+
+    out += [f"### FFmpeg {version('ffmpeg')} — LGPL-2.1-or-later", "",
+            "libavcodec, libavformat, libavfilter, libavutil, libswscale, libswresample: decode of streams "
+            "(VideoToolbox hwaccels; H.264 / HEVC software; dav1d AV1), the VideoToolbox / SVT-AV1 encoders, "
+            "attachment playback demuxers and audio / VP8 / VP9 decoders. https://ffmpeg.org", "", LGPL_TERMS, "",
+            "```text", read(lic / "ffmpeg/COPYING.LGPLv2.1"), "```", ""]
+    out += [f"### dav1d {version('dav1d')} — BSD-2-Clause", "", "The AV1 software decoder. https://code.videolan.org/videolan/dav1d", "",
+            "```text", read(lic / "dav1d/COPYING"), "```", ""]
+    out += [f"### SVT-AV1 {version('svt-av1')} — BSD-3-Clause-Clear, with the Alliance for Open Media Patent License 1.0", "",
+            "The software screen-share encoder fallback when a hardware encoder is unavailable. https://gitlab.com/AOMediaCodec/SVT-AV1", "",
+            "```text", read(lic / "SVT-AV1/LICENSE.md"), "```", "", "```text", read(lic / "SVT-AV1/PATENTS.md"), "```", ""]
+    out += ["### Not shipped", "",
+            "Linked dynamically from macOS system frameworks and `/usr/lib/`, never bundled: Apple system frameworks "
+            "(AppKit, AudioToolbox, AudioUnit, AVFoundation, Carbon, Cocoa, CoreAudio, CoreFoundation, CoreGraphics, "
+            "CoreMedia, CoreServices, CoreText, CoreVideo, Foundation, IOKit, Metal, QuartzCore, ScreenCaptureKit, "
+            "Security, SystemConfiguration, UserNotifications, VideoToolbox) and `/usr/lib/` system libraries "
+            "(libSystem, libobjc, libc++, libiconv, libz, libbz2).", ""]
     return out
 
 
@@ -235,7 +270,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
     parser.add_argument("--features", default="decibell-app/ship")
-    parser.add_argument("--c-licenses", type=pathlib.Path, help="the Linux FFmpeg prefix (vendor/ffmpeg)")
+    parser.add_argument("--c-licenses", type=pathlib.Path, help="the static FFmpeg prefix (vendor/ffmpeg; Linux and macOS)")
     parser.add_argument("--vcpkg", type=pathlib.Path, help="vcpkg's installed/<triplet> directory (Windows)")
     parser.add_argument("--version", default="")
     parser.add_argument("--out", type=pathlib.Path, required=True)
@@ -247,7 +282,10 @@ def main() -> int:
            f"Decibell {args.version} for `{args.target}`: what the `decibell` executable contains or ships with "
            "that others wrote, and under which terms. Generated by `gpui-client/packaging/licenses.py`; do not edit.", ""]
     if args.c_licenses:
-        out += c_section_linux(args.c_licenses)
+        if args.target.endswith("-apple-darwin"):
+            out += c_section_macos(args.c_licenses)
+        else:
+            out += c_section_linux(args.c_licenses)
     if args.vcpkg:
         out += c_section_windows(args.vcpkg)
     out += assets_section()

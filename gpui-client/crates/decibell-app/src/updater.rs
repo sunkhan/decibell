@@ -971,7 +971,10 @@ pub fn staged_to_apply(profile: &Path) -> Option<Staged> {
 pub fn trial_args() -> Vec<OsString> {
     std::env::args_os()
         .skip(1)
-        .filter(|a| a != "--apply-update" && !a.to_string_lossy().starts_with("--update-trial="))
+        .filter(|a| {
+            let s = a.to_string_lossy();
+            a != "--apply-update" && !s.starts_with("--update-trial=") && !s.starts_with("-psn_")
+        })
         .collect()
 }
 

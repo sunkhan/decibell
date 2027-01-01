@@ -1,10 +1,10 @@
 # Packaging the native client
 
 How the GPUI client becomes something that ships: the lean **ship build**, the **Linux packages**
-(tarball, AppImage, `.deb`, the AUR recipe), the **Windows installer**, the **release workflow**, the
-**updater** and **crash reports**. Each mirrors what the Electron client does
-(`electron-client/PACKAGING.md`, `electron/main/{update,sentry}.ts`) unless a section says otherwise.
-Measurements are in §9; what only the owner can decide or do is in §11.
+(tarball, AppImage, `.deb`, the AUR recipe), the **Windows installer**, the **macOS (Apple Silicon)
+bundle and `.dmg`** (§12), the **release workflow**, the **updater** and **crash reports**. Each mirrors
+what the Electron client does (`electron-client/PACKAGING.md`, `electron/main/{update,sentry}.ts`) unless
+a section says otherwise. Measurements are in §9; what only the owner can decide or do is in §11.
 
 ## 1. Build flavours
 
@@ -26,14 +26,15 @@ switch is gone from the binary). The ship build:
 - keeps the at-rest key in the OS keychain (`decibell_app::app::local_key_provider`: `FileKey` only in
   development or debug builds);
 - reads the baked resources beside the executable (`resources/install.json`, `sentry.json`,
-  `gifs.json`: §2), as Electron reads `process.resourcesPath`;
+  `gifs.json`: §2; inside `Contents/Resources/` in a macOS `.app` bundle: §12), as Electron reads
+  `process.resourcesPath`;
 - takes `--theme`, `--perf`, `--hotkey=`, `decibell://` links, `--version`, `-h` (and the updater's
   hidden `--update-trial=`, `--apply-update`, the installer's `--create-shortcut`); anything else is an
   unknown argument.
 
 Releases build it with `CARGO_PROFILE_RELEASE_STRIP=false`: the packaging step splits the symbols off
-into `decibell-<v>-linux-x86_64.debug` (kept as a workflow / release asset for symbolicating crash
-reports) and strips the shipped binary.
+into `decibell-<v>-linux-x86_64.debug` on Linux or `decibell-<v>-macos-arm64.dSYM.zip` on macOS (kept as
+workflow / release assets for symbolicating crash reports) and strips the shipped binary.
 
 **The one version** is `electron-client/package.json`'s (`decibell-release`'s `build.rs` reads it into
 `decibell_release::VERSION`; also `DEP_DECIBELL_RELEASE_VERSION` for the app's Windows resources). About,
@@ -134,24 +135,28 @@ from the 64 px icon; Wayland and desktops on X11 take the icon from the desktop 
 every Rust crate linked (from `cargo metadata`, normal dependencies only) with its own licence files
 (deduplicated: ~660 crates, ~1.1 MB of text on Linux), the C libraries (Linux: FFmpeg, dav1d, SVT-AV1 with
 its AOM patent licence, the NVIDIA and Vulkan headers compiled into FFmpeg, from the prefix's
-`share/licenses` and headers; Windows: every vcpkg port's `copyright`), the bundled assets (the fonts'
-OFL texts, Twemoji's CC-BY 4.0 attribution, emoji-mart's MIT, KaTeX, Lucide, highlight.js). It fails on a
-crate with no licence or a copyleft-only one (`self_cell` is `Apache-2.0 OR GPL-2.0`: used under Apache).
+`share/licenses` and headers; macOS: FFmpeg with VideoToolbox, dav1d, SVT-AV1 from `vendor/ffmpeg/share/licenses`
+with Apple system frameworks listed under "Not shipped"; Windows: every vcpkg port's `copyright`), the
+bundled assets (the fonts' OFL texts, Twemoji's CC-BY 4.0 attribution, emoji-mart's MIT, KaTeX, Lucide,
+highlight.js). It fails on a crate with no licence or a copyleft-only one (`self_cell` is
+`Apache-2.0 OR GPL-2.0`: used under Apache).
 
-**FFmpeg is LGPL-2.1-or-later and statically linked on Linux.** LGPL-2.1 §6 asks, for a work linked with
-the Library: (1) prominent notice that the Library is used and is LGPL, with a copy of the licence; (2) the
-Library's copyright notice among any the program displays (it displays none); (3) a way for the user to
-modify the Library and relink — (a) the Library's source and the work in relinkable form, (b) a shared
-library, (c) a written offer for three years, or (d) equivalent access from the same place as the binary;
-(4) no terms forbidding modification for own use or reverse engineering to debug it; (5) no further
-restrictions. How the packages answer: (1) the generated file's FFmpeg section, installed with every
-package; (3) Linux uses **(d)**: every release carries the exact `ffmpeg-<v>.tar.xz`, `dav1d-<v>.tar.bz2`
-and `SVT-AV1-<v>.tar.gz` the binary was built from (SHA-256-pinned by `tools/build-ffmpeg.sh`, attached by
-the workflow) and the script with the configure line, and the client's own source at the tag is in the same
-public repository: rebuild FFmpeg from a modified tree into `vendor/ffmpeg`, then the ship build (§1).
-Windows uses **(b)**: the FFmpeg DLLs sit beside `decibell.exe` and can be replaced. (4)–(5) are the
-project licence's to honour — the repository has no `LICENSE` file (§11). SVT-AV1 (BSD-3-Clause-Clear +
-AOM Patent License 1.0) and dav1d (BSD-2-Clause) need their notices reproduced: they are in the file.
+**FFmpeg is LGPL-2.1-or-later and statically linked on Linux and macOS.** LGPL-2.1 §6 asks, for a work
+linked with the Library: (1) prominent notice that the Library is used and is LGPL, with a copy of the
+licence; (2) the Library's copyright notice among any the program displays (it displays none); (3) a way
+for the user to modify the Library and relink — (a) the Library's source and the work in relinkable form,
+(b) a shared library, (c) a written offer for three years, or (d) equivalent access from the same place as
+the binary; (4) no terms forbidding modification for own use or reverse engineering to debug it; (5) no
+further restrictions. How the packages answer: (1) the generated file's FFmpeg section, installed with
+every package (`licenses/THIRD_PARTY_LICENSES.md` on Linux/Windows, `Contents/Resources/THIRD_PARTY_LICENSES.md`
+on macOS); (3) Linux and macOS use **(d)**: every release carries the exact `ffmpeg-<v>.tar.xz`,
+`dav1d-<v>.tar.bz2` and `SVT-AV1-<v>.tar.gz` the binary was built from (SHA-256-pinned by
+`tools/build-ffmpeg.sh`, attached by the workflow) and the script with the configure line, and the client's
+own source at the tag is in the same public repository: rebuild FFmpeg from a modified tree into
+`vendor/ffmpeg`, then the ship build (§1). Windows uses **(b)**: the FFmpeg DLLs sit beside `decibell.exe`
+and can be replaced. (4)–(5) are the project licence's to honour — the repository has no `LICENSE` file
+(§11). SVT-AV1 (BSD-3-Clause-Clear + AOM Patent License 1.0) and dav1d (BSD-2-Clause) need their notices
+reproduced: they are in the file.
 
 ## 5. The release workflow
 
@@ -161,11 +166,11 @@ AOM Patent License 1.0) and dav1d (BSD-2-Clause) need their notices reproduced: 
   must equal `electron-client/package.json`'s version at the tagged commit (the `version` job fails
   otherwise). Both clients share the version number; Electron `ev0.9.5` and native `native-v0.9.5` may be
   different commits.
-- **push to `gpui-client`** touching the packaging (`paths:` the workflow, `gpui-client/packaging/**`, the
-  release crate, the app's manifest / build script / Windows resources, `assets/linux/**`,
-  `aur/decibell-native-bin/**`), or a manual run: the **dry run** — the same build and packaging, artifacts
-  only. No release, no tag, no channel update, no secrets baked (the `publish` job's `if:` requires a tag
-  push; the bake steps require `PUBLISH`).
+- **push to `main`** touching the packaging (`paths:` the workflow, `gpui-client/VERSION`,
+  `gpui-client/packaging/**`, the release and installer crates, the app's manifest / build script /
+  Windows resources, `assets/app/**`, `assets/linux/**`, `aur/decibell-native-bin/**`), or a manual run:
+  the **dry run** — the same build and packaging, artifacts only. No release, no tag, no channel update,
+  no secrets baked (the `publish` job's `if:` requires a tag push; the bake steps require `PUBLISH`).
 
 Jobs: `version`; `linux` (Ubuntu 24.04: GPUI fetch + patches, the client's FFmpeg from
 `tools/build-ffmpeg.sh` (cached with its sources), the assets (`tools/fetch-assets.mjs`), `cargo test -p
@@ -174,10 +179,17 @@ tarball's and the `.deb`'s files, the kind and version in each package's `resour
 AppImage's from `--appimage-extract`), `desktop-file-validate`, the AppImage's `--version`, `install-size.sh`);
 `windows` (the same vcpkg pin, overlay and binary cache key as the Windows Native Check's gpui-client job,
 the ship build, `package.ps1`, `test-install.ps1`, `tools/perf/windows/install-size.ps1` on the staged
-tree); `publish` (tags only): the feed (`packaging/feed.py`), signed when the `UPDATE_SIGNING_KEY` secret
+tree); `macos` (`macos-15`, Apple Silicon `aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=12.3`,
+`RUSTFLAGS="-C target-cpu=apple-m1"`, GPUI fetch + patches, static LGPL FFmpeg from
+`tools/build-ffmpeg.sh`, `tools/fetch-assets.mjs`, `cargo test -p decibell-release`, ship build, optional
+Developer ID certificate import, `packaging/macos/package.sh` producing `.zip`, `.dmg`, and `.dSYM.zip`,
+and smoke checks unpacking the zip, verifying `Info.plist`, `install.json`, `Decibell.icns`,
+`THIRD_PARTY_LICENSES.md`, `--version`, `codesign --verify`, and mounting/verifying the `.dmg`: §12);
+`publish` (tags only): the feed (`packaging/feed.py`), signed when the `UPDATE_SIGNING_KEY` secret
 exists (and refused when `UPDATE_PUBLIC_KEY` is set without it), `gh release create native-v<VER>
 --latest=false`, the channel update, and the guard below. Artifacts: `gpui-linux` (tarball, AppImage,
-`.deb`, `.debug`, the C sources, `build-ffmpeg.sh`), `gpui-windows` (installer, `dlls.txt`).
+`.deb`, `.debug`, the C sources, `build-ffmpeg.sh`), `gpui-windows` (installer, `dlls.txt`), `gpui-macos`
+(`.dmg`, `.zip`, `.dSYM.zip`).
 
 ### Releases while both clients ship
 
@@ -338,8 +350,10 @@ the user panel's chip).
 
 **Modes** (`detectMode`): **disabled** in a development build or a ship binary outside a package
 (Electron: `!app.isPackaged`; About: "Updates are disabled in development builds."); **self-update** for
-the Windows installer's install and a Linux AppImage (`APPIMAGE` set by the AppImage runtime, its folder
-writable); **notify-only** for every other package — the tarball, the `.deb`, the AUR package — exactly as
+the Windows installer's install, a Linux AppImage (`APPIMAGE` set by the AppImage runtime, its folder
+writable), and a macOS `.app` bundle (`macos-app` in `Contents/Resources/install.json`, when its parent
+directory is writable and the app is not App Translocated: §12); **notify-only** for every other package
+— the tarball, the `.deb`, the AUR package, or a read-only / translocated macOS `.app` — exactly as
 Electron's `.deb` / `.pacman` / AUR installs: "<v> is available." and "Open release page". (Electron's AUR
 build reports notify-only, not disabled: `update.ts` returns `notify-only` for any packaged Linux install
 without `APPIMAGE`.)
@@ -925,33 +939,96 @@ isn't an `ev*` tag (it failed only on `native-*`); `dlls.py` prints each DLL's s
     overlay's FFmpeg build to the client's codec list is the larger lever, checked per vendor on Windows
     hardware.
 
-## 12. macOS
+## 12. macOS (Apple Silicon)
 
-The Electron release has a macOS job (`macos-15`, Apple silicon `.dmg`); this client has none. GPUI runs on
-macOS (`gpui_macos`, Metal), but this client's video, capture, desktop services and packaging have no macOS
-side. What a macOS build would need:
+Decibell ships natively on Apple Silicon (`aarch64-apple-darwin`, macOS ≥ 12.3, `-C target-cpu=apple-m1`).
+Intel (`x86_64`) and Universal binaries are not built.
 
-- **Video**: decode through VideoToolbox (FFmpeg's `videotoolbox` hwaccel or `VTDecompressionSession`)
-  into `CVPixelBuffer`s, drawn with GPUI's own macOS surface path (`Window::paint_surface` takes a
-  `CVPixelBuffer` at the pin: the Metal renderer composites it, no copy); `decibell-video`'s Vulkan Video /
-  NVDEC / VA-API paths and the wgpu external-surface patches (`0001`, `0005`–`0007`) don't apply. Software
-  decode (dav1d / FFmpeg) as the fallback, as elsewhere.
-- **Encode and capture** (the core): ScreenCaptureKit for the screen and its audio (Electron used
-  `getDisplayMedia`); VideoToolbox encoders (`h264_videotoolbox`, `hevc_videotoolbox`) added to the
-  encoder probe; the core's FFmpeg built for macOS (`tools/build-ffmpeg.sh` is Linux-only: a macOS variant
-  with `--enable-videotoolbox`, static and LGPL, arm64 and x86_64 or universal).
-- **Services** (`decibell-platform`): single instance (the Unix socket works as is), `decibell://` through
-  the `open-url` Apple Event (GPUI's `on_open_urls`) and `CFBundleURLTypes`, press hotkeys as Electron's
-  accelerators (`hotkeys.ts` macOS branch; the core has no macOS global-hotkey backend), attention (dock
-  bounce), dock progress, idle (`CGEventSourceSecondsSinceLastEventType`), sleep / lock (`NSWorkspace`
-  notifications), the keychain (GPUI's credentials API already uses the macOS Keychain), microphone and
-  screen-recording permission prompts (TCC).
-- **Packaging**: an `.app` bundle (`Info.plist`: identifier, `CFBundleURLTypes` for `decibell`,
-  `NSMicrophoneUsageDescription`, `LSMinimumSystemVersion`; the icon from `electron-client/resources/icon.icns`;
-  `resources/` inside `Contents/Resources`, which `install.rs` would look up there), a `.dmg`
-  (`hdiutil`), a `macos-15` job in this workflow.
-- **Updates**: replace the bundle (download a zip of the `.app`, verify, swap on restart with the same
-  trial / rollback), a `macos-arm64-app` feed entry.
-- **Signing and notarisation**: an Apple Developer ID (paid membership), `codesign` with the hardened
-  runtime and entitlements (audio input, the JIT is not needed), `notarytool submit --wait` and `stapler`.
-  Without them Gatekeeper refuses to open the app; Electron's `.dmg` is built unsigned today.
+### Bundle & packages (`packaging/macos/`)
+
+`packaging/macos/package.sh` builds from one ship binary (`cargo build --locked --release --target
+aarch64-apple-darwin -p decibell-app --no-default-features --features ship`):
+
+```sh
+packaging/macos/package.sh \
+  --binary target/aarch64-apple-darwin/release/decibell \
+  --out target/packages \
+  [--resources target/resources] \
+  [--kinds app,zip,dmg]
+```
+
+| Output | Default | Layout / purpose |
+|---|---|---|
+| `Decibell.app` | with `--kinds app` | Signed macOS application bundle |
+| `Decibell-<v>-macos-arm64.zip` | yes (`zip,dmg`) | `ditto -c -k --sequesterRsrc --keepParent` archive of `Decibell.app`; consumed by the `macos-arm64-app` self-updater |
+| `Decibell-<v>-macos-arm64.dmg` | yes (`zip,dmg`) | UDZO (`zlib-level=9`) disk image holding `Decibell.app` and an `/Applications` symlink for drag-and-drop install |
+| `decibell-<v>-macos-arm64.dSYM.zip` | when DWARF present | Detached symbols extracted via `dsymutil` before `strip` (not shipped inside the `.app`) |
+
+`Decibell.app` layout:
+
+- `Contents/Info.plist` (rendered from `packaging/macos/Info.plist.in` with `@VERSION@` from
+  `gpui-client/VERSION`, validated with `plutil -lint`): `CFBundleIdentifier = com.decibell.native`,
+  `LSMinimumSystemVersion = 12.3`, `CFBundleURLTypes` for `decibell://`, `NSMicrophoneUsageDescription`,
+  and `NSScreenCaptureUsageDescription`.
+- `Contents/PkgInfo` (`APPL????`).
+- `Contents/MacOS/decibell` (stripped ship executable).
+- `Contents/Resources/Decibell.icns` (copied from `assets/app/icon.icns`, falling back to `sips` +
+  `iconutil` from `assets/app/icon.png`).
+- `Contents/Resources/install.json` (`{"kind":"macos-app","version":"<v>"}`),
+  `Contents/Resources/THIRD_PARTY_LICENSES.md` (from `packaging/licenses.py --target aarch64-apple-darwin
+  --c-licenses vendor/ffmpeg`), and optional `Contents/Resources/gifs.json`.
+
+### Mach-O ship checks (`packaging/check-ship.sh`)
+
+Before packing, `check-ship.sh` verifies the development strings, `--version`, and Darwin Mach-O rules:
+
+- `lipo -archs` equals `arm64` (Apple Silicon only, rejecting `x86_64` or Universal slices);
+- `otool -l` contains `LC_UUID` and does **not** contain `LC_RPATH`;
+- `otool -L` references **only** `/System/Library/Frameworks/` or `/usr/lib/` (rejecting
+  `/opt/homebrew/`, `/usr/local/`, `/System/Library/PrivateFrameworks/`, `@rpath/`, and `@loader_path/`).
+
+### Self-updater (`macos-arm64-app`)
+
+`packaging/feed.py` publishes `"macos-arm64-app": "Decibell-{v}-macos-arm64.zip"`. When installed in a
+writable location such as `/Applications/Decibell.app` (and not running under App Translocation), the
+updater downloads and verifies the `.zip` (Ed25519 signature when `UPDATE_PUBLIC_KEY` is baked, plus
+SHA-512 and size), unpacks the new bundle on restart/next start, swaps `Decibell.app` keeping a backup,
+and runs the same 60 s `--update-trial` + rollback flow as Linux AppImage and Windows. If the bundle sits
+on a read-only volume (e.g. launched straight from a mounted `.dmg`) or is App Translocated, the updater
+falls back to notify-only.
+
+### CI job (`macos-15`)
+
+`.github/workflows/gpui-release.yml` runs a `macos` job on `macos-15` with
+`MACOSX_DEPLOYMENT_TARGET=12.3` and `RUSTFLAGS="-C target-cpu=apple-m1"`. It fetches and patches GPUI,
+builds the cached static LGPL FFmpeg prefix via `tools/build-ffmpeg.sh` (VideoToolbox hwaccels +
+`h264_videotoolbox`/`hevc_videotoolbox` + `dav1d` + `SVT-AV1`), fetches assets, runs
+`cargo test --locked -p decibell-release`, builds the ship binary, optionally imports a Developer ID
+certificate, runs `packaging/macos/package.sh`, smoke-checks both the `.zip` (`ditto`, `plutil -lint`,
+`install.json`, `Decibell.icns`, `THIRD_PARTY_LICENSES.md`, `--version`, `codesign --verify`, bundle
+size) and the `.dmg` (`hdiutil attach`, `/Applications` symlink, `codesign --verify`, `--version`,
+`hdiutil detach`), and uploads `gpui-macos` (`*.dmg`, `*.zip`).
+
+### Code signing, notarisation, and unsigned Gatekeeper installs
+
+Stripping a Mach-O binary invalidates the linker signature, and Apple Silicon macOS terminates Mach-O
+executables with invalid or missing signatures with `SIGKILL`. `package.sh` therefore always signs
+`Decibell.app` and checks `codesign --verify --deep --strict`:
+
+- **Signed + notarised** (when `APPLE_SIGNING_IDENTITY` is set; CI imports `APPLE_CERTIFICATE_P12` +
+  `APPLE_CERTIFICATE_PASSWORD` into a temporary keychain): signs `Decibell.app` with `--options runtime
+  --timestamp --entitlements packaging/macos/entitlements.plist` (`com.apple.security.device.audio-input`),
+  signs the `.dmg`, and when `APPLE_NOTARY_KEY_PATH` / `APPLE_NOTARY_KEY_ID` / `APPLE_NOTARY_ISSUER_ID`
+  (CI secrets `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) are set, runs
+  `xcrun notarytool submit ... --wait` and `xcrun stapler staple`.
+- **Unsigned / ad-hoc** (when those secrets are unset): `codesign --force --deep --sign -` signs the
+  bundle ad-hoc so it runs on Apple Silicon, but Gatekeeper flags quarantined downloads from the internet.
+  After dragging `Decibell.app` to `/Applications`, users clear quarantine once before first launch:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Decibell.app
+  ```
+
+  Alternatively, try opening `Decibell.app`, then allow it under **System Settings → Privacy & Security →
+  Open Anyway**. Always copy `Decibell.app` into `/Applications` before launching so macOS does not run
+  it under read-only App Translocation.

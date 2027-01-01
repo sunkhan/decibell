@@ -97,7 +97,7 @@ MESON_VERSION=1.6.1            # build tool only (dav1d); nothing of it reaches 
 if [ "$OS" = "Darwin" ]; then
   # Apple Silicon (aarch64-apple-darwin): VideoToolbox hardware decode/encode + ARM64 SIMD
   # dav1d / SVT-AV1 software fallbacks + full decibell-media codec matrix.
-  MACOS_MIN_VERSION="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+  MACOS_MIN_VERSION="${MACOSX_DEPLOYMENT_TARGET:-12.3}"
   MACOS_ARCH_FLAGS="-mcpu=apple-m1 -mmacosx-version-min=$MACOS_MIN_VERSION"
   CONFIGURE_FLAGS=(
     --pkg-config-flags=--static

@@ -5,8 +5,9 @@
 //!
 //! Modes (`detectMode` in `update.ts`):
 //! - **disabled**: not a packaged ship build (Electron: `!app.isPackaged`).
-//! - **self-update**: the Windows installer's install, or a Linux AppImage (`APPIMAGE` set, as the
-//!   AppImage runtime does) whose directory is writable.
+//! - **self-update**: the Windows installer's install, a Linux AppImage (`APPIMAGE` set, as the
+//!   AppImage runtime does) whose directory is writable, or a writable non-translocated macOS
+//!   `.app` bundle (`Kind::MacApp`).
 //! - **notify-only**: every other package (the tarball, the `.deb`, the AUR package: the package
 //!   manager owns the files): "<v> is available." and "Open release page".
 //!
@@ -278,23 +279,37 @@ pub enum Status {
 
 /// `detectMode()`.
 pub fn mode() -> Mode {
-    mode_for(install::packaged(), install::current().kind, std::env::var_os("APPIMAGE").map(PathBuf::from).as_deref())
+    let install = install::current();
+    mode_for(
+        install::packaged(),
+        install.kind,
+        std::env::var_os("APPIMAGE").map(PathBuf::from).as_deref(),
+        install.bundle.as_deref(),
+    )
 }
 
-/// `detectMode` for an install: not packaged → disabled; the Windows installer's install and an
-/// AppImage whose folder we may write → self-update; every other package (tarball, `.deb`, AUR, an
-/// AppImage in a read-only folder, a stamp without its `APPIMAGE`) → notify-only.
-fn mode_for(packaged: bool, kind: Option<Kind>, appimage: Option<&std::path::Path>) -> Mode {
+/// `detectMode` for an install: not packaged → disabled; the Windows installer's install, an
+/// AppImage whose folder we may write, or a writable non-translocated macOS `.app` bundle →
+/// self-update; every other package (tarball, `.deb`, AUR, a read-only AppImage or DMG-mounted /
+/// App-Translocated `.app`, a stamp without its `APPIMAGE`) → notify-only.
+fn mode_for(
+    packaged: bool,
+    kind: Option<Kind>,
+    appimage: Option<&std::path::Path>,
+    bundle: Option<&std::path::Path>,
+) -> Mode {
     if !packaged {
         return Mode::Disabled;
     }
     match kind {
         Some(Kind::Nsis) if cfg!(windows) => Mode::SelfUpdate,
         Some(Kind::AppImage) if cfg!(target_os = "linux") && appimage.is_some_and(appimage_writable) => Mode::SelfUpdate,
+        Some(Kind::MacApp) if cfg!(target_os = "macos") && bundle.is_some_and(bundle_writable) => Mode::SelfUpdate,
         _ => Mode::NotifyOnly,
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn appimage_writable(path: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -307,6 +322,35 @@ fn appimage_writable(path: &std::path::Path) -> bool {
     #[cfg(not(unix))]
     {
         path.is_file()
+    }
+}
+
+/// A macOS `.app` bundle can update itself only when it is not running under Gatekeeper App
+/// Translocation (read-only randomized temp path) and both the bundle and its parent directory
+/// (e.g. `/Applications` or `~/Applications`) are writable for atomic rename swap.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bundle_writable(bundle: &std::path::Path) -> bool {
+    if !bundle.is_absolute() || !bundle.is_dir() {
+        return false;
+    }
+    if bundle.to_string_lossy().contains("/AppTranslocation/") {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Some(parent) = bundle.parent() else { return false };
+        let Ok(parent_c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else { return false };
+        let Ok(bundle_c) = std::ffi::CString::new(bundle.as_os_str().as_bytes()) else { return false };
+        // SAFETY: NUL-terminated paths; `access` has no other preconditions.
+        unsafe {
+            libc::access(parent_c.as_ptr(), libc::W_OK) == 0
+                && libc::access(bundle_c.as_ptr(), libc::W_OK) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -893,17 +937,49 @@ mod tests {
         std::fs::set_permissions(read_only.parent().unwrap(), std::fs::Permissions::from_mode(0o555)).unwrap();
         // SAFETY: geteuid has no preconditions.
         let root = unsafe { libc::geteuid() } == 0;
-        assert_eq!(mode_for(false, Some(Kind::AppImage), Some(&writable)), Mode::Disabled);
-        for kind in [Kind::Deb, Kind::Aur, Kind::Tarball, Kind::Nsis] {
-            assert_eq!(mode_for(true, Some(kind), None), Mode::NotifyOnly, "{kind:?}");
+        assert_eq!(mode_for(false, Some(Kind::AppImage), Some(&writable), None), Mode::Disabled);
+        for kind in [Kind::Deb, Kind::Aur, Kind::Tarball, Kind::Nsis, Kind::MacApp] {
+            assert_eq!(mode_for(true, Some(kind), None, None), Mode::NotifyOnly, "{kind:?}");
         }
-        assert_eq!(mode_for(true, None, None), Mode::NotifyOnly);
-        assert_eq!(mode_for(true, Some(Kind::AppImage), Some(&writable)), Mode::SelfUpdate);
-        assert_eq!(mode_for(true, Some(Kind::AppImage), None), Mode::NotifyOnly, "no APPIMAGE");
+        assert_eq!(mode_for(true, None, None, None), Mode::NotifyOnly);
+        assert_eq!(mode_for(true, Some(Kind::AppImage), Some(&writable), None), Mode::SelfUpdate);
+        assert_eq!(mode_for(true, Some(Kind::AppImage), None, None), Mode::NotifyOnly, "no APPIMAGE");
         if !root {
-            assert_eq!(mode_for(true, Some(Kind::AppImage), Some(&read_only)), Mode::NotifyOnly, "a read-only folder");
+            assert_eq!(mode_for(true, Some(Kind::AppImage), Some(&read_only), None), Mode::NotifyOnly, "a read-only folder");
         }
         std::fs::set_permissions(read_only.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mode_rules_on_macos() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let rw_app = dir.path().join("rw/Decibell.app");
+        let ro_app = dir.path().join("ro/Decibell.app");
+        let translocated_app = dir.path().join("AppTranslocation/XYZ/d/Decibell.app");
+        for app in [&rw_app, &ro_app, &translocated_app] {
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        }
+        std::fs::set_permissions(ro_app.parent().unwrap(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = unsafe { libc::geteuid() } == 0;
+
+        assert_eq!(mode_for(false, Some(Kind::MacApp), None, Some(&rw_app)), Mode::Disabled);
+        assert_eq!(mode_for(true, Some(Kind::MacApp), None, Some(&rw_app)), Mode::SelfUpdate);
+        assert_eq!(mode_for(true, Some(Kind::MacApp), None, None), Mode::NotifyOnly, "no bundle");
+        assert_eq!(
+            mode_for(true, Some(Kind::MacApp), None, Some(&translocated_app)),
+            Mode::NotifyOnly,
+            "App Translocation must fall back to notify-only"
+        );
+        if !root {
+            assert_eq!(
+                mode_for(true, Some(Kind::MacApp), None, Some(&ro_app)),
+                Mode::NotifyOnly,
+                "read-only parent (e.g. mounted DMG)"
+            );
+        }
+        std::fs::set_permissions(ro_app.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     use crate::feed::tests::{key, sign};
     use crate::http::tests::{loopback, serve};

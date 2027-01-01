@@ -24,6 +24,9 @@ pub enum Kind {
     Aur,
     /// The Windows installer (NSIS, per user): updates itself by running the next installer.
     Nsis,
+    /// The macOS Apple Silicon `.app` bundle (`Decibell.app`): updates itself by swapping the
+    /// bundle atomically on restart with a trial start and rollback.
+    MacApp,
 }
 
 impl Kind {
@@ -34,6 +37,7 @@ impl Kind {
             "deb" => Kind::Deb,
             "aur" => Kind::Aur,
             "nsis" => Kind::Nsis,
+            "macos-app" => Kind::MacApp,
             _ => return None,
         })
     }
@@ -45,6 +49,7 @@ impl Kind {
             Kind::Deb => "deb",
             Kind::Aur => "aur",
             Kind::Nsis => "nsis",
+            Kind::MacApp => "macos-app",
         }
     }
 }
@@ -53,8 +58,10 @@ impl Kind {
 pub struct Install {
     /// The directory the running executable is in (symlinks resolved).
     pub dir: PathBuf,
-    /// `<dir>/resources`.
+    /// `<dir>/resources`, or `<bundle>.app/Contents/Resources` inside a macOS `.app` bundle.
     pub resources: PathBuf,
+    /// The enclosing `.app` bundle root when running from `<Name>.app/Contents/MacOS`.
+    pub bundle: Option<PathBuf>,
     /// The stamp's kind; `None` outside a package.
     pub kind: Option<Kind>,
 }
@@ -101,9 +108,29 @@ fn strip_windows_verbatim_str(s: &str) -> String {
     s.to_string()
 }
 
+/// If `exe_dir` is `…/<Name>.app/Contents/MacOS`, returns `Some(…/<Name>.app)`.
+pub fn macos_app_bundle_root(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents = exe_dir.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.extension()?.to_str()? != "app" {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
 /// The install whose executable lives in `dir`.
 pub fn read(dir: &Path) -> Install {
-    let resources = dir.join("resources");
+    let bundle = macos_app_bundle_root(dir);
+    let resources = match &bundle {
+        Some(bundle) => bundle.join("Contents").join("Resources"),
+        None => dir.join("resources"),
+    };
     let kind = std::fs::read(resources.join("install.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Stamp>(strip_bom(&bytes)).ok())
@@ -120,7 +147,7 @@ pub fn read(dir: &Path) -> Install {
         Ok(value) => Kind::parse(&value),
         Err(_) => kind,
     };
-    Install { dir: dir.to_path_buf(), resources, kind }
+    Install { dir: dir.to_path_buf(), resources, bundle, kind }
 }
 
 /// Electron's `app.isPackaged`: a shipped build running from a package. Development builds are
@@ -166,6 +193,28 @@ mod tests {
         assert_eq!(read(dir.path()).kind, None, "another release's stamp");
         std::fs::write(&stamp, r#"{"kind":"zip"}"#).unwrap();
         assert_eq!(read(dir.path()).kind, None);
+    }
+
+    #[test]
+    fn reads_macos_app_bundle_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Decibell.app");
+        let macos_dir = app.join("Contents/MacOS");
+        let resources_dir = app.join("Contents/Resources");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&resources_dir).unwrap();
+        std::fs::write(
+            resources_dir.join("install.json"),
+            format!(r#"{{"kind":"macos-app","version":"{}"}}"#, crate::VERSION),
+        )
+        .unwrap();
+
+        let install = read(&macos_dir);
+        assert_eq!(install.bundle.as_deref(), Some(app.as_path()));
+        assert_eq!(install.resources, resources_dir);
+        assert_eq!(install.kind, Some(Kind::MacApp));
+        assert_eq!(Kind::MacApp.as_str(), "macos-app");
+        assert_eq!(macos_app_bundle_root(dir.path()), None);
     }
 
     #[test]

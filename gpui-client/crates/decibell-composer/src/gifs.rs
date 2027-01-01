@@ -25,19 +25,37 @@ pub trait GifSource: 'static {
 
 /// The places a `gifs.json` is looked for, in order.
 pub fn key_file_candidates() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    candidates_for_exe_dir(dir)
+}
+
+fn candidates_for_exe_dir(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let exe = exe.canonicalize().unwrap_or(exe);
-        if let Some(dir) = exe.parent() {
-            out.push(dir.join("resources").join("gifs.json"));
-            // A dev checkout: target/<profile>/decibell → gpui-client → the repository.
-            for ancestor in dir.ancestors().skip(1).take(5) {
-                let candidate = ancestor.join("gpui-client").join("resources").join("gifs.json");
-                if candidate.parent().is_some_and(|p| p.is_dir()) {
-                    out.push(candidate);
-                    break;
-                }
-            }
+    // macOS `.app` bundle layout: `<Name>.app/Contents/MacOS/<bin>` -> `Contents/Resources/gifs.json`.
+    if dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents) = dir.parent()
+        && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        && contents
+            .parent()
+            .and_then(|b| b.extension())
+            .and_then(|e| e.to_str())
+            == Some("app")
+    {
+        out.push(contents.join("Resources").join("gifs.json"));
+    }
+    out.push(dir.join("resources").join("gifs.json"));
+    // A dev checkout: target/<profile>/decibell → gpui-client → the repository.
+    for ancestor in dir.ancestors().skip(1).take(5) {
+        let candidate = ancestor.join("gpui-client").join("resources").join("gifs.json");
+        if candidate.parent().is_some_and(|p| p.is_dir()) {
+            out.push(candidate);
+            break;
         }
     }
     out
@@ -163,5 +181,15 @@ mod tests {
     fn the_key_file_is_looked_for_beside_the_binary_first() {
         let candidates = key_file_candidates();
         assert!(candidates.first().is_some_and(|c| c.ends_with("resources/gifs.json")));
+    }
+
+    #[test]
+    fn macos_app_bundle_checks_contents_resources_first() {
+        let dir = std::path::Path::new("/Applications/Decibell.app/Contents/MacOS");
+        let candidates = candidates_for_exe_dir(dir);
+        assert_eq!(
+            candidates.first().map(|p| p.as_path()),
+            Some(std::path::Path::new("/Applications/Decibell.app/Contents/Resources/gifs.json"))
+        );
     }
 }

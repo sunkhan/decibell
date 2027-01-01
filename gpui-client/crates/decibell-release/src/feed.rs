@@ -12,7 +12,8 @@
 //!   "files": {
 //!     "linux-x86_64-appimage": { "url": "https://github.com/<repo>/releases/download/native-v0.9.5/…AppImage",
 //!                                "size": 123, "sha512": "<base64>" },
-//!     "windows-x86_64-nsis":   { … }
+//!     "windows-x86_64-nsis":   { … },
+//!     "macos-arm64-app":       { … }
 //!   }
 //! }
 //! ```
@@ -62,7 +63,13 @@ pub struct Artifact {
 
 /// The feed's entry for this machine's self-updating package.
 pub fn artifact_key() -> &'static str {
-    if cfg!(windows) { "windows-x86_64-nsis" } else { "linux-x86_64-appimage" }
+    if cfg!(windows) {
+        "windows-x86_64-nsis"
+    } else if cfg!(target_os = "macos") {
+        "macos-arm64-app"
+    } else {
+        "linux-x86_64-appimage"
+    }
 }
 
 /// The baked public key, if the build has one.

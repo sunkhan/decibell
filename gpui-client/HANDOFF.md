@@ -475,7 +475,7 @@ CONVENTIONS "Platform").
 | `index.ts` + `hotkeys.ts` `parseHotkeyArg`, `injectHotkey("cli")` | `decibell --hotkey=<action>[:down/:up]` acts in the running instance without focusing it; with nothing running it exits | `launch::parse_hotkey`, `apply` → `actions::hotkeys::inject_cli`; boot exits 0 with a message when nothing runs. Works on Windows too, where it isn't needed (press actions are `RegisterHotKey` in the core) | this work |
 | `index.ts` `setAsDefaultProtocolClient("decibell")` at every start | registers (and re-points) the URL handler | `assets/linux/decibell.desktop` (`MimeType=x-scheme-handler/decibell`), installed by the packages; the app never registers or re-points anything (Electron's re-pointing is a bug: §4) | done (`PACKAGING.md` §2, §3): Linux packages' desktop entry; Windows: the installer's `HKCU\Software\Classes\decibell` |
 | `index.ts` `isValidDeepLink`, `pendingDeepLinks`, `deep_link_received` | validated links buffered until the renderer listens; before sign-in kept as the pending invite | `launch::is_valid_deep_link`; `apply` → `actions::servers::open_invite_link` → `ServersStore::pending_invite` (kept until the main layout shows it) | this work; the join dialog: `decibell-servers` (its `join` overlay already reads `pending_invite`) |
-| `index.ts` `open-url` (macOS) | links on macOS | — | no macOS target |
+| `index.ts` `open-url` (macOS) | links on macOS | GPUI `on_open_urls` + `packaging/macos/Info.plist.in` `CFBundleURLTypes` (`decibell://`) → `decibell-platform` / `decibell-app` | done (§1d, `PACKAGING.md` §12) |
 | `index.ts` `LIBVA_DRIVER_NAME` / `NVD_BACKEND` for NVIDIA | Chromium's VA-API on NVIDIA | the video crate probes its decoders itself | video (done) |
 | `index.ts` Chromium switches (HEVC, VA-API, Ozone, ANGLE, sandboxes, logging) | Chromium's configuration | — | no Chromium |
 | `index.ts` `loadSentryBootConfig`, `sentry.ts` | crash reports, install id | `decibell_release::crash` (gates, install id, panic hook, native crash records, scrubbed envelopes) started by `decibell-app/src/crash.rs` | done (`PACKAGING.md` §7) |
@@ -500,7 +500,7 @@ CONVENTIONS "Platform").
 | `fs.ts`, `fileRegistry.ts`, `writeApproval.ts`, `noStore.ts` | the renderer's file access, sandboxed | — (native code reads and writes itself) | — |
 | `netFetch.ts`, `attachment*.ts`, `downloadPacer.ts`, `downloads.ts` | attachment fetch / crypto / downloads / caps | `decibell-attachments`, chat-content's Transfers | done |
 | `linkPreview.ts`, `publicNet.ts`, `gifs.ts` | link previews, GIF search | `decibell-unfurl`, composer | done |
-| `hotkeys.ts` macOS accelerators | press actions on macOS | — | no macOS target |
+| `hotkeys.ts` macOS accelerators | press & hold actions on macOS | `decibell-core` Carbon HIToolbox `RegisterEventHotKey` (bound keys only — never `CGEventTap`, zero Accessibility / Input Monitoring TCC) + focused fallback | done (§1d) |
 | `hotkeys.ts` `desktop`, `openMouseSettings`, `launchCommand` | the Keybinds tab's desktop help | `decibell-settings` (keybinds tab) | done |
 | `idle.ts` `getSystemIdleState` | auto-away readings | `decibell_platform::idle::source(model, cx)`, by the display server GPUI runs on: Wayland / GNOME the core's `system_idle`; **X11** (and XWayland when started with `WAYLAND_DISPLAY` empty) the X server's `IDLETIME` counter through two SYNC alarms on a connection of its own (`idle/x11.rs`: one thread blocked in `wait_for_event`, woken only when the threshold is reached and at the next input, existing only while auto-away is on; MIT-SCREEN-SAVER `QueryInfo` per reading on a server without SYNC `IDLETIME`; nothing selects input events); Windows `GetLastInputInfo` (exact idle time) | this work (X11 checked in a private Xvfb, `idle-x11`; a real X11 session: §6) |
 | `idle.ts` `lock-screen` / `unlock-screen` / `suspend` / `resume` | Away at once on lock / sleep | `session` (sleep / wake: GPUI's logind and `WM_POWERBROADCAST` hooks; lock: `ActiveChanged` of `org.freedesktop.ScreenSaver` / `org.gnome.ScreenSaver` on Linux, `WM_WTSSESSION_CHANGE` on Windows) → `AutoAway::set_locked` | this work |
@@ -600,6 +600,79 @@ Rules that came out of it:
   (the re-export), never its own `windows` version.
 - gpui_windows' immediate context is shared between threads: hold `D3d11Devices::lock_context()` around any
   sequence of context calls made off the main thread.
+
+## 1d. macOS (Apple Silicon)
+
+Target: Apple Silicon (`aarch64-apple-darwin`, macOS ≥ 12.3, `-C target-cpu=apple-m1`). Intel (`x86_64`)
+and Universal binaries are not built.
+
+### Architecture
+
+- **Renderer & UI**: `gpui_macos` on Metal (`CVPixelBuffer` zero-copy surface compositing via
+  `Window::paint_surface`). **Xcode Metal CLI fallback**: on developer Macs with only Xcode Command Line
+  Tools (no full Xcode / `xcrun -sdk macosx metal` & `metallib`), GPUI's build script falls back to
+  compiling MSL shaders at runtime; CI (`macos-15`, full Xcode installed) precompiles `.metallib` at build
+  time.
+- **Video & codecs**: static LGPL FFmpeg 8.1.3 built by `tools/build-ffmpeg.sh` (Apple Silicon branch)
+  with `VideoToolbox` hwaccels (`h264`, `hevc`, `vp9`, `av1`) and hardware encoders (`h264_videotoolbox`,
+  `hevc_videotoolbox`), plus ARM64 NEON/DotProd `dav1d` 1.5.3 and `SVT-AV1` 4.2.0 software fallbacks and
+  the full `decibell-media` attachment codec matrix.
+- **Capture & audio**: `ScreenCaptureKit` for display/window video and system/per-app audio capture;
+  `CoreAudio` voice I/O with Audio Workgroups (`os_workgroup_t`) for real-time audio scheduling.
+- **Desktop services** (`decibell-platform`): single-instance Unix socket, `decibell://` via `open-url`
+  (`on_open_urls` + `CFBundleURLTypes`), `NSWorkspace` sleep/wake/screen-lock hooks,
+  `CGEventSourceSecondsSinceLastEventType` idle tracking, Dock attention bounce & progress, macOS Keychain
+  at-rest key storage, and bound-keys-only Carbon HIToolbox `RegisterEventHotKey` global hotkeys (zero
+  `CGEventTap` or global keyboard hooks).
+- **Packaging, updater & CI** (`PACKAGING.md` §12): `packaging/macos/package.sh` runs Mach-O checks in
+  `packaging/check-ship.sh` (`arm64`-only, `LC_UUID`, no `LC_RPATH`, Apple system frameworks & `/usr/lib/`
+  only), extracts `.dSYM.zip`, strips, generates `Contents/Resources/THIRD_PARTY_LICENSES.md` via
+  `packaging/licenses.py`, signs `Decibell.app`, and emits `Decibell-<v>-macos-arm64.zip` (consumed by the
+  `macos-arm64-app` self-updater with trial/rollback) and `Decibell-<v>-macos-arm64.dmg`. Built and
+  smoke-checked on `macos-15` in `.github/workflows/gpui-release.yml`.
+
+### macOS gotchas
+
+- **Ad-hoc `codesign` after `strip`**: `strip` invalidates the Mach-O linker signature, and Apple Silicon
+  macOS kills unsigned/broken Mach-O binaries with `SIGKILL` (`Code Signature Invalid`).
+  `packaging/macos/package.sh` always runs `codesign` after `strip` (Developer ID + hardened runtime +
+  `entitlements.plist` when `APPLE_SIGNING_IDENTITY` is set; `codesign --force --deep --sign -` otherwise)
+  and verifies with `codesign --verify --deep --strict`.
+- **App Translocation**: opening an unsigned/quarantined `.app` straight from `~/Downloads` or a mounted
+  `.dmg` makes macOS launch it from a read-only randomized `/private/var/folders/.../AppTranslocation/...`
+  path, which forces the updater into notify-only mode. Drag `Decibell.app` to `/Applications` first (and
+  run `xattr -dr com.apple.quarantine /Applications/Decibell.app` for unsigned builds).
+- **TCC permissions**: Microphone (`NSMicrophoneUsageDescription`) and Screen Recording
+  (`NSScreenCaptureUsageDescription` — macOS requires restarting the app after the initial grant).
+  Accessibility and Input Monitoring are **not** required because global hotkeys use Carbon
+  `RegisterEventHotKey` (bound keys only) and activity detection never reads `kCGWindowName`. Ad-hoc
+  re-signing changes the binary's CDHash on every local rebuild, which can invalidate granted TCC entries
+  during development (`tccutil reset` to re-prompt cleanly).
+- **Unbundled `UNUserNotificationCenter`**: calling `UNUserNotificationCenter` from an unbundled binary
+  (e.g. `cargo run` / `target/debug/decibell` outside a `.app` bundle with a valid `CFBundleIdentifier`)
+  raises an Objective-C `NSInternalInconsistencyException`. Notification setup must guard on a bundled
+  `CFBundleIdentifier` or only activate inside `Decibell.app`.
+- **Fullscreen-Space overlay constraints**: macOS native fullscreen Spaces isolate fullscreen apps on their
+  own Space, preventing standard floating/overlay windows from appearing above fullscreen games or video
+  without explicit `NSWindowCollectionBehavior` flags (`CanJoinAllSpaces` / `FullScreenAuxiliary`) and
+  OS-imposed Space-switching caveats.
+
+### Owner manual verification checklist (macOS)
+
+1. **Two-person audio listening test (CoreAudio Audio Workgroups)**: join a live voice channel / DM call
+   with a second participant on Apple Silicon; verify zero pops/crackles/dropouts, latency, AEC3 on
+   speakers, Studio Mode (48 kHz stereo), Secondary Audio Input, mic test, and hot-plugging AirPods /
+   Bluetooth / USB audio devices.
+2. **ScreenCaptureKit TCC flow & streaming**: trigger first-time Screen Recording permission, restart
+   `Decibell.app`, verify display + window source listing and thumbnails, capture with system/app audio,
+   check VideoToolbox H.264/HEVC encode quality, Retina HiDPI scaling, and switching monitors/resolutions
+   mid-stream.
+3. **Signed & notarised release verification**: configure `APPLE_CERTIFICATE_P12`,
+   `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`,
+   and `APPLE_NOTARY_ISSUER_ID` in GitHub Actions secrets; verify Gatekeeper on a clean Mac
+   (`spctl -a -vvv -t exec /Applications/Decibell.app`, `xcrun stapler validate
+   Decibell-<v>-macos-arm64.dmg`), confirm `decibell://` deep link handling, and test an end-to-end
+   `macos-arm64-app` self-update (trial start + rollback) from `/Applications/Decibell.app`.
 
 ## 2. Building and running
 

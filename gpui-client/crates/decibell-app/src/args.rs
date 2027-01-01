@@ -138,6 +138,9 @@ impl Args {
                 trial if trial.starts_with("--update-trial=") => parsed.update_trial = Some(trial["--update-trial=".len()..].to_string()),
                 "--apply-update" => parsed.apply_update = true,
                 "--create-shortcut" => parsed.create_shortcut = Some(value("--create-shortcut")?),
+                // macOS LaunchServices passes a Process Serial Number (`-psn_0_...`) when opened
+                // from Finder / Spotlight / Launchpad; ignore silently.
+                psn if psn.starts_with("-psn_") => {}
                 other => parsed.ignored.push(other.to_string()),
             }
         }

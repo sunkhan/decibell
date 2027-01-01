@@ -1013,10 +1013,15 @@ impl VideoToolboxEncoder {
         self.encode_pixel_buffer(buf, pts_ticks, force_keyframe)?;
         let target = self.submitted;
         let state = unsafe { &*self.state_ptr };
+        let wait = if target == 1 {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(25)
+        };
         if let Ok(guard) = state.output.lock() {
             let mut guard = match state.cvar.wait_timeout_while(
                 guard,
-                Duration::from_millis(25),
+                wait,
                 |o| (o.completed.wrapping_sub(target) as i64) < 0,
             ) {
                 Ok((g, _)) => g,
@@ -1114,6 +1119,7 @@ mod tests {
 
     #[test]
     fn encodes_h264_and_hevc_hardware_annex_b() {
+        let _one_at_a_time = crate::media::encoder_checks::encoder_lock();
         for codec in [CodecKind::H264Hw, CodecKind::H265] {
             let mut enc = VideoToolboxEncoder::open(codec, 640, 360, 30, 1500, 10, false)
                 .unwrap_or_else(|e| panic!("open {codec:?}: {e}"));

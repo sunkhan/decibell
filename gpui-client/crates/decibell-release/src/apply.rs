@@ -223,6 +223,7 @@ fn platform_apply(dir: &Path, staged: &Staged, args: &[OsString], timeout: Durat
 /// Linux: puts `new` at `target` (keeping the old file beside it), starts it on trial, and puts
 /// the old file back if the trial fails.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn swap_and_trial(new: &Path, target: &Path, version: &str, args: &[OsString], timeout: Duration) -> Outcome {
     use std::os::unix::fs::PermissionsExt as _;
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
@@ -322,13 +323,164 @@ fn restore_previous(install: &Path) {
     let _ = std::fs::remove_dir_all(&failed);
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn platform_apply(dir: &Path, staged: &Staged, args: &[OsString], timeout: Duration) -> Outcome {
+    let Some(bundle) = crate::install::current().bundle.clone() else {
+        return Outcome::NotApplied("not running from a .app bundle".into());
+    };
+    swap_mac_app_and_trial(&staged.path(dir), &bundle, &staged.version, args, timeout)
+}
+
+/// macOS: unpacks the verified `.zip` (or `.tar.*`) archive into a sibling staging folder beside
+/// `target_bundle` (same filesystem for atomic rename), validates the extracted `.app`, swaps
+/// `target_bundle` ↔ `.<name>.previous`, starts `target_bundle/Contents/MacOS/decibell` directly
+/// with the trial pipe (never `open(1)`, which would drop the inherited FD), and rolls back if the
+/// trial fails or times out.
+#[cfg(target_os = "macos")]
+pub(crate) fn swap_mac_app_and_trial(
+    archive: &Path,
+    target_bundle: &Path,
+    version: &str,
+    args: &[OsString],
+    timeout: Duration,
+) -> Outcome {
+    let (Some(parent), Some(name)) = (target_bundle.parent(), target_bundle.file_name()) else {
+        return Outcome::NotApplied(format!("{} is not an app bundle path", target_bundle.display()));
+    };
+    let name = name.to_string_lossy();
+    let pid = std::process::id();
+    let stage_dir = parent.join(format!(".{name}.incoming-{pid}"));
+    let previous = parent.join(format!(".{name}.previous"));
+    let failed_tmp = parent.join(format!(".{name}.failed-{pid}"));
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = std::fs::remove_dir_all(&previous);
+    if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+        return Outcome::NotApplied(format!("couldn't create staging folder beside {}: {e}", target_bundle.display()));
+    }
+
+    let archive_name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let unpack = if archive_name.ends_with(".zip") {
+        Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(archive).arg(&stage_dir).status()
+    } else {
+        Command::new("/usr/bin/tar").arg("-xf").arg(archive).arg("-C").arg(&stage_dir).status()
+    };
+    match unpack {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Outcome::NotApplied(format!("couldn't unpack update archive ({status})"));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Outcome::NotApplied(format!("couldn't run archive extractor: {e}"));
+        }
+    }
+
+    let incoming_app = match locate_extracted_app(&stage_dir, &name) {
+        Ok(app) => app,
+        Err(why) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Outcome::NotApplied(why);
+        }
+    };
+
+    if let Err(e) = std::fs::rename(target_bundle, &previous) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Outcome::NotApplied(format!("couldn't move {} aside: {e}", target_bundle.display()));
+    }
+    if let Err(e) = std::fs::rename(&incoming_app, target_bundle) {
+        let _ = std::fs::rename(&previous, target_bundle);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Outcome::NotApplied(format!("couldn't put the updated app in place: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    let exe = target_bundle.join("Contents/MacOS/decibell");
+    let mut command = Command::new(&exe);
+    command.args(args);
+    match trial(command, timeout) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&previous);
+            Outcome::Started
+        }
+        Err(failure) => {
+            let _ = std::fs::remove_dir_all(&failed_tmp);
+            let _ = std::fs::rename(target_bundle, &failed_tmp);
+            let _ = std::fs::rename(&previous, target_bundle);
+            let _ = std::fs::remove_dir_all(&failed_tmp);
+            Outcome::RolledBack {
+                version: version.to_string(),
+                inconclusive: failure.inconclusive,
+                reason: failure.reason,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn locate_extracted_app(stage_dir: &Path, expected_name: &str) -> Result<PathBuf, String> {
+    let stage_canon = stage_dir
+        .canonicalize()
+        .map_err(|e| format!("couldn't canonicalize staging folder: {e}"))?;
+    let preferred = stage_dir.join(expected_name);
+    let candidate = if preferred.is_dir() {
+        preferred
+    } else {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(stage_dir).map_err(|e| format!("couldn't inspect unpacked update: {e}"))? {
+            let entry = entry.map_err(|e| format!("couldn't inspect unpacked update: {e}"))?;
+            let fname = entry.file_name();
+            if fname == "__MACOSX" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
+                found.push(path);
+            }
+        }
+        if found.len() != 1 {
+            return Err(format!("update archive must contain one .app bundle (found {})", found.len()));
+        }
+        found.remove(0)
+    };
+    if !candidate
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Err("extracted app bundle is not a regular directory".into());
+    }
+    let canon = candidate
+        .canonicalize()
+        .map_err(|e| format!("couldn't canonicalize extracted app bundle: {e}"))?;
+    if !canon.starts_with(&stage_canon) {
+        return Err("extracted app bundle escapes staging directory".into());
+    }
+    let plist_canon = canon
+        .join("Contents/Info.plist")
+        .canonicalize()
+        .map_err(|_| "extracted app bundle is missing Contents/Info.plist".to_string())?;
+    let exe_canon = canon
+        .join("Contents/MacOS/decibell")
+        .canonicalize()
+        .map_err(|_| "extracted app bundle is missing Contents/MacOS/decibell".to_string())?;
+    if !plist_canon.is_file()
+        || !plist_canon.starts_with(&canon)
+        || !exe_canon.is_file()
+        || !exe_canon.starts_with(&canon)
+    {
+        return Err("extracted app bundle is incomplete or malformed".into());
+    }
+    Ok(candidate)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform_apply(_: &Path, _: &Staged, _: &[OsString], _: Duration) -> Outcome {
     Outcome::NotApplied("no self-update on this system".into())
 }
 
 /// What a new version leaves after an update: Windows' `previous\` (the old image was mapped by
-/// the supervisor until it exited). Best effort, at start.
+/// the supervisor until it exited) or a leftover macOS `.<Name>.app.previous` backup. Best effort.
 pub fn clean_up_after_update() {
     #[cfg(windows)]
     {
@@ -337,6 +489,20 @@ pub fn clean_up_after_update() {
             match std::fs::remove_dir_all(&previous) {
                 Ok(()) => log::info!("[update] removed the previous version"),
                 Err(e) => log::info!("[update] the previous version stays for now: {e}"),
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = crate::install::current().bundle.as_deref()
+            && let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name())
+        {
+            let previous = parent.join(format!(".{}.previous", name.to_string_lossy()));
+            if previous.is_dir() {
+                match std::fs::remove_dir_all(&previous) {
+                    Ok(()) => log::info!("[update] removed the previous app bundle"),
+                    Err(e) => log::info!("[update] the previous app bundle stays for now: {e}"),
+                }
             }
         }
     }
@@ -688,6 +854,79 @@ mod tests {
         use std::os::fd::AsRawFd as _;
         report_started(&file.as_raw_fd().to_string());
         assert_eq!(file.metadata().unwrap().len(), 0, "a regular file is not a trial pipe");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const SAYS_OK: &str = r#"for a in "$@"; do case "$a" in --update-trial=*) fd="${a#--update-trial=}";; esac; done; echo "$@" > "$(dirname "$0")/../../../args"; echo ok > "/dev/fd/$fd""#;
+
+    fn make_bundle(root: &Path, body: &str) -> PathBuf {
+        let app = root.join("Decibell.app");
+        let macos = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), "<plist/>").unwrap();
+        let exe = macos.join("decibell");
+        std::fs::write(&exe, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app
+    }
+
+    fn zip_bundle(app: &Path, archive: &Path) {
+        let status = Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(app)
+            .arg(archive)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ditto failed to create test zip");
+    }
+
+    fn setup_mac(old: &str, new: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = make_bundle(dir.path(), old);
+        let src_dir = tempfile::tempdir().unwrap();
+        let staged_app = make_bundle(src_dir.path(), new);
+        let archive = dir.path().join("Decibell-9.9.9-macos-arm64.zip");
+        zip_bundle(&staged_app, &archive);
+        (dir, target, archive)
+    }
+
+    #[test]
+    fn mac_bundle_update_replaces_old_on_ok_and_passes_args() {
+        let (dir, target, archive) = setup_mac("# old", SAYS_OK);
+        let args = [OsString::from("decibell://invite/MAC")];
+        let outcome = swap_mac_app_and_trial(&archive, &target, "9.9.9", &args, Duration::from_secs(10));
+        assert_eq!(outcome, Outcome::Started);
+        assert!(std::fs::read_to_string(target.join("Contents/MacOS/decibell")).unwrap().contains("echo ok"));
+        assert!(!dir.path().join(".Decibell.app.previous").exists(), "backup removed");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(std::fs::read_to_string(dir.path().join("args")).unwrap().contains("decibell://invite/MAC"));
+    }
+
+    #[test]
+    fn mac_bundle_update_rolls_back_on_exit() {
+        let (dir, target, archive) = setup_mac("# old", "exit 4");
+        let outcome = swap_mac_app_and_trial(&archive, &target, "9.9.9", &[], Duration::from_secs(10));
+        assert!(matches!(outcome, Outcome::RolledBack { inconclusive: false, .. }), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("Contents/MacOS/decibell")).unwrap(),
+            "#!/bin/sh\n# old\n"
+        );
+        assert!(!dir.path().join(".Decibell.app.previous").exists());
+    }
+
+    #[test]
+    fn mac_bundle_update_kills_and_rolls_back_on_hang() {
+        let (_dir, target, archive) = setup_mac("# old", "sleep 30");
+        let started = std::time::Instant::now();
+        let outcome = swap_mac_app_and_trial(&archive, &target, "9.9.9", &[], Duration::from_millis(500));
+        assert!(matches!(outcome, Outcome::RolledBack { inconclusive: true, .. }), "{outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(std::fs::read_to_string(target.join("Contents/MacOS/decibell")).unwrap().contains("# old"));
     }
 }
 

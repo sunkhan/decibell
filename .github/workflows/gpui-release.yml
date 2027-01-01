@@ -30,6 +30,7 @@ on:
       - "gpui-client/crates/decibell-app/build.rs"
       - "gpui-client/crates/decibell-app/build/**"
       - "gpui-client/crates/decibell-app/windows/**"
+      - "gpui-client/assets/app/**"
       - "gpui-client/assets/linux/**"
       - "aur/decibell-native-bin/**"
   workflow_dispatch:
@@ -380,8 +381,205 @@ jobs:
             gpui-client/target/packages/dlls.txt
           if-no-files-found: error
 
+  macos:
+    needs: version
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: gpui-client
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      LIBOPUS_NO_PKG: "1"
+      RUSTFLAGS: "-C target-cpu=apple-m1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-client
+          shared-key: gpui-release-macos
+
+      - name: Cache the patched GPUI sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            gpui-client/vendor/zed
+            gpui-client/vendor/gpui-src
+            gpui-client/vendor/gpui-src.stamp
+          key: gpui-src-${{ hashFiles('gpui-client/GPUI_PIN', 'gpui-client/patches/*.patch', 'gpui-client/tools/fetch-gpui.sh') }}
+
+      - name: Fetch and patch GPUI
+        run: tools/fetch-gpui.sh
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "27.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Node.js (asset fetcher)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install build tools
+        run: brew install --quiet cmake ninja pkg-config
+
+      - name: Cache the FFmpeg prefix
+        uses: actions/cache@v4
+        with:
+          path: gpui-client/vendor/ffmpeg
+          key: gpui-ffmpeg-macos-arm64-${{ hashFiles('gpui-client/tools/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg
+        run: tools/build-ffmpeg.sh
+
+      - name: Fetch the assets
+        run: node tools/fetch-assets.mjs
+
+      - name: Unit tests of the release crate
+        run: cargo test --locked -p decibell-release
+
+      - name: Build the ship binary
+        run: cargo build --locked --release --target aarch64-apple-darwin -p decibell-app --no-default-features --features ship
+
+      - name: Bake GIF key (releases only)
+        if: env.PUBLISH == 'true'
+        env:
+          GIF_API_KEY: ${{ secrets.GIF_API_KEY }}
+          GIF_API_PROVIDER: ${{ vars.GIF_API_PROVIDER || 'klipy' }}
+        run: |
+          mkdir -p target/resources
+          if [ -n "$GIF_API_KEY" ]; then echo "{\"provider\":\"$GIF_API_PROVIDER\",\"key\":\"$GIF_API_KEY\"}" > target/resources/gifs.json; echo "[gifs] $GIF_API_PROVIDER key baked"; fi
+
+      # Optional Developer ID certificate import for signed/notarized releases.
+      # Runs on actual releases only (`PUBLISH == 'true'`); dry runs and unsigned releases ad-hoc sign.
+      - name: Import Apple Developer ID certificate (if configured)
+        if: env.PUBLISH == 'true'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE_P12" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            kc="$RUNNER_TEMP/decibell-signing.keychain-db"
+            kc_pass="$(uuidgen)"
+            cert_path="$RUNNER_TEMP/decibell-cert.p12"
+            printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
+            security create-keychain -p "$kc_pass" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kc_pass" "$kc"
+            security import "$cert_path" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$kc"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+            existing="$(security list-keychains -d user | tr -d '"')"
+            # shellcheck disable=SC2086
+            security list-keychains -d user -s "$kc" $existing
+            rm -f "$cert_path"
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            echo "[macos] imported Developer ID certificate into temporary keychain"
+            if [ -n "$APPLE_NOTARY_KEY_P8" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+              notary_key="$RUNNER_TEMP/notary-key.p8"
+              if printf '%s' "$APPLE_NOTARY_KEY_P8" | grep -q 'BEGIN PRIVATE KEY'; then
+                printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$notary_key"
+              else
+                printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$notary_key"
+              fi
+              chmod 0600 "$notary_key"
+              echo "APPLE_NOTARY_KEY_PATH=$notary_key" >> "$GITHUB_ENV"
+              echo "APPLE_NOTARY_KEY_ID=$APPLE_NOTARY_KEY_ID" >> "$GITHUB_ENV"
+              echo "APPLE_NOTARY_ISSUER_ID=$APPLE_NOTARY_ISSUER_ID" >> "$GITHUB_ENV"
+              echo "[macos] configured App Store Connect API key for notarization"
+            fi
+          else
+            echo "[macos] APPLE_CERTIFICATE_P12 / APPLE_SIGNING_IDENTITY not set; building ad-hoc signed bundle"
+          fi
+
+      - name: Package
+        run: |
+          resources=""
+          [ -d target/resources ] && resources="--resources target/resources"
+          packaging/macos/package.sh \
+            --binary target/aarch64-apple-darwin/release/decibell \
+            --out target/packages $resources \
+            --kinds zip,dmg
+          ls -la target/packages
+
+      - name: Check the packages
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          rm -rf target/unpacked-zip && mkdir -p target/unpacked-zip
+          ditto -x -k "target/packages/Decibell-$v-macos-arm64.zip" target/unpacked-zip
+          app="target/unpacked-zip/Decibell.app"
+          plutil -lint "$app/Contents/Info.plist"
+          python3 -I - "$app/Contents/Info.plist" "$app/Contents/Resources/install.json" "$v" <<'PY'
+          import json, plistlib, sys
+          plist_path, install_path, want = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(plist_path, "rb") as f:
+              info = plistlib.load(f)
+          assert info["CFBundleIdentifier"] == "com.decibell.native", info["CFBundleIdentifier"]
+          assert info["CFBundleShortVersionString"] == want, info["CFBundleShortVersionString"]
+          assert info["CFBundleVersion"] == want, info["CFBundleVersion"]
+          assert info["CFBundleExecutable"] == "decibell", info["CFBundleExecutable"]
+          with open(install_path, "r", encoding="utf-8") as f:
+              stamp = json.load(f)
+          assert stamp == {"kind": "macos-app", "version": want}, stamp
+          print(f"macos-app: plist and install.json ok ({stamp['kind']} {stamp['version']})")
+          PY
+          test -s "$app/Contents/Resources/Decibell.icns"
+          test -s "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
+          "$app/Contents/MacOS/decibell" --version | tee target/macos-version.txt
+          grep -qx "decibell $v" target/macos-version.txt
+          codesign --verify --deep --strict "$app"
+          du -sh "$app"
+          python3 -I - "$app" <<'PY'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          total = sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+          count = sum(1 for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+          print(f"macOS bundle size: {total / (1024 * 1024):.1f} MiB ({total:,} bytes) in {count} files")
+          PY
+          mnt="$(mktemp -d)"
+          cleanup() { hdiutil detach "$mnt" -quiet -force 2>/dev/null || true; rm -rf "$mnt"; }
+          trap cleanup EXIT
+          hdiutil attach "target/packages/Decibell-$v-macos-arm64.dmg" -nobrowse -readonly -mountpoint "$mnt"
+          test -d "$mnt/Decibell.app"
+          test -L "$mnt/Applications"
+          [ "$(readlink "$mnt/Applications")" = "/Applications" ]
+          codesign --verify --deep --strict "$mnt/Decibell.app"
+          "$mnt/Decibell.app/Contents/MacOS/decibell" --version | grep -qx "decibell $v"
+          rm -rf target/unpacked-zip
+
+      - name: Clean up signing materials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/decibell-cert.p12" "$RUNNER_TEMP/notary-key.p8"
+          if [ -f "$RUNNER_TEMP/decibell-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/decibell-signing.keychain-db" || true
+          fi
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-macos
+          path: |
+            gpui-client/target/packages/*.dmg
+            gpui-client/target/packages/*.zip
+          if-no-files-found: error
+
   publish:
-    needs: [version, linux, windows]
+    needs: [version, linux, windows, macos]
     # Tag runs only: a push to the branch or a manual run never reaches this job.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/native-v')
     runs-on: ubuntu-24.04
@@ -428,7 +626,7 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then pre_flag=(--prerelease); fi
           gh release create "native-v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false "${pre_flag[@]}" \
             --title "Decibell native $VERSION" \
-            --notes "The native (GPUI) client, version $VERSION. Linux: AppImage (updates itself), .deb, tarball (AUR: decibell-native-bin). Windows: installer. The FFmpeg / dav1d / SVT-AV1 sources it links are attached (LGPL)." \
+            --notes "The native (GPUI) client, version $VERSION. Linux: AppImage (updates itself), .deb, tarball (AUR: decibell-native-bin). Windows: installer. macOS (Apple Silicon): .dmg and .zip (updates itself). The FFmpeg / dav1d / SVT-AV1 sources it links are attached (LGPL)." \
             ./*
 
       # Update the native updater channels (fixed pre-releases, never latest):

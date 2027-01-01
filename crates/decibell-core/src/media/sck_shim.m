@@ -13,6 +13,14 @@
 #include <stdint.h>
 #include <string.h>
 
+// Runtime macOS version check using NSProcessInfo instead of Clang's `@available(...)` so
+// linking with `MACOSX_DEPLOYMENT_TARGET=12.3` never requires `libclang_rt.osx.a`'s
+// `___isPlatformVersionAtLeast` symbol in rustc links.
+static BOOL macos_version_at_least(NSInteger major, NSInteger minor) {
+    NSOperatingSystemVersion v = { major, minor, 0 };
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:v];
+}
+
 // ── TCC Permission Helpers ──────────────────────────────────────────────────
 
 bool decibell_tcc_screen_preflight(void) {
@@ -176,7 +184,9 @@ static uint8_t *rasterize_cgimage_bgra(CGImageRef image, uint32_t width, uint32_
 @end
 
 static uint8_t *capture_thumbnail_sck(SCContentFilter *filter, uint32_t tw, uint32_t th, bool force_opaque) {
-    if (@available(macOS 14.0, *)) {
+    if (macos_version_at_least(14, 0) && NSClassFromString(@"SCScreenshotManager") != nil) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = tw;
         cfg.height = th;
@@ -193,6 +203,7 @@ static uint8_t *capture_thumbnail_sck(SCContentFilter *filter, uint32_t tw, uint
                                       os_unfair_lock_unlock(&box->_lock);
                                       dispatch_semaphore_signal(sem);
                                   }];
+#pragma clang diagnostic pop
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC));
         BOOL signaled = (dispatch_semaphore_wait(sem, deadline) == 0);
         CGImageRef img = NULL;
@@ -587,8 +598,11 @@ DecibellSckVideoHandle *decibell_sck_video_start(
             }
             filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:found];
             CGFloat scale = 2.0;
-            if (@available(macOS 14.0, *)) {
+            if (macos_version_at_least(14, 0) && [filter respondsToSelector:@selector(pointPixelScale)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
                 scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 2.0;
+#pragma clang diagnostic pop
             }
             native_w = (uint32_t)llround(found.frame.size.width * scale);
             native_h = (uint32_t)llround(found.frame.size.height * scale);
@@ -611,8 +625,11 @@ DecibellSckVideoHandle *decibell_sck_video_start(
             }
             filter = [[SCContentFilter alloc] initWithDisplay:found excludingWindows:@[]];
             CGFloat scale = 1.0;
-            if (@available(macOS 14.0, *)) {
+            if (macos_version_at_least(14, 0) && [filter respondsToSelector:@selector(pointPixelScale)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
                 scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
+#pragma clang diagnostic pop
             }
             native_w = (uint32_t)llround((double)found.width * scale);
             native_h = (uint32_t)llround((double)found.height * scale);
@@ -1026,7 +1043,9 @@ DecibellSckAudioHandle *decibell_sck_audio_start(
     size_t err_cap
 ) {
     @autoreleasepool {
-        if (@available(macOS 13.0, *)) {
+        if (macos_version_at_least(13, 0)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
             NSString *err = nil;
             SCShareableContent *content = fetch_shareable_content(NO, &err);
             if (!content) {
@@ -1113,6 +1132,7 @@ DecibellSckAudioHandle *decibell_sck_audio_start(
             handle->delegate = delegate;
             handle->queue = queue;
             return handle;
+#pragma clang diagnostic pop
         } else {
             if (err_buf && err_cap > 0) {
                 strlcpy(err_buf, "System audio capture requires macOS 13.0 or later", err_cap);

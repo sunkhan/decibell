@@ -8,6 +8,8 @@
 #   packaging/check-ship.sh <decibell binary> <expected version>
 #
 # Linux (ELF): the strings, `--version`, a GNU build id, no RPATH, only the allowed shared libraries.
+# macOS (Mach-O): the strings, `--version`, arm64-only (Apple Silicon), LC_UUID, no LC_RPATH, only
+# Apple system frameworks and `/usr/lib/` shared libraries.
 # Windows (PE, under Git for Windows' bash): the strings, `--version` (which loads every DLL the
 # executable imports: run it once they are beside it) and the GUI subsystem (no console window in
 # the ship build). The ELF-only checks have no PE twin here; the DLL walk (windows/dlls.py) is what
@@ -18,7 +20,11 @@ fail() { echo "check-ship: $*" >&2; exit 1; }
 trap 'echo "check-ship: stopped at line $LINENO: $BASH_COMMAND (exit $?)" >&2' ERR
 [ $# -eq 2 ] || fail "usage: check-ship.sh <decibell binary> <expected version>"
 [ -f "$1" ] || fail "no binary at $1"
-bin="$(realpath "$1")"
+if command -v realpath >/dev/null 2>&1; then
+  bin="$(realpath "$1")"
+else
+  bin="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1")"
+fi
 want="$2"
 
 # Strings that exist only in development code. The first is the one the brief names: the core's
@@ -61,6 +67,24 @@ case "$(uname -s)" in
     [ "$subsystem" = 2 ] || fail "subsystem $subsystem, not the GUI (2): a build with a console window (not the ship flavour)"
     ;;
 esac
+
+if [ "$(uname -s)" = Darwin ]; then
+  command -v lipo >/dev/null || fail "lipo not found"
+  command -v otool >/dev/null || fail "otool not found"
+  archs="$(lipo -archs "$bin" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+  [ "$archs" = "arm64" ] || fail "expected arm64-only Mach-O (Apple Silicon), got \"$archs\""
+  load_cmds="$(otool -l "$bin")"
+  printf '%s\n' "$load_cmds" | grep -q -E '^[[:space:]]*cmd LC_UUID$' || fail "no LC_UUID load command"
+  if printf '%s\n' "$load_cmds" | grep -q -E '^[[:space:]]*cmd LC_RPATH$'; then
+    fail "the binary has an LC_RPATH load command"
+  fi
+  # Shared libraries may only come from public Apple system frameworks or /usr/lib (never Homebrew, /usr/local, PrivateFrameworks, @rpath, @loader_path).
+  allowed_darwin='^(/System/Library/Frameworks/|/usr/lib/)'
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
+    [[ "$lib" =~ $allowed_darwin ]] || fail "unexpected shared library $lib (only Apple system frameworks and /usr/lib are allowed)"
+  done < <(otool -L "$bin" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\(compatibility version.*$//')
+fi
 
 if [ "$(uname -s)" = Linux ]; then
   command -v readelf >/dev/null || fail "readelf not found"
