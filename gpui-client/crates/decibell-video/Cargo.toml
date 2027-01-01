@@ -35,9 +35,11 @@ decibell-core = { path = "../../../crates/decibell-core", default-features = fal
 gpui_wgpu.workspace = true
 libc.workspace = true
 ash = "0.38"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avcodec", "swscale", "static"] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avcodec", "swscale"] }
 
 # The Direct3D 11 renderer whose device video is decoded on, and (re-exported) its `windows`.

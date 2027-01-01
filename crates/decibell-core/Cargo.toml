@@ -74,6 +74,12 @@ napi-derive = { version = "2", features = ["type-def"], optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Statically-linked LGPL FFmpeg 8.1.3 built by gpui-client/tools/build-ffmpeg.sh
+# (VideoToolbox hardware encode/decode + ARM64-SIMD SVT-AV1 / dav1d).
+ffmpeg-next = { version = "8", features = ["static"] }
+jpeg-encoder = "0.6"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.9"
 # The runtime zbus runs on is a feature of this crate (`zbus-tokio`, the

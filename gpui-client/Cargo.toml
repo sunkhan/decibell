@@ -48,7 +48,7 @@ publish = false
 # Every crate takes these with `gpui.workspace = true` so there is one definition.
 [workspace.dependencies]
 gpui = { path = "vendor/gpui-src/crates/gpui", default-features = false }
-gpui_platform = { path = "vendor/gpui-src/crates/gpui_platform", default-features = false, features = ["wayland", "x11"] }
+gpui_platform = { path = "vendor/gpui-src/crates/gpui_platform", default-features = false, features = ["wayland", "x11", "font-kit"] }
 gpui_wgpu = { path = "vendor/gpui-src/crates/gpui_wgpu" }
 gpui_windows = { path = "vendor/gpui-src/crates/gpui_windows", default-features = false }
 decibell-theme = { path = "crates/decibell-theme" }

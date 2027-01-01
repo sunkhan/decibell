@@ -46,6 +46,7 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0063-windows-directx-retained-buffers.patch` | Skips `DirectXRenderer::upload_scene_buffers` (and CPU path tessellation) when `Scene::version()` matches the last uploaded scene, caches `SurfaceParams` in `SurfacePipeline` to skip redundant `Map`/`Unmap`, and releases `D3d11ContextGuard` before `swap_chain.Present`. | The Windows twin of `0007`: every 120 fps `Window::request_present` re-uploaded every UI primitive buffer and re-tessellated every vector path on the UI thread while holding the shared D3D11 lock across `Present`. |
 | `0064-x11-fastest-crtc-refresh.patch` | Queries all active XRandR CRTCs in `X11ClientState::update_refresh_loop` and selects the shortest frame interval (highest refresh rate) instead of the arbitrary first CRTC. | On mixed-Hz X11 setups (e.g. 60 Hz CRTC 0 + 120/144/240 Hz CRTC 1), picking the first CRTC capped playback to 60 fps even when watching on the high-refresh monitor. |
 | `0065-gpui-surface-bicubic-filter.patch` | Upgrades non-1:1 video surface sampling (`0.5×` windowed downscale through upscaling) in `gpui_windows/src/shaders.hlsl` and `gpui_wgpu/src/shaders.wgsl` from single-tap bilinear to a 5-tap optimized Catmull-Rom bicubic luma filter (keeping 1-tap exact at 1:1 and multi-tap anti-aliasing box average below `0.5×`), plus `uv_min`/`uv_max` clamping in `shaders.wgsl`. | Watching 1080p streams in a windowed pane or upscaled on a 1440p/4K display previously used 1-tap bilinear filtering, visibly softening text and HUD edges. |
+| `0066-macos-compile-and-runtime-shaders.patch` | Fixes `WindowKind::Overlay(_)` exhaustiveness in `gpui_macos`, allows app-bundled binary fonts without an `'m'` glyph (e.g. KaTeX symbols) in `gpui_apple::text_system`, and adds automatic fallback to runtime Metal shader compilation in `gpui_apple/build.rs` when `xcrun metal` is unavailable (while keeping AOT `.metallib` whenever Xcode's Metal CLI works). | Needed for `gpui_macos` / `gpui_apple` to compile cleanly on macOS with `0061` applied, render KaTeX formulas, and build even when only Command Line Tools are selected. |
 
 ## How the patches are applied
 
@@ -1021,3 +1022,13 @@ Upstream: plausible, as a test-support convenience.
 **Why.** Single-tap bilinear filtering visibly softens desktop text and game HUDs in the commonest non-fullscreen viewing case (1080p stream in a 1200–1600 px window or upscaled onto a 1440p/4K screen).
 
 **Cost.** 5 hardware bilinear luma fetches vs. 1 on non-1:1 video pixels (negligible GPU cost at 120 fps); zero CPU cost and zero cost at idle. Upstream: yes.
+
+## 0066: macOS compilation, bundled symbol fonts, and runtime Metal shader fallback
+
+`crates/gpui_macos/src/{platform.rs,window.rs}`, `crates/gpui_apple/{build.rs,src/metal_renderer.rs,src/text_system.rs}`.
+
+**What.** Adds `WindowKind::Overlay(_)` arms in `gpui_macos` (completing exhaustiveness for `0061` until macOS overlay panels are wired), exempts app-bundled binary fonts (`memory_source`) from the `'m'` glyph requirement in `AppleTextSystem::load_family` (macOS twin of `0010`'s KaTeX symbol-family fix), and probes `xcrun -sdk macosx --find metal` in `gpui_apple/build.rs` so builds compile AOT `shaders.metallib` whenever Xcode's Metal CLI toolchain is available and automatically fall back to `gpui_runtime_shaders` (`newLibraryWithSource_options_error`) when only Command Line Tools are selected.
+
+**Why.** Needed for `gpui_apple`, `gpui_macos`, and `gpui_platform` to build cleanly on Apple Silicon macOS with all existing patches applied, load KaTeX math fonts, and compile out of the box without requiring Xcode's interactive license prompt.
+
+**Cost.** Zero when `xcrun metal` is available (identical AOT `.metallib`); one-time Metal pipeline compile at startup (OS-cached) in the fallback path. Upstream: symbol-font exemption and AOT probe yes.

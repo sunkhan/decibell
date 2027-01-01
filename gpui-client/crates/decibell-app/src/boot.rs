@@ -338,6 +338,11 @@ fn start(
             window::open_main(screen.build, None, cx)?
         }
     };
+    // On macOS, a bare binary launched outside an `.app` bundle (or a freshly started app)
+    // must activate explicitly so AppKit brings its window forward and attaches the
+    // CAMetalDisplayLink instead of leaving it occluded behind other apps.
+    #[cfg(target_os = "macos")]
+    cx.activate(true);
 
     #[cfg(feature = "dev")]
     {

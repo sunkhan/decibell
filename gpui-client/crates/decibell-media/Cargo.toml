@@ -20,10 +20,10 @@ parking_lot = "0.12"
 # The version the core links (its voice output): one cpal in the binary.
 cpal = "0.15"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avcodec", "avformat", "swresample", "static"] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avcodec", "avformat", "swresample"] }
 
 [[test]]

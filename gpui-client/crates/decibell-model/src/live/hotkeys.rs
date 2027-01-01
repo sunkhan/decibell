@@ -736,6 +736,8 @@ mod tests {
 
     fn status(fallback: bool) -> Status {
         let mut s = decibell_core::hotkeys::status();
+        // Keep the test independent of host OS backend defaults (`"electron"` is hold-only).
+        s.backend = "none".into();
         s.focused_fallback = fallback;
         s
     }

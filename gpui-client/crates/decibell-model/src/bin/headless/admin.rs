@@ -209,6 +209,7 @@ pub async fn run(step: &AdminStep, model: &Model, timeout: Duration, cx: &mut As
                 uid,
                 action: action.clone(),
                 channel_id: None,
+                frequency: None,
             });
             let wire = server.wire();
             // The community answers every voice moderation as "voice_mod" (`src/community/main.cpp`).

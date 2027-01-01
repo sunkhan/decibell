@@ -51,6 +51,16 @@ const MEDIA_DEMUXERS: [(&str, &str); 7] = [
     ("ff_flac_demuxer", "the FLAC demuxer"),
     ("ff_aac_demuxer", "the ADTS AAC demuxer"),
 ];
+
+/// VideoToolbox hardware decode/encode symbols required on Apple Silicon macOS.
+const MACOS_VIDEOTOOLBOX: [(&str, &str); 6] = [
+    ("ff_h264_videotoolbox_hwaccel", "the H.264 VideoToolbox hwaccel"),
+    ("ff_hevc_videotoolbox_hwaccel", "the HEVC VideoToolbox hwaccel"),
+    ("ff_vp9_videotoolbox_hwaccel", "the VP9 VideoToolbox hwaccel"),
+    ("ff_av1_videotoolbox_hwaccel", "the AV1 VideoToolbox hwaccel"),
+    ("ff_h264_videotoolbox_encoder", "the H.264 VideoToolbox encoder"),
+    ("ff_hevc_videotoolbox_encoder", "the HEVC VideoToolbox encoder"),
+];
 #[path = "build/winres.rs"]
 mod winres;
 
@@ -58,6 +68,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => linux(),
+        Ok("macos") => macos(),
         Ok("windows") => {
             windows();
             windows_resources();
@@ -207,6 +218,100 @@ fn archive_symbols(path: &Path) -> Result<Vec<String>, String> {
         .take(count)
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .collect())
+}
+
+// ── macOS: the static prefix (Apple Silicon) ────────────────────────────────
+
+fn macos() {
+    println!("cargo::rerun-if-env-changed=PKG_CONFIG_PATH");
+    let library = match pkg_config::Config::new()
+        .statik(true)
+        .cargo_metadata(false)
+        .env_metadata(false)
+        .probe("libavcodec")
+    {
+        Ok(library) => library,
+        Err(e) => fail(format!(
+            "libavcodec.pc not found ({e}); build the client's FFmpeg: gpui-client/tools/build-ffmpeg.sh"
+        )),
+    };
+    let Some(archive) = library
+        .link_paths
+        .iter()
+        .map(|dir| dir.join("libavcodec.a"))
+        .find(|path| path.is_file())
+    else {
+        fail(format!(
+            "no libavcodec.a in {:?}: the client links FFmpeg statically (gpui-client/tools/build-ffmpeg.sh)",
+            library.link_paths
+        ))
+    };
+    println!("cargo::rerun-if-changed={}", archive.display());
+    let symbols = match macho_archive_symbols(&archive) {
+        Ok(symbols) => symbols,
+        Err(e) => fail(format!("{}: {e}", archive.display())),
+    };
+    let mut missing: Vec<&str> = REQUIRED
+        .iter()
+        .chain(MEDIA_CODECS.iter())
+        .chain(MACOS_VIDEOTOOLBOX.iter())
+        .filter(|(symbol, _)| !symbols.iter().any(|s| s == symbol))
+        .map(|(_, what)| *what)
+        .collect();
+    let lib = archive.parent().unwrap_or(Path::new("."));
+    let avformat = lib.join("libavformat.a");
+    println!("cargo::rerun-if-changed={}", avformat.display());
+    match macho_archive_symbols(&avformat) {
+        Ok(symbols) => missing.extend(
+            MEDIA_DEMUXERS
+                .iter()
+                .filter(|(symbol, _)| !symbols.iter().any(|s| s == symbol))
+                .map(|(_, what)| *what),
+        ),
+        Err(e) => fail(format!("{}: {e}", avformat.display())),
+    }
+    if !lib.join("libswresample.a").is_file() {
+        missing.push("libswresample");
+    }
+    if !missing.is_empty() {
+        fail(format!(
+            "the FFmpeg in {} lacks {}: rebuild it with gpui-client/tools/build-ffmpeg.sh \
+             (then `cargo clean -p ffmpeg-sys-next` in this target directory)",
+            archive
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(&archive)
+                .display(),
+            missing.join(", ")
+        ));
+    }
+}
+
+/// Defined global C symbols in a Mach-O static archive (`ar` with BSD `__.SYMDEF`),
+/// with the Mach-O leading underscore stripped so symbol names match the Linux list.
+fn macho_archive_symbols(path: &Path) -> Result<Vec<String>, String> {
+    let output = std::process::Command::new("nm")
+        .args(["-gUj"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run nm: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "nm failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut symbols = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.ends_with(':') {
+            continue;
+        }
+        let name = line.strip_prefix('_').unwrap_or(line);
+        symbols.push(name.to_owned());
+    }
+    Ok(symbols)
 }
 
 // ── Windows: the vcpkg FFmpeg ───────────────────────────────────────────────
