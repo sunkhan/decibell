@@ -67,6 +67,73 @@ impl DatePattern {
         DatePattern::assemble(tokens)
     }
 
+    /// An ICU / Apple `CFDateFormatter` date picture (`M/d/yy`, `dd.MM.y`, `yyyy-MM-dd`).
+    /// Differs from Windows' picture strings mainly in that single `y` is a full year in ICU
+    /// (whereas `yy` is 2-digit), `L` is standalone month, and `E`/`c`/`e`/`G` are weekday/era words.
+    pub fn parse_icu(pattern: &str) -> Option<DatePattern> {
+        let mut tokens = Vec::new();
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let run = chars[i..].iter().take_while(|&&x| x == c).count();
+            match c {
+                'd' => {
+                    tokens.push(match run {
+                        1 => Token::Field(Field::Day { pad: false }),
+                        2 => Token::Field(Field::Day { pad: true }),
+                        _ => Token::Word,
+                    });
+                    i += run;
+                }
+                'M' | 'L' => {
+                    tokens.push(Token::Field(Field::Month(match run {
+                        1 => Month::Number { pad: false },
+                        2 => Month::Number { pad: true },
+                        3 => Month::Short,
+                        _ => Month::Long,
+                    })));
+                    i += run;
+                }
+                'y' | 'Y' | 'u' => {
+                    // In UTS #35 / ICU, `yy` is the 2-digit year; `y`, `yyy`, `yyyy` are full years.
+                    tokens.push(Token::Field(Field::Year { full: run != 2 }));
+                    i += run;
+                }
+                'G' | 'E' | 'c' | 'e' => {
+                    tokens.push(Token::Word);
+                    i += run;
+                }
+                '\'' => {
+                    let mut text = String::new();
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\'' {
+                            if chars.get(i + 1) == Some(&'\'') {
+                                text.push('\'');
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            break;
+                        }
+                        text.push(chars[i]);
+                        i += 1;
+                    }
+                    if text.is_empty() {
+                        text.push('\'');
+                    }
+                    tokens.push(Token::Text(text));
+                }
+                _ => {
+                    tokens.push(Token::Text(c.to_string()));
+                    i += 1;
+                }
+            }
+        }
+        DatePattern::assemble(tokens)
+    }
+
     /// A Windows date picture (`LOCALE_SSHORTDATE`). `None` when it isn't one numeric date.
     pub fn parse_windows(pattern: &str) -> Option<DatePattern> {
         let mut tokens = Vec::new();
@@ -366,9 +433,9 @@ impl Clock {
                 i += 1;
                 continue;
             }
-            if !quoted && (c == 'h' || c == 'H') {
+            if !quoted && matches!(c, 'h' | 'H' | 'K' | 'k') {
                 let run = chars[i..].iter().take_while(|&&x| x == c).count();
-                clock.h12 = c == 'h';
+                clock.h12 = matches!(c, 'h' | 'K');
                 if clock.h12 {
                     clock.pad12 = run >= 2;
                 } else {

@@ -126,7 +126,10 @@ pub fn run(args: Args) -> ExitCode {
     decibell_video::enable_frame_pool();
 
     let exit_code = Arc::new(AtomicU8::new(0));
-    gpui_platform::application().with_assets(Assets).run({
+    let application = gpui_platform::application().with_assets(Assets);
+    #[cfg(target_os = "macos")]
+    application.on_reopen(crate::macos_menu::handle_reopen);
+    application.run({
         let exit_code = exit_code.clone();
         move |cx| {
             if let Err(error) = start(&args, login, app, exit_code.clone(), cx) {
@@ -237,6 +240,8 @@ fn start(
     cx: &mut App,
 ) -> Result<()> {
     decibell_ui::init(cx, args.theme.unwrap_or_default())?;
+    #[cfg(target_os = "macos")]
+    crate::macos_menu::init(cx);
     // Key labels in the keyboard layout's terms (Settings → Keybinds).
     crate::hotkeys::follow_keyboard_layout(cx);
     // Quitting with a stream on screen: its decoder threads leave before the windows and the

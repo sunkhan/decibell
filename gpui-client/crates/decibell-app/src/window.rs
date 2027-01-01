@@ -44,15 +44,20 @@ fn main_window_options(profile: Option<&std::path::Path>, cx: &App) -> WindowOpt
         // (`_GTK_FRAME_EXTENTS`): without it the visible minimum was 780 × 580. (GPUI's X11 hint
         // is unscaled: at a scale other than 1 the X11 minimum stays off; HANDOFF §5.)
         window_min_size: Some(if cx.compositor_name() == "X11" { outer_window_size(MIN_SIZE) } else { MIN_SIZE }),
-        // The title is what the taskbar and window switcher show. `appears_transparent` is
-        // what gives Windows our title bar instead of the system caption.
+        // The title is what the taskbar and window switcher show. `appears_transparent` gives
+        // Windows and macOS our 32 px title bar instead of the system caption; on macOS the
+        // traffic lights sit centered vertically inside the 32 px bar.
         titlebar: Some(TitlebarOptions {
             title: Some("Decibell".into()),
             appears_transparent: true,
-            traffic_light_position: None,
+            traffic_light_position: cfg!(target_os = "macos").then_some(gpui::point(px(12.), px(10.))),
         }),
         // Linux: no server-side frame; `decibell_ui::window_frame` draws ours.
-        window_decorations: Some(WindowDecorations::Client),
+        // macOS: keep native server decorations (traffic lights, rounded corners, shadow).
+        window_decorations: (!cfg!(target_os = "macos")).then_some(WindowDecorations::Client),
+        // macOS: our TitleBar owns dragging (`start_window_move`) and double-click
+        // (`titlebar_double_click`) so titlebar action buttons never hit macOS 27's click delay.
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         // Wayland: the app id ties the window to its .desktop file (icon, pinning) and is
         // required for `Window::activate_window`. X11: WM_CLASS.
         app_id: Some("decibell".into()),

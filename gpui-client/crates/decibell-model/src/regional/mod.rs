@@ -209,6 +209,20 @@ pub struct Posix<'a> {
     pub grouping: &'a [u8],
 }
 
+/// What macOS `CFLocale` / `CFDateFormatter` / `CFCalendar` give (System Settings → General →
+/// Language & Region, independent of `LANG` / `LC_*` env vars which are unset in `.app` bundles).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MacosSettings<'a> {
+    pub locale_id: &'a str,
+    /// `CFDateFormatterGetFormat` for `kCFDateFormatterShortStyle` date, e.g. `"M/d/yy"`, `"dd.MM.y"`.
+    pub short_date: Option<&'a str>,
+    /// `CFDateFormatterGetFormat` for `kCFDateFormatterShortStyle` time, e.g. `"h:mm a"`, `"HH:mm"`.
+    pub short_time: Option<&'a str>,
+    /// `CFCalendarGetFirstWeekday`: `1` = Sunday, `2` = Monday, …, `7` = Saturday.
+    pub first_weekday_cf: Option<i64>,
+    pub grouping: &'a str,
+    pub decimal: &'a str,
+}
 /// What `GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, …)` gives.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsSettings<'a> {
@@ -333,6 +347,43 @@ impl Regional {
         )
         .into();
         regional
+    }
+
+    /// From macOS System Settings (`CFLocale` / `CFDateFormatter` / `CFCalendar`).
+    pub fn from_macos(settings: MacosSettings<'_>) -> Regional {
+        let date = settings
+            .short_date
+            .and_then(DatePattern::parse_icu)
+            .unwrap_or_else(|| {
+                log::warn!(
+                    "[regional] macOS short date {:?} is not a numeric date: using d MMM yyyy",
+                    settings.short_date
+                );
+                DatePattern::neutral()
+            });
+        let clock = Clock::parse_windows(settings.short_time.unwrap_or(""), None);
+        // CoreFoundation: 1 = Sunday, 2 = Monday, …, 7 = Saturday.
+        let first_weekday = match settings.first_weekday_cf {
+            Some(1) => Weekday::Sun,
+            Some(2) => Weekday::Mon,
+            Some(3) => Weekday::Tue,
+            Some(4) => Weekday::Wed,
+            Some(5) => Weekday::Thu,
+            Some(6) => Weekday::Fri,
+            Some(7) => Weekday::Sat,
+            _ => region_first_weekday(settings.locale_id),
+        };
+        let numbers = if settings.grouping.is_empty() {
+            Numbers::from_windows("", settings.decimal, "0")
+        } else {
+            Numbers::from_windows(settings.grouping, settings.decimal, "3;0")
+        };
+        let origin = if settings.locale_id.is_empty() {
+            "macOS system settings".into()
+        } else {
+            format!("macOS system settings ({})", settings.locale_id).into()
+        };
+        Regional { date, clock, first_weekday, numbers, origin }
     }
 
     /// From Windows' user format settings (also the test hook for that path).

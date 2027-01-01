@@ -1,0 +1,645 @@
+diff --git a/crates/gpui/src/interactive.rs b/crates/gpui/src/interactive.rs
+index ac7642c..3e1f6ec 100644
+--- a/crates/gpui/src/interactive.rs
++++ b/crates/gpui/src/interactive.rs
+@@ -38,6 +38,9 @@ pub enum KeyCode {
+     /// `0xE000` added for an extended key (bit 24): `0x001D` is the left Control,
+     /// `0xE01D` the right one.
+     Windows(u16),
++    /// macOS: the Carbon / AppKit hardware virtual key code (`NSEvent.keyCode`, `kVK_*` in
++    /// `Carbon/HIToolbox/Events.h`, where `0x00` is `KeyA`).
++    Macos(u16),
+ }
+ 
+ /// A physical modifier key that went down or up (see [`ModifiersChangedEvent::key`]).
+diff --git a/crates/gpui_macos/src/events.rs b/crates/gpui_macos/src/events.rs
+index 69f41a7..ea2470a 100644
+--- a/crates/gpui_macos/src/events.rs
++++ b/crates/gpui_macos/src/events.rs
+@@ -134,25 +134,25 @@ pub(crate) unsafe fn platform_input_from_native(
+ 
+         match event_type {
+             NSEventType::FlagsChanged => {
++                let flags = native_event.modifierFlags();
++                let key = modifier_key_from_flags_changed(native_event.keyCode(), flags);
+                 Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                     modifiers: read_modifiers(native_event),
+                     capslock: Capslock {
+-                        on: native_event
+-                            .modifierFlags()
+-                            .contains(NSEventModifierFlags::CapsLock),
++                        on: flags.contains(NSEventModifierFlags::CapsLock),
+                     },
+-                    key: None,
++                    key,
+                 }))
+             }
+             NSEventType::KeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
+                 keystroke: parse_keystroke(native_event),
+                 is_held: native_event.isARepeat(),
+                 prefer_character_input: false,
+-                code: gpui::KeyCode::Unknown,
++                code: gpui::KeyCode::Macos(native_event.keyCode()),
+             })),
+             NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
+                 keystroke: parse_keystroke(native_event),
+-                code: gpui::KeyCode::Unknown,
++                code: gpui::KeyCode::Macos(native_event.keyCode()),
+             })),
+             NSEventType::LeftMouseDown
+             | NSEventType::RightMouseDown
+@@ -512,6 +512,107 @@ fn always_use_command_layout() -> bool {
+     chars_for_modified_key(0, CMD_MOD).is_ascii()
+ }
+ 
++/// Maps a macOS `FlagsChanged` event's hardware `keyCode` and raw modifier flags
++/// (including IOKit's lower-16 device-dependent left/right modifier bits) to a physical
++/// [`gpui::ModifierKey`].
++fn modifier_key_from_flags_changed(
++    key_code: u16,
++    flags: NSEventModifierFlags,
++) -> Option<gpui::ModifierKey> {
++    // IOKit IOLLEvent.h device-dependent modifier masks in the low 16 bits of NSEventModifierFlags.
++    const NX_DEVICELCTLKEYMASK: usize = 0x0001;
++    const NX_DEVICELSHIFTKEYMASK: usize = 0x0002;
++    const NX_DEVICERSHIFTKEYMASK: usize = 0x0004;
++    const NX_DEVICELCMDKEYMASK: usize = 0x0008;
++    const NX_DEVICERCMDKEYMASK: usize = 0x0010;
++    const NX_DEVICELALTKEYMASK: usize = 0x0020;
++    const NX_DEVICERALTKEYMASK: usize = 0x0040;
++    const NX_DEVICERCTLKEYMASK: usize = 0x2000;
++    const DEVICE_MASK: usize = 0xFFFF;
++
++    let raw = flags.bits();
++    let has_device_bits = (raw & DEVICE_MASK) != 0;
++    let pressed = match key_code {
++        // kVK_Control (left) / kVK_RightControl
++        0x3B => {
++            if has_device_bits {
++                (raw & NX_DEVICELCTLKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Control)
++            }
++        }
++        0x3E => {
++            if has_device_bits {
++                (raw & NX_DEVICERCTLKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Control)
++            }
++        }
++        // kVK_Shift (left) / kVK_RightShift
++        0x38 => {
++            if has_device_bits {
++                (raw & NX_DEVICELSHIFTKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Shift)
++            }
++        }
++        0x3C => {
++            if has_device_bits {
++                (raw & NX_DEVICERSHIFTKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Shift)
++            }
++        }
++        // kVK_Option (left) / kVK_RightOption
++        0x3A => {
++            if has_device_bits {
++                (raw & NX_DEVICELALTKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Option)
++            }
++        }
++        0x3D => {
++            if has_device_bits {
++                (raw & NX_DEVICERALTKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Option)
++            }
++        }
++        // kVK_Command (left) / kVK_RightCommand
++        0x37 => {
++            if has_device_bits {
++                (raw & NX_DEVICELCMDKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Command)
++            }
++        }
++        0x36 => {
++            if has_device_bits {
++                (raw & NX_DEVICERCMDKEYMASK) != 0
++            } else {
++                flags.contains(NSEventModifierFlags::Command)
++            }
++        }
++        // kVK_CapsLock
++        0x39 => flags.contains(NSEventModifierFlags::CapsLock),
++        // kVK_Function
++        0x3F => flags.contains(NSEventModifierFlags::Function),
++        _ => return None,
++    };
++
++    Some(gpui::ModifierKey {
++        code: gpui::KeyCode::Macos(key_code),
++        pressed,
++    })
++}
++
++/// What the active macOS keyboard layout types for `code` with no modifiers held
++/// (a dead key yields its spacing accent; control/non-printing keys yield `None`).
++pub(crate) fn key_text_for_keycode(code: u16) -> Option<String> {
++    let text = chars_for_modified_key(code, NO_MOD);
++    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
++}
++
+ const NO_MOD: u32 = 0;
+ const CMD_MOD: u32 = 1;
+ const SHIFT_MOD: u32 = 2;
+diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.rs
+index 68327dd..9abd2e0 100644
+--- a/crates/gpui_macos/src/platform.rs
++++ b/crates/gpui_macos/src/platform.rs
+@@ -25,7 +25,7 @@ use gpui_apple::{
+ use gpui_util::{ResultExt, new_std_command};
+ use itertools::Itertools;
+ use objc2::{
+-    Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
++    Encode, MainThreadMarker, MainThreadOnly, Message, class, msg_send,
+     rc::{Retained, autoreleasepool},
+     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Ivar, Sel},
+     sel,
+@@ -893,6 +893,54 @@ impl Platform for MacPlatform {
+                 panel.setCanCreateDirectories(true);
+                 panel.setResolvesAliases(false);
+ 
++                // Apply the first filter's file types when provided (unless it is a wildcard
++                // "All files" entry, matching the Linux portal and Windows dialog behaviour).
++                if let Some(first_filter) = options.filters.first() {
++                    let is_wildcard = first_filter
++                        .patterns
++                        .iter()
++                        .any(|p| p.as_ref() == "*" || p.as_ref() == "*.*");
++                    if !is_wildcard {
++                        use objc2_uniform_type_identifiers::{
++                            UTType, UTTypeAudio, UTTypeImage, UTTypeMovie, UTTypeText,
++                        };
++                        let mut types: Vec<Retained<UTType>> = Vec::new();
++                        for pattern in &first_filter.patterns {
++                            let ext = pattern
++                                .as_ref()
++                                .trim()
++                                .trim_start_matches('*')
++                                .trim_start_matches('.');
++                            if !ext.is_empty()
++                                && !ext.contains('*')
++                                && let Some(ut) =
++                                    UTType::typeWithFilenameExtension(&NSString::from_str(ext))
++                            {
++                                types.push(ut);
++                            }
++                        }
++                        for mime in &first_filter.mime_types {
++                            let ut = match mime.as_ref().trim() {
++                                "image/*" => Some(unsafe { UTTypeImage.retain() }),
++                                "audio/*" => Some(unsafe { UTTypeAudio.retain() }),
++                                "video/*" => Some(unsafe { UTTypeMovie.retain() }),
++                                "text/*" => Some(unsafe { UTTypeText.retain() }),
++                                other if !other.is_empty() && !other.contains('*') => {
++                                    UTType::typeWithMIMEType(&NSString::from_str(other))
++                                }
++                                _ => None,
++                            };
++                            if let Some(ut) = ut {
++                                types.push(ut);
++                            }
++                        }
++                        if !types.is_empty() {
++                            let allowed = NSArray::from_retained_slice(&types);
++                            panel.setAllowedContentTypes(&allowed);
++                        }
++                    }
++                }
++
+                 let done_tx = Cell::new(Some(done_tx));
+                 let handler = RcBlock::new({
+                     let panel = panel.clone();
+@@ -1171,6 +1219,13 @@ impl Platform for MacPlatform {
+         self.0.lock().keyboard_mapper.clone()
+     }
+ 
++    fn key_text(&self, code: gpui::KeyCode) -> Option<String> {
++        match code {
++            gpui::KeyCode::Macos(vk) => crate::events::key_text_for_keycode(vk),
++            _ => None,
++        }
++    }
++
+     fn app_path(&self) -> Result<PathBuf> {
+         unsafe {
+             let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
+index ef27269..5a9e42c 100644
+--- a/crates/gpui_macos/src/window.rs
++++ b/crates/gpui_macos/src/window.rs
+@@ -22,7 +22,8 @@ use image::RgbaImage;
+ use core_foundation::base::{CFRelease, CFTypeRef};
+ use core_foundation_sys::base::CFEqual;
+ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
+-use core_graphics::display::CGDirectDisplayID;
++use core_graphics::display::{CGDirectDisplayID, CGDisplay};
++use core_graphics::geometry::CGPoint as CoreGraphicsPoint;
+ use ctor::ctor;
+ use futures::channel::oneshot;
+ use gpui_apple::display_link::MetalFrameSource;
+@@ -40,20 +41,21 @@ use objc2::{
+ use objc2_app_kit::NSFilenamesPboardType;
+ use objc2_app_kit::{
+     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
+-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
+-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
+-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
++    NSButton, NSColor, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
++    NSDraggingImageComponentIconKey, NSDraggingItem, NSEvent, NSEventModifierFlags, NSEventType,
++    NSPasteboardTypeString, NSPasteboardTypeURL, NSPasteboardWriting, NSRequestUserAttentionType,
++    NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
++    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
++    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior,
++    NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
++    NSWorkspace,
+ };
+ use objc2_core_graphics::CGColor;
+ use objc2_foundation::{
+     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
+     NSSize, NSString, NSUInteger, NSURL,
+ };
+-use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
++use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder, UTTypeURL};
+ use parking_lot::Mutex;
+ use raw_window_handle as rwh;
+ use smallvec::SmallVec;
+@@ -470,6 +472,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
+             sel!(windowDidResignKey:),
+             window_did_change_key_status as extern "C" fn(_, Sel, *mut AnyObject),
+         );
++        decl.add_method(
++            sel!(windowWillMiniaturize:),
++            window_will_miniaturize as extern "C" fn(_, Sel, *mut AnyObject),
++        );
+         decl.add_method(
+             sel!(windowShouldClose:),
+             window_should_close as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
+@@ -714,9 +720,48 @@ struct MacWindowState {
+     // The parent window if this window is a sheet (Dialog kind)
+     sheet_parent: Option<*mut AnyObject>,
+     native_views: native_views::NativeViews,
++    // Raw relative mouse pointer lock (`PlatformWindow::set_pointer_lock`).
++    pointer_lock: Option<Box<dyn FnMut(f32, f32)>>,
++    pointer_lock_gen: u64,
++    pointer_lock_hidden: bool,
++    // Visible cursor confinement rectangle in window-local logical pixels.
++    cursor_clip: Option<Bounds<Pixels>>,
+ }
+ 
+ impl MacWindowState {
++    fn release_pointer_lock(&mut self) {
++        self.pointer_lock = None;
++        self.pointer_lock_gen = self.pointer_lock_gen.wrapping_add(1);
++        if self.pointer_lock_hidden {
++            let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(true);
++            NSCursor::unhide();
++            self.pointer_lock_hidden = false;
++            self.cursor_visible.store(true, Ordering::Relaxed);
++        }
++    }
++
++    fn release_cursor_clip(&mut self) {
++        self.cursor_clip = None;
++    }
++
++    /// Warps the global cursor to a window-local top-left logical point (`GPUI` coordinates).
++    fn warp_cursor_window_point(&self, pt: Point<Pixels>) {
++        let Some(mtm) = crate::main_thread_marker() else {
++            return;
++        };
++        let content_h = f32::from(self.content_size().height) as f64;
++        let win_pt = NSPoint::new(f32::from(pt.x) as f64, content_h - f32::from(pt.y) as f64);
++        let screen_pt = self.native_window().convertPointToScreen(win_pt);
++        let primary_h = NSScreen::screens(mtm)
++            .firstObject()
++            .map(|s| s.frame().size.height)
++            .unwrap_or(0.0);
++        if primary_h > 0.0 {
++            let cg_pt = CoreGraphicsPoint::new(screen_pt.x, primary_h - screen_pt.y);
++            let _ = CGDisplay::warp_mouse_cursor_position(cg_pt);
++        }
++    }
++
+     fn move_traffic_light(&mut self) {
+         if !self.native_titlebar_visible {
+             self.update_native_titlebar_visibility();
+@@ -1221,6 +1266,10 @@ impl MacWindow {
+                 accesskit_adapter: None,
+                 sheet_parent: None,
+                 native_views: native_views::NativeViews::default(),
++                pointer_lock: None,
++                pointer_lock_gen: 0,
++                pointer_lock_hidden: false,
++                cursor_clip: None,
+             }));
+             let mut window = Self(state, marker, metal_frames);
+ 
+@@ -2395,10 +2444,140 @@ impl PlatformWindow for MacWindow {
+         }
+     }
+ 
++    fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        let mut lock = self.0.lock();
++        if let Some(callback) = on_delta {
++            if !lock.native_window().isKeyWindow() || lock.closed.load(Ordering::Acquire) {
++                lock.release_pointer_lock();
++                return;
++            }
++            // Center the cursor inside the window before decoupling so clicks remain
++            // routed to this window rather than an adjacent app or monitor.
++            let size = lock.content_size();
++            lock.warp_cursor_window_point(point(size.width * 0.5, size.height * 0.5));
++            if !lock.pointer_lock_hidden {
++                let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(false);
++                NSCursor::hide();
++                lock.pointer_lock_hidden = true;
++                lock.cursor_visible.store(false, Ordering::Relaxed);
++            }
++            lock.pointer_lock_gen = lock.pointer_lock_gen.wrapping_add(1);
++            lock.pointer_lock = Some(callback);
++        } else {
++            lock.release_pointer_lock();
++        }
++    }
++
++    fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        let pos = bounds.map(|_| self.mouse_position());
++        let mut lock = self.0.lock();
++        if let Some(clip) = bounds {
++            if !lock.native_window().isKeyWindow() || lock.closed.load(Ordering::Acquire) {
++                lock.cursor_clip = None;
++                return;
++            }
++            lock.cursor_clip = Some(clip);
++            if lock.pointer_lock.is_none()
++                && let Some(pos) = pos
++            {
++                let cx = pos.x.clamp(clip.left(), clip.right());
++                let cy = pos.y.clamp(clip.top(), clip.bottom());
++                if cx != pos.x || cy != pos.y {
++                    lock.warp_cursor_window_point(point(cx, cy));
++                }
++            }
++        } else {
++            lock.release_cursor_clip();
++        }
++    }
++
+     fn can_start_external_drag(&self) -> bool {
+         true
+     }
+ 
++    fn start_external_url_drag(&self, url: &str, title: Option<&str>) -> bool {
++        if url.is_empty() {
++            return false;
++        }
++        let (native_view, native_window, last_left_mouse_down_event) = {
++            let state = self.0.lock();
++            (
++                state.native_view.as_ptr(),
++                state.native_window,
++                state.last_left_mouse_down_event.clone(),
++            )
++        };
++        let Some(last_left_mouse_down_event) = last_left_mouse_down_event else {
++            log::warn!("start_external_url_drag declined: no retained left mouse down event");
++            return false;
++        };
++
++        unsafe {
++            let event: *mut AnyObject = Retained::as_ptr(&last_left_mouse_down_event)
++                .cast_mut()
++                .cast();
++            let location: NSPoint = msg_send![event, locationInWindow];
++            let frame = NSRect::new(
++                NSPoint::new(location.x - 16., location.y - 16.),
++                NSSize::new(32., 32.),
++            );
++
++            // Create an NSPasteboardItem carrying public.url, public.url-name, and plain text
++            // so browsers, tab bars, bookmarks, and editors all accept the dropped link.
++            let pb_item: *mut AnyObject = msg_send![class!(NSPasteboardItem), new];
++            if pb_item.is_null() {
++                return false;
++            }
++            let ns_url_str = NSString::from_str(url);
++            let _: Bool =
++                msg_send![pb_item, setString: &*ns_url_str, forType: NSPasteboardTypeURL];
++            let _: Bool =
++                msg_send![pb_item, setString: &*ns_url_str, forType: NSPasteboardTypeString];
++            let label = title.filter(|t| !t.is_empty()).unwrap_or(url);
++            let ns_title = NSString::from_str(label);
++            let url_name_type = NSString::from_str("public.url-name");
++            let _: Bool =
++                msg_send![pb_item, setString: &*ns_title, forType: &*url_name_type];
++
++            let drag_item_raw: *mut AnyObject = msg_send![class!(NSDraggingItem), alloc];
++            let drag_item_ptr: *mut NSDraggingItem =
++                msg_send![drag_item_raw, initWithPasteboardWriter: pb_item];
++            let _: () = msg_send![pb_item, release];
++            let Some(drag_item) = Retained::from_raw(drag_item_ptr) else {
++                return false;
++            };
++
++            let provider = RcBlock::new(move || {
++                let component = NSDraggingImageComponent::draggingImageComponentWithKey(
++                    NSDraggingImageComponentIconKey,
++                );
++                let workspace = NSWorkspace::sharedWorkspace();
++                let icon = workspace.iconForContentType(UTTypeURL);
++                component.setContents(Some(&icon));
++                component.setFrame(NSRect::new(NSPoint::new(0., 0.), NSSize::new(32., 32.)));
++                let components = NSArray::from_slice(&[&*component]);
++                NonNull::new_unchecked(Retained::autorelease_return(components))
++            });
++            drag_item.setDraggingFrame(frame);
++            drag_item.setImageComponentsProvider(Some(&provider));
++
++            let dragging_items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
++            let _: () = msg_send![dragging_items, addObject: Retained::as_ptr(&drag_item)];
++
++            let session: *mut AnyObject = msg_send![
++                native_view,
++                beginDraggingSessionWithItems: dragging_items,
++                event: event,
++                source: native_window
++            ];
++            let started = !session.is_null();
++            if started {
++                self.0.lock().synthetic_drag_counter += 1;
++            }
++            started
++        }
++    }
++
+     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+         let ExternalDragPayload::Files(paths) = payload;
+         if paths.entries().is_empty() {
+@@ -3054,6 +3233,59 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+     let mut lock = window_state.as_ref().lock();
+     let window_height = lock.content_size().height;
+     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
++    // Raw relative mouse lock bypasses GPUI hit-testing, layout, and repaints entirely.
++    if matches!(
++        native_event_type,
++        NSEventType::MouseMoved
++            | NSEventType::LeftMouseDragged
++            | NSEventType::RightMouseDragged
++            | NSEventType::OtherMouseDragged
++    ) && lock.pointer_lock.is_some()
++    {
++        if let Some(ev) = unsafe { native_event.cast::<NSEvent>().as_ref() } {
++            let dx = ev.deltaX() as f32;
++            let dy = ev.deltaY() as f32;
++            if dx != 0.0 || dy != 0.0 {
++                let lock_gen = lock.pointer_lock_gen;
++                if let Some(mut cb) = lock.pointer_lock.take() {
++                    drop(lock);
++                    cb(dx, dy);
++                    let mut lock = window_state.as_ref().lock();
++                    if lock.pointer_lock.is_none()
++                        && lock.pointer_lock_gen == lock_gen
++                        && !lock.closed.load(Ordering::Acquire)
++                    {
++                        lock.pointer_lock = Some(cb);
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    // Visible cursor confinement (`PlatformWindow::set_cursor_clip`).
++    let mut clamped_mouse_pos: Option<Point<Pixels>> = None;
++    if matches!(
++        native_event_type,
++        NSEventType::MouseMoved
++            | NSEventType::LeftMouseDragged
++            | NSEventType::RightMouseDragged
++            | NSEventType::OtherMouseDragged
++    ) && let Some(clip) = lock.cursor_clip
++    {
++        if let Some(ev) = unsafe { native_event.cast::<NSEvent>().as_ref() } {
++            let loc = ev.locationInWindow();
++            let pos = point(px(loc.x as f32), window_height - px(loc.y as f32));
++            let cx = pos.x.clamp(clip.left(), clip.right());
++            let cy = pos.y.clamp(clip.top(), clip.bottom());
++            if cx != pos.x || cy != pos.y {
++                let clamped = point(cx, cy);
++                lock.warp_cursor_window_point(clamped);
++                clamped_mouse_pos = Some(clamped);
++            }
++        }
++    }
++
+     match native_event_type {
+         NSEventType::LeftMouseDown => {
+             // AppKit owns `native_event` for the callback; retain it so the drag session can still
+@@ -3068,17 +3300,22 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+     let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+ 
+     if let Some(mut event) = event {
++        if let (Some(clamped), PlatformInput::MouseMove(move_ev)) = (clamped_mouse_pos, &mut event) {
++            move_ev.position = clamped;
++        }
+         // AppKit unhides the cursor on the next mouse movement; mirror that here.
+-        if matches!(
+-            event,
+-            PlatformInput::MouseMove(_)
+-                | PlatformInput::MouseDown(_)
+-                | PlatformInput::MouseUp(_)
+-                | PlatformInput::MousePressure(_)
+-                | PlatformInput::MouseExited(_)
+-                | PlatformInput::Scroll(_)
+-                | PlatformInput::Pinch(_)
+-        ) {
++        if !lock.pointer_lock_hidden
++            && matches!(
++                event,
++                PlatformInput::MouseMove(_)
++                    | PlatformInput::MouseDown(_)
++                    | PlatformInput::MouseUp(_)
++                    | PlatformInput::MousePressure(_)
++                    | PlatformInput::MouseExited(_)
++                    | PlatformInput::Scroll(_)
++                    | PlatformInput::Pinch(_)
++            )
++        {
+             lock.cursor_visible.store(true, Ordering::Relaxed);
+         }
+ 
+@@ -3181,16 +3418,18 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
+             PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                 modifiers,
+                 capslock,
+-                ..
++                key,
+             }) => {
+                 // Only raise modifiers changed event when they have actually changed
++                // (including distinct left/right physical modifier transitions).
+                 if let Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                     modifiers: prev_modifiers,
+                     capslock: prev_capslock,
+-                    ..
++                    key: prev_key,
+                 })) = &lock.previous_modifiers_changed_event
+                     && prev_modifiers == modifiers
+                     && prev_capslock == capslock
++                    && prev_key == key
+                 {
+                     return;
+                 }
+@@ -3403,12 +3642,24 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
+         .detach();
+ }
+ 
++extern "C" fn window_will_miniaturize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
++    let window_state = unsafe { get_window_state(this) };
++    let mut lock = window_state.lock();
++    lock.release_pointer_lock();
++    lock.release_cursor_clip();
++}
++
+ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
+     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+     let window_state = unsafe { get_window_state(this) };
+-    let lock = window_state.lock();
++    let mut lock = window_state.lock();
+     let is_active = lock.native_window().isKeyWindow();
+ 
++    if !is_active {
++        lock.release_pointer_lock();
++        lock.release_cursor_clip();
++    }
++
+     // AppKit also unhides the cursor on activation changes, so mirror that here.
+     lock.cursor_visible.store(true, Ordering::Relaxed);
+ 
+@@ -3510,6 +3761,8 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
+             let window_state = get_window_state(this);
+             let mut lock = window_state.as_ref().lock();
+             lock.closed.store(true, Ordering::Release);
++            lock.release_pointer_lock();
++            lock.release_cursor_clip();
+             (
+                 lock.close_callback.take(),
+                 lock.simple_fullscreen_state.take(),

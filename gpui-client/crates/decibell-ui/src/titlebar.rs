@@ -80,7 +80,7 @@ impl RenderOnce for TitleBar {
             // On Windows the drag area is the system's caption (`HTCAPTION`): moving, the
             // double-click that maximises and restores, snapping and the right-click window
             // menu are Windows' own, and a second `zoom_window` here would undo a restore.
-            .when(own_controls && !cfg!(target_os = "windows"), |bar| {
+            .when(own_controls && !cfg!(any(target_os = "windows", target_os = "macos")), |bar| {
                 bar.on_mouse_down(MouseButton::Left, |event, window, _| {
                     if event.click_count == 2 {
                         window.zoom_window();
@@ -92,12 +92,31 @@ impl RenderOnce for TitleBar {
                     window.show_window_menu(event.position);
                 })
             })
+            // On macOS, `app_owns_titlebar_drag` gives titlebar action buttons zero click delay
+            // and delegates dragging + system double-click behaviour (zoom/minimize) here.
+            .when(cfg!(target_os = "macos"), |bar| {
+                bar.on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+            })
             .child(
-                Label::new(self.title)
-                    .font(FontRole::Channel)
-                    .size(12.)
-                    .weight(500.)
-                    .color(theme.color_text_secondary),
+                div()
+                    .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |title| {
+                        // Keep the centred title clear of macOS traffic lights (x ≈ 12..68 px).
+                        title.px(px(78.))
+                    })
+                    .overflow_hidden()
+                    .child(
+                        Label::new(self.title)
+                            .font(FontRole::Channel)
+                            .size(12.)
+                            .weight(500.)
+                            .color(theme.color_text_secondary),
+                    ),
             )
             .child(
                 div()

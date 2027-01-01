@@ -12,7 +12,7 @@ use super::Regional;
 
 /// The locale name glibc resolves for `category`: `LC_ALL`, else the category, else `LANG`, else
 /// C (an empty variable counts as unset).
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub(crate) fn locale_name(category: &str, var: &dyn Fn(&str) -> Option<String>) -> String {
     ["LC_ALL", category, "LANG"]
         .iter()
@@ -25,7 +25,7 @@ pub fn is_c_locale(name: &str) -> bool {
     name == "C" || name == "POSIX" || name.starts_with("C.") || name.starts_with("C@") || name.starts_with("POSIX.")
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn read() -> Regional {
     let var = |name: &str| std::env::var(name).ok();
     let time_name = locale_name("LC_TIME", &var);
@@ -62,7 +62,7 @@ pub(crate) fn read() -> Regional {
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod unix {
     use std::ffi::CStr;
 
@@ -173,6 +173,204 @@ mod unix {
             {
                 Some(super::super::region_first_weekday(name))
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read() -> Regional {
+    macos::read_system()
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{CStr, c_char, c_void};
+
+    use super::{Regional, super::MacosSettings};
+
+    type CFTypeRef = *const c_void;
+    type CFLocaleRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDateFormatterRef = *const c_void;
+    type CFCalendarRef = *const c_void;
+    type CFIndex = isize;
+
+    const K_CF_DATE_FORMATTER_NO_STYLE: CFIndex = 0;
+    const K_CF_DATE_FORMATTER_SHORT_STYLE: CFIndex = 1;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFLocaleDecimalSeparator: CFStringRef;
+        static kCFLocaleGroupingSeparator: CFStringRef;
+
+        fn CFLocaleCopyCurrent() -> CFLocaleRef;
+        fn CFLocaleGetIdentifier(locale: CFLocaleRef) -> CFStringRef;
+        fn CFLocaleGetValue(locale: CFLocaleRef, key: CFStringRef) -> CFTypeRef;
+
+        fn CFDateFormatterCreate(
+            allocator: CFTypeRef,
+            locale: CFLocaleRef,
+            date_style: CFIndex,
+            time_style: CFIndex,
+        ) -> CFDateFormatterRef;
+        fn CFDateFormatterGetFormat(formatter: CFDateFormatterRef) -> CFStringRef;
+
+        fn CFCalendarCopyCurrent() -> CFCalendarRef;
+        fn CFCalendarGetFirstWeekday(calendar: CFCalendarRef) -> CFIndex;
+
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    struct OwnedCf(CFTypeRef);
+
+    impl OwnedCf {
+        fn new(ptr: CFTypeRef) -> Option<Self> {
+            (!ptr.is_null()).then_some(Self(ptr))
+        }
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedCf {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null CoreFoundation object owned by this guard.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        // SAFETY: `s` is a valid non-null CFStringRef.
+        let len = unsafe { CFStringGetLength(s) };
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) } + 1;
+        if max_bytes <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; max_bytes as usize];
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr().cast::<c_char>(),
+                max_bytes,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` writes a NUL-terminated UTF-8 string on success.
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
+        Some(cstr.to_string_lossy().into_owned())
+    }
+
+    pub fn read_system() -> Regional {
+        // SAFETY: CoreFoundation Copy/Create calls are thread-safe and owned by `OwnedCf`.
+        let Some(locale) = OwnedCf::new(unsafe { CFLocaleCopyCurrent() }) else {
+            return Regional::neutral();
+        };
+        let locale_id = cf_string_to_rust(unsafe { CFLocaleGetIdentifier(locale.as_ptr()) })
+            .unwrap_or_default();
+
+        let short_date = OwnedCf::new(unsafe {
+            CFDateFormatterCreate(
+                std::ptr::null(),
+                locale.as_ptr(),
+                K_CF_DATE_FORMATTER_SHORT_STYLE,
+                K_CF_DATE_FORMATTER_NO_STYLE,
+            )
+        })
+        .and_then(|fmt| cf_string_to_rust(unsafe { CFDateFormatterGetFormat(fmt.as_ptr()) }));
+
+        let short_time = OwnedCf::new(unsafe {
+            CFDateFormatterCreate(
+                std::ptr::null(),
+                locale.as_ptr(),
+                K_CF_DATE_FORMATTER_NO_STYLE,
+                K_CF_DATE_FORMATTER_SHORT_STYLE,
+            )
+        })
+        .and_then(|fmt| cf_string_to_rust(unsafe { CFDateFormatterGetFormat(fmt.as_ptr()) }));
+
+        let first_weekday_cf = OwnedCf::new(unsafe { CFCalendarCopyCurrent() })
+            .map(|cal| unsafe { CFCalendarGetFirstWeekday(cal.as_ptr()) as i64 });
+
+        let decimal = cf_string_to_rust(unsafe {
+            CFLocaleGetValue(locale.as_ptr(), kCFLocaleDecimalSeparator)
+        })
+        .unwrap_or_else(|| ".".into());
+
+        let grouping = cf_string_to_rust(unsafe {
+            CFLocaleGetValue(locale.as_ptr(), kCFLocaleGroupingSeparator)
+        })
+        .unwrap_or_default();
+
+        Regional::from_macos(MacosSettings {
+            locale_id: &locale_id,
+            short_date: short_date.as_deref(),
+            short_time: short_time.as_deref(),
+            first_weekday_cf,
+            grouping: &grouping,
+            decimal: &decimal,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::regional::Date;
+        use crate::stores::settings::TimeFormat;
+
+        #[test]
+        fn reads_live_macos_system_settings() {
+            let r = read_system();
+            let d = Date::new(2026, 11, 7);
+            assert!(!r.short_date(d).is_empty());
+            assert!(!r.time(14, 32, TimeFormat::Auto).is_empty());
+            assert!(!r.decimal(1234.5, 1).is_empty());
+        }
+
+        #[test]
+        fn parses_icu_short_date_and_time_patterns() {
+            // German macOS: `dd.MM.yy` or `dd.MM.y`, `HH:mm`, Monday first (`2`).
+            let de = Regional::from_macos(MacosSettings {
+                locale_id: "de_DE",
+                short_date: Some("dd.MM.y"),
+                short_time: Some("HH:mm"),
+                first_weekday_cf: Some(2),
+                grouping: ".",
+                decimal: ",",
+            });
+            assert_eq!(de.short_date(Date::new(2026, 11, 7)), "07.11.2026");
+            assert_eq!(de.time(14, 32, TimeFormat::Auto), "14:32");
+            assert_eq!(de.first_weekday(), chrono::Weekday::Mon);
+            assert_eq!(de.decimal(1234567.5, 1), "1.234.567,5");
+
+            // US macOS: `M/d/yy`, `h:mm a`, Sunday first (`1`).
+            let us = Regional::from_macos(MacosSettings {
+                locale_id: "en_US",
+                short_date: Some("M/d/yy"),
+                short_time: Some("h:mm a"),
+                first_weekday_cf: Some(1),
+                grouping: ",",
+                decimal: ".",
+            });
+            assert_eq!(us.short_date(Date::new(2026, 11, 7)), "11/7/26");
+            assert_eq!(us.time(14, 32, TimeFormat::Auto), "2:32 PM");
+            assert_eq!(us.first_weekday(), chrono::Weekday::Sun);
+            assert_eq!(us.decimal(1234567.5, 1), "1,234,567.5");
         }
     }
 }

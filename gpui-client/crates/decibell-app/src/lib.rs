@@ -42,6 +42,8 @@ pub mod joins;
 #[cfg(feature = "dev")]
 pub mod layout_selftest;
 pub mod logging;
+#[cfg(target_os = "macos")]
+pub mod macos_menu;
 pub mod registry;
 #[cfg(feature = "dev")]
 pub mod render_cost;

@@ -199,6 +199,7 @@ pub fn code_of(code: gpui::KeyCode) -> Option<&'static str> {
     type Table = HashMap<u16, &'static str>;
     static EVDEV: OnceLock<Table> = OnceLock::new();
     static WINDOWS: OnceLock<Table> = OnceLock::new();
+    static MACOS: OnceLock<Table> = OnceLock::new();
     let table = |number: fn(&str) -> Option<u16>| -> Table {
         // The first name wins where two share a number, as in the core's own lookups.
         let mut table = Table::new();
@@ -212,6 +213,7 @@ pub fn code_of(code: gpui::KeyCode) -> Option<&'static str> {
     match code {
         gpui::KeyCode::Evdev(code) => EVDEV.get_or_init(|| table(keys::evdev_code)).get(&code).copied(),
         gpui::KeyCode::Windows(code) => WINDOWS.get_or_init(|| table(keys::win_scancode)).get(&code).copied(),
+        gpui::KeyCode::Macos(code) => MACOS.get_or_init(|| table(keys::macos_keycode)).get(&code).copied(),
         gpui::KeyCode::Unknown => None,
     }
 }
@@ -348,9 +350,15 @@ pub const LAYOUT_CODES: &[&str] = &[
 ];
 
 /// The platform's code for a key name (the inverse of [`code_of`]): the evdev code on Linux, the
-/// scan code on Windows.
+/// scan code on Windows, or the Carbon virtual keycode on macOS.
 pub fn physical_code(name: &str) -> Option<gpui::KeyCode> {
-    if cfg!(windows) { keys::win_scancode(name).map(gpui::KeyCode::Windows) } else { keys::evdev_code(name).map(gpui::KeyCode::Evdev) }
+    if cfg!(windows) {
+        keys::win_scancode(name).map(gpui::KeyCode::Windows)
+    } else if cfg!(target_os = "macos") {
+        keys::macos_keycode(name).map(gpui::KeyCode::Macos)
+    } else {
+        keys::evdev_code(name).map(gpui::KeyCode::Evdev)
+    }
 }
 
 /// What the keyboard layout types on each writing-system key (`loadKeyboardLayout`'s map), set by
@@ -1136,7 +1144,16 @@ mod tests {
         set_layout_map(Vec::new());
         assert_eq!(labels, ["Z", "Y", "SS", "\u{b4}", "&", "'", "/", "Space", "Q"]);
         assert_eq!(key_label("KeyY"), "Y", "no map: the US letter");
-        assert_eq!(physical_code("KeyY"), Some(if cfg!(windows) { gpui::KeyCode::Windows(0x15) } else { gpui::KeyCode::Evdev(21) }));
+        assert_eq!(
+            physical_code("KeyY"),
+            Some(if cfg!(windows) {
+                gpui::KeyCode::Windows(0x15)
+            } else if cfg!(target_os = "macos") {
+                gpui::KeyCode::Macos(0x10)
+            } else {
+                gpui::KeyCode::Evdev(21)
+            })
+        );
         assert!(LAYOUT_CODES.iter().all(|c| physical_code(c).is_some()), "every writing-system key has a physical code");
     }
 }
