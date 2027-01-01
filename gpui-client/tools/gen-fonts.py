@@ -6,7 +6,7 @@ snaps to named instances; gpui-client/docs/gpui-notes.md §5.3) and its font que
 So every (family, width, weight) the renderer draws becomes one static TTF here, and each width
 gets its own family name, with ordinary weight classes inside:
 
-    Decibell Plex               IBM Plex Sans at wdth 100                           400 500 600 700
+    Decibell Plex               IBM Plex Sans at wdth 100                           400 450 500 600 700
     Decibell Mono               JetBrains Mono (already static), renamed            400 500 600 700
 
 A family name must not contain a weight, width or slope word; OS/2 fsSelection bit 8 (the
@@ -33,12 +33,13 @@ FONTS = ROOT / "assets" / "fonts"
 OUT = FONTS / "static"
 TABLE = ROOT / "crates" / "decibell-ui" / "src" / "fonts_generated.rs"
 
-WEIGHT_NAMES = {400: "Regular", 500: "Medium", 600: "SemiBold", 700: "Bold"}
+WEIGHT_NAMES = {400: "Regular", 450: "Text", 500: "Medium", 600: "SemiBold", 700: "Bold"}
+PLEX_WEIGHTS = (400, 450, 500, 600, 700)
 UI_WEIGHTS = (400, 500, 600, 700)
 
 # (family, file stem, source file, pinned axes or None for a static source, weights)
 FAMILIES = [
-    ("Decibell Plex", "DecibellPlex", "IBMPlexSansVariable.ttf", {"wdth": 100}, UI_WEIGHTS),
+    ("Decibell Plex", "DecibellPlex", "IBMPlexSansVariable.ttf", {"wdth": 100}, PLEX_WEIGHTS),
     ("Decibell Mono", "DecibellMono", "JetBrainsMono-{style}.ttf", None, UI_WEIGHTS),
 ]
 

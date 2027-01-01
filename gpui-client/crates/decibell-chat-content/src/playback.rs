@@ -95,6 +95,9 @@ pub struct Playback {
     /// search results): its time is mirrored while the lists' verdict or any of these says shown.
     audio_shown_by: std::collections::HashSet<gpui::EntityId>,
     focus: FocusHandle,
+    /// Set when a video opens or toggles fullscreen so the mounted stage claims keyboard focus
+    /// once on its next render without stealing focus later when the user clicks the composer.
+    video_focus_pending: std::cell::Cell<bool>,
     /// The audio cards' focus (`tabIndex={-1}` on `AudioItem`'s wrapper): one handle, tracked by
     /// the card that was pressed last.
     audio_focus: FocusHandle,
@@ -276,6 +279,7 @@ impl Playback {
                 audio_visible: true,
                 audio_shown_by: std::collections::HashSet::new(),
                 focus: cx.focus_handle(),
+                video_focus_pending: std::cell::Cell::new(false),
                 audio_focus: cx.focus_handle(),
                 audio_focused: None,
                 audio_failed: None,
@@ -447,6 +451,7 @@ impl Playback {
         self.drag = None;
         self.video_visible = true;
         self.video = active.map(|media| self.open(&media, true, cx));
+        self.video_focus_pending.set(self.video.is_some());
         if self.video.is_none() && self.fullscreen {
             self.fullscreen = false;
         }
@@ -778,6 +783,13 @@ impl Playback {
         }
     }
 
+    /// Moves keyboard focus to the active video stage so hotkeys (Space, arrows, F, Escape)
+    /// work immediately without needing an extra click on the picture.
+    pub fn focus_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_focus_pending.set(true);
+        window.focus(&self.focus, cx);
+    }
+
     /// The audio cards' focus handle, and the card that tracks it.
     pub fn audio_focus(&self) -> (&FocusHandle, Option<i64>) {
         (&self.audio_focus, self.audio_focused)
@@ -828,6 +840,7 @@ impl Playback {
     }
 
     fn toggle_video(&mut self, cx: &mut Context<Self>) {
+        self.click_timer = None;
         if let Some(video) = &self.video {
             video.player.toggle();
         }
@@ -861,6 +874,8 @@ impl Playback {
         }
         if let Some(video) = &self.video {
             video.player.set_visible(on || self.video_visible);
+            self.video_focus_pending.set(true);
+            window.focus(&self.focus, cx);
         }
         self.timers(cx);
         self.sync_default_output_watch();
@@ -871,13 +886,15 @@ impl Playback {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(video) = &self.video else { return false };
         match event.keystroke.key.as_str() {
-            "space" => self.toggle_video(cx),
+            "space" if !event.is_held => self.toggle_video(cx),
+            "space" => {}
             key @ ("left" | "right") => {
                 let delta = if key == "right" { 5_000_000 } else { -5_000_000 };
                 let target = (video.player.position() + delta).clamp(0, video.status.duration.max(0));
                 self.seek_video(target, cx);
             }
-            "f" => self.set_fullscreen(!self.fullscreen, window, cx),
+            "f" if !event.is_held => self.set_fullscreen(!self.fullscreen, window, cx),
+            "f" => {}
             "escape" if self.fullscreen => self.set_fullscreen(false, window, cx),
             _ => return false,
         }
@@ -885,6 +902,12 @@ impl Playback {
     }
 
     fn click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI also synthesizes `ClickEvent::Keyboard` on Space/Enter key-up for focused elements
+        // with `on_click`. `key()` already handles Space on key-down, so letting keyboard clicks
+        // schedule the 220 ms `CLICK` timer would toggle playback a second time right after pause.
+        if matches!(event, ClickEvent::Keyboard(_)) {
+            return;
+        }
         if event.click_count() >= 2 {
             // The second click cancels the first one's toggle and goes fullscreen instead.
             self.click_timer = None;
@@ -1204,13 +1227,17 @@ pub fn video_stage(
     let state = playback.read(cx);
     state.controls_drawn.set(shown);
     let StageFacts { playing, server, filename, duration, position, failed, picture } = state.stage_facts(attachment, corners)?;
-    let theme = cx.theme();
     let black = gpui::black();
     let progress = if duration > 0 { position as f32 / duration as f32 } else { 0. };
     let (volume, muted, _, _) = state.volumes;
     let shown_volume = if muted { 0. } else { volume as f32 };
     let focus = state.focus.clone();
+    let focus_now = state.video_focus_pending.replace(false);
     let is_fullscreen = state.fullscreen;
+    if focus_now {
+        window.focus(&focus, cx);
+    }
+    let theme = cx.theme();
 
     let mut stage = div()
         .id(("media-stage", attachment as u64))
@@ -1230,14 +1257,19 @@ pub fn video_stage(
         .cursor_pointer()
         .children(picture.map(|picture| div().absolute().inset_0().child(picture)));
     {
-        let playback = playback.clone();
         let focus = focus.clone();
-        stage = stage.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            // `onMouseDownCapture`: the keys go to the player that was clicked.
-            window.focus(&focus, cx);
-            cx.stop_propagation();
-            let _ = &playback;
-        });
+        stage = stage
+            .capture_any_mouse_down(move |event, window, cx| {
+                // Capture phase (`onMouseDownCapture`): pressing any control (fullscreen, play,
+                // seek, mute, download) or the picture itself moves keyboard focus to the player
+                // before the control stops propagation.
+                if event.button == MouseButton::Left {
+                    window.focus(&focus, cx);
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
     }
     {
         let playback = playback.clone();
@@ -1251,6 +1283,7 @@ pub fn video_stage(
         let playback = playback.clone();
         stage = stage.on_key_down(move |event, window, cx| {
             if playback.update(cx, |playback, cx| playback.key(event, window, cx)) {
+                window.prevent_default();
                 cx.stop_propagation();
             }
         });
@@ -1530,5 +1563,210 @@ impl Render for FullscreenLayer {
             .bg(gpui::black())
             .children(stage)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyCode, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    /// Blocking dummy source so `Player::open` stays in `Phase::Loading` (controls visible,
+    /// no real decode/audio device) until dropped at the end of the test.
+    struct HoldSource(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Read for HoldSource {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            while !self.0.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed"))
+        }
+    }
+
+    impl Seek for HoldSource {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    struct VideoFocusHarness {
+        attachment: i64,
+        composer_focus: FocusHandle,
+        composer_keys: Rc<RefCell<Vec<String>>>,
+        fs_layer: Entity<FullscreenLayer>,
+        _playback_sub: Subscription,
+    }
+
+    impl Render for VideoFocusHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let style = ContentStyle::get(cx, 1.);
+            let keys = self.composer_keys.clone();
+            let stage = video_stage(self.attachment, None, Corners::default(), false, &style, window, cx);
+            div()
+                .relative()
+                .size(px(640.))
+                .flex()
+                .flex_col()
+                .child(div().w(px(640.)).h(px(400.)).children(stage))
+                .child(
+                    div()
+                        .id("fake-composer")
+                        .track_focus(&self.composer_focus)
+                        .w(px(640.))
+                        .h(px(40.))
+                        .on_key_down(move |e: &KeyDownEvent, _, _| {
+                            keys.borrow_mut().push(e.keystroke.key.clone());
+                        }),
+                )
+                .child(self.fs_layer.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn video_focuses_on_open_and_fullscreen_button_click(cx: &mut TestAppContext) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_provider = stop.clone();
+        let composer_keys = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let model = cx.update(|cx| {
+            decibell_ui::Theme::init(cx, decibell_theme::ThemeId::default());
+            decibell_harness::probes::enable_for_selftest();
+            let engine = decibell_text::Engine::global(cx);
+            cx.set_global(crate::Shared { engine, fixture: true });
+            let model = decibell_model::Model::init(cx, None);
+            Playback::init(cx);
+            let playback = Playback::global(cx).expect("playback initialized");
+            playback.update(cx, |p, _| {
+                p.set_source_provider(Rc::new(move |_, _, _| {
+                    Some(Box::new(HoldSource(stop_for_provider.clone())))
+                }));
+            });
+            model
+        });
+
+        let (view, wcx) = cx.add_window_view({
+            let composer_keys = composer_keys.clone();
+            move |_, cx| {
+                let playback = Playback::global(cx).expect("playback");
+                let sub = cx.observe(&playback, |_, _, cx| cx.notify());
+                let fs_layer = cx.new(FullscreenLayer::new);
+                VideoFocusHarness {
+                    attachment: 42,
+                    composer_focus: cx.focus_handle(),
+                    composer_keys,
+                    fs_layer,
+                    _playback_sub: sub,
+                }
+            }
+        });
+        wcx.run_until_parked();
+
+        // Start with the composer focused (the normal state in a text channel).
+        wcx.update(|window, cx| {
+            let composer = view.read(cx).composer_focus.clone();
+            window.focus(&composer, cx);
+        });
+        wcx.run_until_parked();
+        assert!(wcx.update(|window, cx| view.read(cx).composer_focus.is_focused(window)));
+
+        // 1. Opening a video immediately claims focus for the video stage.
+        let media = ActiveMedia {
+            attachment_id: 42,
+            server: ServerId::from_central(1),
+            channel: ChannelId::from("general"),
+            filename: "clip.mp4".into(),
+            width: 640,
+            height: 360,
+        };
+        wcx.update(|_, cx| {
+            model.chat.video.update(cx, |v, cx| v.set_active(Some(media), cx));
+        });
+        wcx.run_until_parked();
+        assert!(
+            wcx.update(|window, cx| Playback::global(cx).unwrap().read(cx).focus.is_focused(window)),
+            "opening a video should focus the video player"
+        );
+
+        // 2. Clicking back into the composer keeps focus on the composer across re-renders.
+        wcx.update(|window, cx| {
+            let composer = view.read(cx).composer_focus.clone();
+            window.focus(&composer, cx);
+            view.update(cx, |_, cx| cx.notify());
+        });
+        wcx.run_until_parked();
+        assert!(
+            wcx.update(|window, cx| view.read(cx).composer_focus.is_focused(window)),
+            "video stage must not steal focus back once the user focuses the composer"
+        );
+
+        // 3. Clicking the fullscreen button on the floating controls dock transfers focus to the
+        //    player, enters fullscreen, and routes Escape to the player instead of the composer.
+        let fs_bounds = decibell_harness::probes::bounds("media-fullscreen")
+            .expect("fullscreen button probe recorded");
+        wcx.simulate_click(fs_bounds.center(), gpui::Modifiers::none());
+        wcx.run_until_parked();
+
+        let (is_fs, player_focused, composer_focused) = wcx.update(|window, cx| {
+            let playback = Playback::global(cx).unwrap();
+            (
+                playback.read(cx).fullscreen,
+                playback.read(cx).focus.is_focused(window),
+                view.read(cx).composer_focus.is_focused(window),
+            )
+        });
+        assert!(is_fs, "clicking #media-fullscreen should enter fullscreen");
+        assert!(player_focused, "entering fullscreen via button must focus the video player");
+        assert!(!composer_focused, "composer must not stay focused in fullscreen");
+
+        // Pressing Escape exits fullscreen and does NOT leak to the composer.
+        let esc = Keystroke::parse("escape").unwrap();
+        wcx.simulate_event(KeyDownEvent {
+            keystroke: esc.clone(),
+            is_held: false,
+            prefer_character_input: false,
+            code: KeyCode::Unknown,
+        });
+        wcx.simulate_event(KeyUpEvent { keystroke: esc, code: KeyCode::Unknown });
+        wcx.run_until_parked();
+
+        let is_fs_after = wcx.update(|_, cx| Playback::global(cx).unwrap().read(cx).fullscreen);
+        assert!(!is_fs_after, "Escape should exit fullscreen");
+        assert!(
+            composer_keys.borrow().is_empty(),
+            "keys pressed in fullscreen leaked to composer: {:?}",
+            composer_keys.borrow()
+        );
+
+        // 4. Pressing Space (both key-down and key-up) pauses the video once and keeps it paused
+        //    past the 220 ms click-debounce window (GPUI's keyboard click must not re-toggle it).
+        assert!(
+            wcx.update(|_, cx| Playback::global(cx).unwrap().read(cx).video.as_ref().unwrap().player.is_playing()),
+            "video should start playing before Space"
+        );
+        let space = Keystroke::parse("space").unwrap();
+        wcx.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+            code: KeyCode::Unknown,
+        });
+        wcx.simulate_event(KeyUpEvent { keystroke: space, code: KeyCode::Unknown });
+        wcx.run_until_parked();
+        wcx.executor().advance_clock(Duration::from_millis(500));
+        wcx.run_until_parked();
+        assert!(
+            !wcx.update(|_, cx| Playback::global(cx).unwrap().read(cx).video.as_ref().unwrap().player.is_playing()),
+            "Space should keep the video paused instead of resuming after the click delay"
+        );
+
+        // Clean up active video & background thread cleanly.
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        wcx.update(|_, cx| {
+            model.chat.video.update(cx, |v, cx| v.set_active(None, cx));
+        });
+        wcx.run_until_parked();
     }
 }

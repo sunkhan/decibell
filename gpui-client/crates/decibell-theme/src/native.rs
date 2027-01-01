@@ -226,7 +226,7 @@ pub static PURE_BLACK: Palette = Palette {
     color_danger: Color(0xe06c_75ff),
     color_on_error: Color(0x1406_08ff),
     color_live: Color(0xd136_2eff),
-    color_text_primary: Color(0xcdd2_dcff),
+    color_text_primary: Color(0xd4d5_d8ff),
     color_text_bright: Color(0xe6ea_f0ff),
     color_text_secondary: Color(0x8c93_a2ff),
     color_text_muted: Color(0x6e76_86ff),
@@ -305,7 +305,7 @@ pub static PURE_BLACK: Palette = Palette {
     t_error: Color(0xe06c_75ff),
     t_on_error: Color(0x1406_08ff),
     t_tile_tint: 0.06,
-    t_text_primary: Color(0xcdd2_dcff),
+    t_text_primary: Color(0xd4d5_d8ff),
     t_text_bright: Color(0xe6ea_f0ff),
     t_text_secondary: Color(0x8c93_a2ff),
     t_text_muted: Color(0x6e76_86ff),
@@ -413,8 +413,8 @@ pub static PURE_BLACK_SCOPES: Scopes = Scopes {
     picture_editor: PictureEditorScope {
         crop_veil: Color(0x0000_00c7),
         crop_corner: Color(0x0000_006b),
-        crop_edge: Color(0xcdd2_dccc),
-        crop_grid: Color(0xcdd2_dc4d),
+        crop_edge: Color(0xd4d5_d8cc),
+        crop_grid: Color(0xd4d5_d84d),
     },
     dsel_menu_above: DselMenuAboveScope { dsel_dy: 4.0 },
     theme_preview: ThemePreviewScope {
@@ -438,8 +438,8 @@ pub static PURE_BLACK_OLED_SCOPES: Scopes = Scopes {
     picture_editor: PictureEditorScope {
         crop_veil: Color(0x0000_00c7),
         crop_corner: Color(0x0000_006b),
-        crop_edge: Color(0xcdd2_dccc),
-        crop_grid: Color(0xcdd2_dc4d),
+        crop_edge: Color(0xd4d5_d8cc),
+        crop_grid: Color(0xd4d5_d84d),
     },
     dsel_menu_above: DselMenuAboveScope { dsel_dy: 4.0 },
     theme_preview: ThemePreviewScope {

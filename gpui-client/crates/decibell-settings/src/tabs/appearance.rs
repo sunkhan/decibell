@@ -326,7 +326,7 @@ impl Render for AppearanceTab {
                                 Label::new(username.clone().unwrap_or_else(|| "You".into()))
                                     .font(FontRole::Channel)
                                     .size(scaled.text_sender)
-                                    .weight(theme.palette.font_weight_emphasis)
+                                    .weight(400.)
                                     .color(name_color),
                             )
                             .child(Label::new(time_label).font(FontRole::Meta).size(scaled.text_meta).color(theme.color_text_muted)),

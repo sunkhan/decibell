@@ -537,11 +537,11 @@ fn spoiler_cover(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded_full()
+                .rounded(theme.radius_md)
                 .border_1()
                 .border_color(pill_border())
                 .bg(pill_bg())
-                .px(px(13.))
+                .px(px(12.))
                 .py(px(6.))
                 .hover(move |s| s.bg(gpui::hsla(225. / 360., 0.24, 0.11, 0.94)).border_color(accent.opacity(0.55)))
                 .child(Icon::new(IconName::StageEyeOff).size(px(13.)).color(theme.color_text_muted))
@@ -1154,7 +1154,7 @@ fn video_surface(
         }
     }
     out.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             if spoiler_hidden {
                 revealed.borrow_mut().insert(a_id);
                 cx.notify(list);
@@ -1162,6 +1162,9 @@ fn video_surface(
             }
             if let Some(server) = server {
                 crate::player::play_video(server, &message, &attachment, bounds.get(), cx);
+                if let Some(playback) = crate::playback::Playback::global(cx) {
+                    playback.update(cx, |playback, cx| playback.focus_video(window, cx));
+                }
             }
         })
         .on_mouse_down(MouseButton::Right, {

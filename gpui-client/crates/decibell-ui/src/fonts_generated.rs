@@ -3,7 +3,7 @@
 
 use super::Face;
 
-pub static FACES: [Face; 8] = [
+pub static FACES: [Face; 9] = [
     Face {
         family: "Decibell Plex",
         weight: 400,
@@ -12,6 +12,15 @@ pub static FACES: [Face; 8] = [
         advance_m: 873,
         ink_width_m: 708,
         bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-Regular.ttf"),
+    },
+    Face {
+        family: "Decibell Plex",
+        weight: 450,
+        file: "DecibellPlex-Text.ttf",
+        units_per_em: 1000,
+        advance_m: 877,
+        ink_width_m: 718,
+        bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-Text.ttf"),
     },
     Face {
         family: "Decibell Plex",

@@ -6,7 +6,7 @@
 //!
 //! | Family | Is | Weights |
 //! |---|---|---|
-//! | `Decibell Plex` | IBM Plex Sans, width 100 | 400 500 600 700 |
+//! | `Decibell Plex` | IBM Plex Sans, width 100 | 400 450 500 600 700 |
 //! | `Decibell Mono` | JetBrains Mono | 400 500 600 700 |
 //!
 //! View code never names a family: it asks the theme (`cx.theme().font(FontRole::Meta)`).
@@ -202,5 +202,32 @@ mod tests {
     fn theme_families_map_to_bundled_ones() {
         assert_eq!(family("IBM Plex Sans"), "Decibell Plex");
         assert_eq!(family("JetBrains Mono"), "Decibell Mono");
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn face_metrics_separate_every_weight_in_a_family() {
+        assert!(FACES.iter().any(|f| f.family == "Decibell Plex" && f.weight == 450));
+        for (index, face) in FACES.iter().enumerate() {
+            for other in &FACES[index + 1..] {
+                if face.family == other.family {
+                    assert!(
+                        face.ink_width_m.abs_diff(other.ink_width_m) >= 4,
+                        "{} {} vs {} ink width too close",
+                        face.family,
+                        face.weight,
+                        other.weight
+                    );
+                    assert_eq!(
+                        face.advance_m == other.advance_m,
+                        face.family == "Decibell Mono"
+                    );
+                }
+            }
+        }
     }
 }

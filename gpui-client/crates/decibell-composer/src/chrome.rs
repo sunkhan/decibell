@@ -598,11 +598,11 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .rounded_full()
+                                            .rounded(radius_md)
                                             .border_1()
                                             .border_color(gpui::white().opacity(0.16))
                                             .bg(gpui::hsla(0., 0., 0.08, 0.92))
-                                            .px_2p5()
+                                            .px_2()
                                             .py(px(3.))
                                             .child(Icon::new(IconName::StageEyeOff).size(px(11.)).color(gpui::white().opacity(0.92)))
                                             .child(

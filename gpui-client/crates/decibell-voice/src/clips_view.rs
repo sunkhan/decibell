@@ -191,6 +191,24 @@ impl ServerClipsPane {
         }
     }
 
+    /// Handles clicking a clip's delete (trash) button: deletes immediately when Shift is held,
+    /// otherwise opens the delete confirmation modal.
+    fn request_delete_clip(
+        &mut self,
+        server: ServerId,
+        clip: CommunityClipInfoPayload,
+        event: &ClickEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if click_has_shift(event) {
+            self.confirm_delete = None;
+            clip_actions::delete_server_clip(server, clip.id, cx);
+        } else {
+            self.confirm_delete = Some((server, clip));
+        }
+        cx.notify();
+    }
+
     fn ensure_thumbnail(&mut self, server: ServerId, clip: &CommunityClipInfoPayload, cx: &mut Context<Self>) {
         if !clip.has_thumbnail {
             return;
@@ -1038,12 +1056,11 @@ impl ServerClipsPane {
                                                         .rounded(theme.radius_sm)
                                                         .cursor_pointer()
                                                         .hover(move |s| s.bg(err_col.opacity(0.14)))
-                                                        .tooltip(title_tooltip("Delete clip"))
+                                                        .tooltip(title_tooltip("Delete clip (Shift+click to skip confirmation)"))
                                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                                             cx.stop_propagation();
-                                                            this.confirm_delete = Some((server, clip_for_del.clone()));
-                                                            cx.notify();
+                                                            this.request_delete_clip(server, clip_for_del.clone(), event, cx);
                                                         }))
                                                         .child(
                                                             Icon::new(IconName::ChatTrash)
@@ -1417,12 +1434,11 @@ impl ServerClipsPane {
                                     .rounded(theme.radius_sm)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(err_col.opacity(0.14)))
-                                    .tooltip(title_tooltip("Delete private draft"))
+                                    .tooltip(title_tooltip("Delete private draft (Shift+click to skip confirmation)"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.confirm_delete = Some((server, clip_for_del.clone()));
-                                        cx.notify();
+                                        this.request_delete_clip(server, clip_for_del.clone(), event, cx);
                                     }))
                                     .child(
                                         Icon::new(IconName::ChatTrash)
@@ -1578,10 +1594,9 @@ impl ServerClipsPane {
                             .rounded(theme.radius_sm)
                             .cursor_pointer()
                             .hover(move |s| s.bg(err_col.opacity(0.14)))
-                            .tooltip(title_tooltip("Delete private clip (audited)"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_delete = Some((server, clip_for_del.clone()));
-                                cx.notify();
+                            .tooltip(title_tooltip("Delete private clip (audited · Shift+click to skip confirmation)"))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                this.request_delete_clip(server, clip_for_del.clone(), event, cx);
                             }))
                             .child(
                                 Icon::new(IconName::ChatTrash)
@@ -1900,17 +1915,16 @@ impl ServerClipsPane {
                                 .bg(pill_bg)
                                 .hover(move |s| s.bg(err_col.opacity(0.22)).border_color(err_col.opacity(0.5)))
                                 .cursor_pointer()
-                                .tooltip(title_tooltip("Delete clip"))
+                                .tooltip(title_tooltip("Delete clip (Shift+click to skip confirmation)"))
                                 .child(
                                     Icon::new(IconName::ChatTrash)
                                         .size(px(pill_icon))
                                         .color(theme.color_text_primary),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.close_gallery_player(window, cx);
-                                    this.confirm_delete = Some((server, del_clip.clone()));
-                                    cx.notify();
+                                    this.request_delete_clip(server, del_clip.clone(), event, cx);
                                 })),
                         )
                     })
@@ -3291,6 +3305,7 @@ impl Render for ServerClipsPane {
             let kind_str = if clip.is_published { "published gallery clip" } else { "private clip" };
             ConfirmModal::new("delete-server-clip", true, format!("Delete {kind_str}?"), "Delete")
                 .message("This permanently removes the clip from server storage and cannot be undone.")
+                .child(decibell_ui::delete_message_tip(cx))
                 .tone(ConfirmTone::Danger)
                 .on_confirm(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     clip_actions::delete_server_clip(del_server, clip_id, cx);
@@ -3340,5 +3355,44 @@ impl Render for ServerClipsPane {
             )
             .children(delete_modal)
             .children(player_modal)
+    }
+}
+
+/// Returns whether Shift was held during a pointer click (either on mouse-down or mouse-up).
+fn click_has_shift(event: &ClickEvent) -> bool {
+    matches!(
+        event,
+        ClickEvent::Mouse(m) if m.down.modifiers.shift || m.up.modifiers.shift
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyboardButton, KeyboardClickEvent, Modifiers, MouseClickEvent, MouseDownEvent, MouseUpEvent};
+
+    fn mouse_click(down_shift: bool, up_shift: bool) -> ClickEvent {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: MouseDownEvent {
+                modifiers: Modifiers { shift: down_shift, ..Modifiers::default() },
+                ..MouseDownEvent::default()
+            },
+            up: MouseUpEvent {
+                modifiers: Modifiers { shift: up_shift, ..Modifiers::default() },
+                ..MouseUpEvent::default()
+            },
+        })
+    }
+
+    #[test]
+    fn shift_click_detection_handles_down_up_and_non_mouse_events() {
+        assert!(!click_has_shift(&mouse_click(false, false)));
+        assert!(click_has_shift(&mouse_click(true, true)));
+        assert!(click_has_shift(&mouse_click(true, false)));
+        assert!(click_has_shift(&mouse_click(false, true)));
+        assert!(!click_has_shift(&ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Enter,
+            bounds: gpui::Bounds::default(),
+        })));
     }
 }

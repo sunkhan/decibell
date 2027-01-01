@@ -135,7 +135,7 @@ pub struct ChatStyle {
     pub rich_pending: RichStyle,
     pub code: CodeStyle,
     pub math: MathColors,
-    /// `font-channel text-sender font-emphasis` (coloured per sender at paint).
+    /// `font-channel text-sender` at regular weight (400; coloured per sender at paint).
     pub name: TextStyle,
     /// Regular-weight header text beside the sender name (e.g. "started a thread: ").
     pub thread_verb: TextStyle,
@@ -291,7 +291,7 @@ impl ChatStyle {
             deletion: hsla(syn.deletion),
             operator: hsla(syn.operator),
         };
-        let mut name = text(FontRole::Channel, sender_size, 500.);
+        let mut name = text(FontRole::Channel, sender_size, 400.);
         name.line_height = LineHeight::Factor(1.0);
         let mut thread_verb = text(FontRole::Sans, sender_size, 400.);
         thread_verb.line_height = LineHeight::Factor(1.0);
@@ -305,7 +305,7 @@ impl ChatStyle {
         hover_time.line_height = LineHeight::Factor(1.);
         let mut reply = text(FontRole::Sans, reply_size, 400.);
         reply.line_height = LineHeight::Px(reply_lh);
-        let mut reply_name = text(FontRole::Channel, reply_size, 500.);
+        let mut reply_name = text(FontRole::Channel, reply_size, 400.);
         reply_name.line_height = reply.line_height;
         let mut notice = TextStyle::new(face(FontRole::Sans, 400., true), body_size, theme.color_text_muted)
             .leading(theme.palette.t_lh_body)
@@ -403,4 +403,51 @@ impl ChatStyle {
 /// Snaps a length to Blink's layout unit (1/64 px), so sums of row heights stay exact in an f64.
 pub fn layout_unit(value: f32) -> f32 {
     (value * 64.).floor() / 64.
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod font_tests {
+    use std::borrow::Cow;
+    use decibell_ui::fonts::FACES;
+    use gpui::{Font, FontFeatures, FontStyle, FontWeight};
+
+    #[test]
+    fn directwrite_resolves_all_bundled_weights_including_450() {
+        let platform = gpui_platform::current_platform(false);
+        let text_system = gpui::TextSystem::new(platform.text_system());
+        text_system
+            .add_fonts(FACES.iter().map(|face| Cow::Borrowed(face.bytes)).collect())
+            .unwrap();
+
+        let mut ids = Vec::new();
+        for face in FACES.iter() {
+            let id = text_system.resolve_font(&Font {
+                family: face.family.into(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight(face.weight as f32),
+                style: FontStyle::Normal,
+            });
+            assert!(
+                !ids.contains(&id),
+                "{} {} shares a face in DirectWrite",
+                face.family,
+                face.weight
+            );
+            ids.push(id);
+            let advance = f32::from(
+                text_system
+                    .advance(id, gpui::px(face.units_per_em as f32), 'm')
+                    .unwrap()
+                    .width,
+            );
+            assert!(
+                (advance - face.advance_m as f32).abs() < 0.5,
+                "{} {} resolved to another face in DirectWrite: 'm' advances {advance}, expected {}",
+                face.family,
+                face.weight,
+                face.advance_m
+            );
+        }
+    }
 }

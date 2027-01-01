@@ -116,11 +116,13 @@ impl RenderOnce for ToggleRow {
                     .min_w_0()
                     .pr_4()
                     .child(Label::new(self.title).size(14.).weight(500.).color(title))
-                    .child(
-                        div().mt_1().child(
-                            Label::new(self.description).size(12.).line_height(12. * 1.55).color(theme.color_text_muted),
-                        ),
-                    ),
+                    .when(!self.description.is_empty(), |this| {
+                        this.child(
+                            div().mt_1().child(
+                                Label::new(self.description).size(12.).line_height(12. * 1.55).color(theme.color_text_muted),
+                            ),
+                        )
+                    }),
             )
             .child(switch)
     }

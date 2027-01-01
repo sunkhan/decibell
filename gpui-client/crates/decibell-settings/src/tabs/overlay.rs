@@ -186,14 +186,16 @@ fn select_row<T: Clone + PartialEq + 'static>(
                             theme.color_text_primary
                         }),
                 )
-                .child(
-                    div().mt_1().child(
-                        Label::new(description)
-                            .size(12.)
-                            .line_height(12. * 1.45)
-                            .color(theme.color_text_muted),
-                    ),
-                ),
+                .when(!description.is_empty(), |this| {
+                    this.child(
+                        div().mt_1().child(
+                            Label::new(description)
+                                .size(12.)
+                                .line_height(12. * 1.45)
+                                .color(theme.color_text_muted),
+                        ),
+                    )
+                }),
         )
         .child(div().w(px(210.)).flex_none().child(select))
         .into_any_element()
@@ -615,7 +617,7 @@ impl Render for OverlayTab {
                 ToggleRow::new(
                     "overlay-enabled",
                     "Enable Overlay",
-                    "Show Decibell's lightweight native overlay over games and fullscreen apps. Zero windows exist when idle.",
+                    "",
                     s.enabled,
                 )
                 .disabled(!supported)
@@ -624,8 +626,8 @@ impl Render for OverlayTab {
             .child(
                 ToggleRow::new(
                     "overlay-only-over-games",
-                    "Only show over detected games",
-                    "Keep overlay HUDs hidden on the desktop and over non-game apps. Add or hide custom games in Settings → Activity.",
+                    "Only show over detected apps",
+                    "",
                     s.only_over_games,
                 )
                 .disabled(controls_disabled)
@@ -633,7 +635,7 @@ impl Render for OverlayTab {
             )
             .child(select_row::<Option<String>>(
                 "Monitor",
-                "Choose which display the overlay attaches to.",
+                "",
                 Select::options("overlay-monitor", Some(s.monitor.clone()), monitors)
                     .disabled(controls_disabled)
                     .on_change(|v: &Option<String>, _, cx| {
@@ -648,7 +650,7 @@ impl Render for OverlayTab {
                 ToggleRow::new(
                     "overlay-hide-focused",
                     "Hide while Decibell is focused",
-                    "Automatically tear down overlay surfaces whenever the main Decibell window is active.",
+                    "",
                     s.hide_when_focused,
                 )
                 .disabled(controls_disabled)
@@ -658,7 +660,7 @@ impl Render for OverlayTab {
                 ToggleRow::new(
                     "overlay-exclude-capture",
                     "Hide from screen capture",
-                    "Exclude overlay surfaces from recordings and streams on Windows (WDA_EXCLUDEFROMCAPTURE).",
+                    "",
                     s.exclude_from_capture,
                 )
                 .disabled(controls_disabled)
@@ -667,8 +669,8 @@ impl Render for OverlayTab {
             .child(
                 ToggleRow::new(
                     "overlay-suppress-os",
-                    "Suppress duplicate OS notifications",
-                    "Skip system toast banners while overlay notifications are active to avoid double popups.",
+                    "Pause OS notifications while overlay is active",
+                    "",
                     s.suppress_os_notifications,
                 )
                 .disabled(controls_disabled)
@@ -678,7 +680,7 @@ impl Render for OverlayTab {
                 ToggleRow::new(
                     "overlay-stream-annotations",
                     "Show viewer annotations on shared screen",
-                    "Display viewers' laser pointers, drawings, and callouts directly over your captured monitor or window in a transparent click-through overlay (excluded from screen capture on Windows).",
+                    "",
                     self.annotation_overlay_enabled,
                 )
                 .disabled(!supported)

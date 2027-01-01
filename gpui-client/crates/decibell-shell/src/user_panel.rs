@@ -1412,7 +1412,7 @@ impl Render for UserPanel {
                     .flex_1()
                     .min_w_0()
                     .children(crate::probes::probe("user-panel-name"))
-                    .child(text.title(username, &t))
+                    .child(text.title(username, &t).weight(450.))
                     .when(supported, |this| this.child(self.status_line(streaming, cx))),
             );
 
