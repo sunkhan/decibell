@@ -65,7 +65,7 @@ pub fn is_swallowed(id: &str, keys: &[String], action: Action, status: Option<&S
     match status.map(|s| s.backend) {
         Some("portal" | "x11" | "xwayland") => true,
         Some("electron") => !is_hold(action),
-        Some("windows") => status.is_some_and(|s| s.registered.iter().any(|r| r == id)),
+        Some("windows" | "macos") => status.is_some_and(|s| s.registered.iter().any(|r| r == id)),
         _ => false,
     }
 }
@@ -247,6 +247,7 @@ pub fn backend_summary(status: Option<&Status>) -> &'static str {
         Some("x11") => "Keybinds work in every app, including games. X tells Decibell only when a bound combo is pressed. One exception: while a push to talk or push to mute key is held, Decibell asks X every 10 ms whether it's still down, and X answers with every key held at that moment — Decibell reads only yours. A mouse button or a lone Ctrl, Shift, Alt or Super key avoids that.",
         Some("xwayland") => "Your desktop has no global shortcut service, so keybinds work while Decibell or an X11 app (most games) is focused. X tells Decibell only when a bound combo is pressed — except while a push to talk or push to mute key is held, when Decibell checks every 10 ms and X answers with every key held at that moment (Decibell reads only yours). For everything else, bind the command line below in your window manager.",
         Some("windows") => "Keybinds work in every app, including games. Mute, deafen, leave and call keybinds are Windows shortcuts: Windows tells Decibell only when one is pressed, and that combo no longer reaches the app you're in. Push to talk and push to mute keys do still reach it: Decibell checks only those keys (and Ctrl, Shift, Alt and Win when a combo needs them) every 20 ms, never anything else you type. So does a keybind on a mouse button, on a key that types without Ctrl, Alt or Win, or on a combo another app already uses. A game running as administrator may hide its keys unless Decibell runs as administrator too.",
+        Some("macos") => "Global keybinds (including Push to Talk on F-keys or modifier combos) use macOS Carbon hotkeys: macOS tells Decibell only when a bound combo is pressed or released, with no Input Monitoring permission or keyboard hooks. Bare typing keys, modifier-only bindings, and mouse buttons work while Decibell is focused.",
         Some("electron") => "Mute, deafen, leave and call keybinds work in every app; macOS tells Decibell only when one of them fires. Push to talk and push to mute work while Decibell is focused.",
         Some("none") => "Global keys aren't available here, so keybinds work while Decibell is focused.",
         _ => "",
@@ -739,7 +740,7 @@ impl KeybindsTab {
         if recording {
             let hint = match backend {
                 Some("portal") => "Press a key or a combo. Mouse side buttons need a quick remap in your desktop first — press one to see how. Esc cancels.",
-                Some("electron") => "Press a key or a combo. Esc cancels.",
+                Some("electron" | "macos") => "Press a key or a combo (use an F-key or Cmd/Ctrl/Option combo for global shortcuts). Esc cancels.",
                 _ => "Press a key or a combo, or a middle / back / forward mouse button. Esc cancels.",
             };
             row = row.child(note(hint, theme.color_text_muted));

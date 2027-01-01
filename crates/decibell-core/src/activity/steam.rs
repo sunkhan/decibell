@@ -157,8 +157,12 @@ fn is_steam_tool_or_runtime(app_id: u32, name: &str) -> bool {
         || lower.starts_with("lossless scaling")
 }
 
-/// Discover default Steam installation roots on Windows and Linux.
+/// Discover default Steam installation roots on Windows, Linux, and macOS.
 fn discover_steam_roots() -> Vec<PathBuf> {
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(unused_mut)
+    )]
     let mut roots = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -188,6 +192,12 @@ fn discover_steam_roots() -> Vec<PathBuf> {
             roots.push(home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"));
             // Snap Steam
             roots.push(home.join("snap/steam/common/.local/share/Steam"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(home).join("Library/Application Support/Steam"));
         }
     }
     roots

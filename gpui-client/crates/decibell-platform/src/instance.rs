@@ -65,12 +65,22 @@ impl Paths {
         #[cfg(unix)]
         let endpoint = {
             // In the profile (it goes with it), unless the path is too long for `sun_path` (108
-            // bytes): then in the user's runtime directory, named after the profile.
+            // bytes on Linux, 104 bytes on macOS): then in `$XDG_RUNTIME_DIR`, `std::env::temp_dir()`,
+            // or `/tmp`, named after the profile.
             let in_profile = canonical.join("instance.sock");
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir());
-            match runtime {
-                Some(dir) if in_profile.as_os_str().len() > 100 => dir.join(format!("decibell-{:016x}.sock", fnv1a(&canonical))),
-                _ => in_profile,
+            if in_profile.as_os_str().len() > 100 {
+                // `"/decibell-0123456789abcdef.sock"` is 31 bytes, leaving room <= 100 bytes total.
+                let fallback_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_dir() && d.as_os_str().len() <= 68)
+                    .or_else(|| {
+                        let tmp = std::env::temp_dir();
+                        (tmp.is_dir() && tmp.as_os_str().len() <= 68).then_some(tmp)
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/tmp"));
+                fallback_dir.join(format!("decibell-{:016x}.sock", fnv1a(&canonical)))
+            } else {
+                in_profile
             }
         };
         // Windows: the pipe has no file; a path that never exists keeps `remove_endpoint` a no-op.
@@ -260,7 +270,19 @@ fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
     ok && cred.uid == unsafe { libc::getuid() }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// The peer is this process's user (`getpeereid`; the socket's mode already keeps others out).
+#[cfg(target_os = "macos")]
+fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut euid: libc::uid_t = libc::uid_t::MAX;
+    let mut egid: libc::gid_t = libc::gid_t::MAX;
+    // SAFETY: `euid` and `egid` are valid for writes; the descriptor is open.
+    let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } == 0;
+    // SAFETY: `geteuid` has no preconditions.
+    ok && euid == unsafe { libc::geteuid() }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn same_user(_: &std::os::unix::net::UnixStream) -> bool {
     true
 }
@@ -359,5 +381,18 @@ mod tests {
     fn names_are_stable() {
         assert_eq!(fnv1a(Path::new("/home/a/.config/decibell")), fnv1a(Path::new("/home/a/.config/decibell")));
         assert_ne!(fnv1a(Path::new("/home/a/.config/decibell")), fnv1a(Path::new("/tmp/p")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_profile_path_falls_back_under_sun_path_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a".repeat(50)).join("b".repeat(50));
+        let paths = Paths::for_profile(&deep).unwrap();
+        assert!(
+            paths.endpoint.as_os_str().len() <= 100,
+            "endpoint too long for sun_path: {}",
+            paths.endpoint.display()
+        );
     }
 }

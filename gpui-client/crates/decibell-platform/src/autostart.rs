@@ -5,6 +5,9 @@
 //! - **Linux**: writes or removes `$XDG_CONFIG_HOME/autostart/decibell.desktop` (falling back to
 //!   `$HOME/.config/autostart/decibell.desktop`), preferring `$APPIMAGE` when running from an
 //!   AppImage so the entry survives reboots.
+//! - **macOS**: writes or removes `~/Library/LaunchAgents/com.decibell.native.plist` atomically,
+//!   launching via `/usr/bin/open -a <bundle.app>` when running from an `.app` bundle or the
+//!   executable directly for bare binaries.
 //!
 //! Only touches the OS registration when `manage_os` is true (shipped builds, not self-tests or
 //! development runs unless opted in via `DECIBELL_DEV_AUTOSTART=real`) and only after
@@ -29,6 +32,10 @@ pub const WINDOWS_RUN_VALUE: &str = "Decibell";
 
 /// Linux XDG autostart file name.
 pub const DESKTOP_FILE_NAME: &str = "decibell.desktop";
+
+/// macOS LaunchAgent label and plist file name.
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.decibell.native";
+pub const MACOS_PLIST_FILE_NAME: &str = "com.decibell.native.plist";
 
 #[derive(Default)]
 struct State {
@@ -236,7 +243,116 @@ fn linux_autostart_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config").join("autostart"))
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+/// If `exe` lives inside a macOS `.app` bundle (`…/Decibell.app/Contents/MacOS/<bin>`), returns
+/// the enclosing `….app` directory.
+pub fn macos_app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension()?.to_str()? != "app" {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+fn escape_plist_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Formats the macOS LaunchAgent XML property list for `exe` (using `/usr/bin/open -a <bundle>`
+/// when `exe` is inside a `.app` bundle, or launching `exe` directly for bare binaries).
+pub fn format_macos_launch_agent_plist(exe: &Path) -> String {
+    let args = match macos_app_bundle_root(exe) {
+        Some(bundle) => vec![
+            "/usr/bin/open".to_string(),
+            "-a".to_string(),
+            bundle.to_string_lossy().into_owned(),
+        ],
+        None => vec![exe.to_string_lossy().into_owned()],
+    };
+    let mut args_xml = String::new();
+    for arg in &args {
+        args_xml.push_str("        <string>");
+        args_xml.push_str(&escape_plist_xml(arg));
+        args_xml.push_str("</string>\n");
+    }
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "    <key>Label</key>\n",
+            "    <string>{label}</string>\n",
+            "    <key>ProgramArguments</key>\n",
+            "    <array>\n",
+            "{args_xml}",
+            "    </array>\n",
+            "    <key>RunAtLoad</key>\n",
+            "    <true/>\n",
+            "    <key>ProcessType</key>\n",
+            "    <string>Interactive</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        ),
+        label = MACOS_LAUNCH_AGENT_LABEL,
+        args_xml = args_xml,
+    )
+}
+
+/// Atomically writes or removes `com.decibell.native.plist` inside `agents_dir`.
+pub fn sync_macos_plist(agents_dir: &Path, exe: &Path, enabled: bool) -> anyhow::Result<()> {
+    let path = agents_dir.join(MACOS_PLIST_FILE_NAME);
+    if enabled {
+        let desired = format_macos_launch_agent_plist(exe);
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(desired.as_str()) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(agents_dir)?;
+        let tmp = agents_dir.join(format!("{MACOS_PLIST_FILE_NAME}.tmp"));
+        std::fs::write(&tmp, desired)?;
+        std::fs::rename(&tmp, &path)?;
+    } else if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sync_os(enabled: bool, _explicit_enable: bool) -> anyhow::Result<()> {
+    let dir = macos_launch_agents_dir()?;
+    let exe = launch_executable()?;
+    sync_macos_plist(&dir, &exe, enabled)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agents_dir() -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    Ok(PathBuf::from(home).join("Library").join("LaunchAgents"))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn sync_os(_enabled: bool, _explicit_enable: bool) -> anyhow::Result<()> {
     Ok(())
 }
@@ -280,6 +396,46 @@ mod tests {
         let exe = Path::new(r#"/home/u/My "App" $100%`x`/decibell"#);
         let content = format_desktop_entry(exe);
         assert!(content.contains(r#"Exec="/home/u/My \"App\" \$100%%\`x\`/decibell""#));
+    }
+
+    #[test]
+    fn macos_plist_round_trips_for_app_bundle_and_bare_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_exe = Path::new("/Applications/Decibell.app/Contents/MacOS/decibell");
+
+        sync_macos_plist(dir.path(), bundle_exe, true).unwrap();
+        let file = dir.path().join(MACOS_PLIST_FILE_NAME);
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.contains("<string>com.decibell.native</string>"));
+        assert!(content.contains("<string>/usr/bin/open</string>"));
+        assert!(content.contains("<string>-a</string>"));
+        assert!(content.contains("<string>/Applications/Decibell.app</string>"));
+        assert!(content.contains("<key>RunAtLoad</key>\n    <true/>"));
+
+        // Second sync with identical content is a no-op.
+        sync_macos_plist(dir.path(), bundle_exe, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+
+        // Bare binary launches directly without `/usr/bin/open`.
+        let bare_exe = Path::new("/usr/local/bin/decibell");
+        sync_macos_plist(dir.path(), bare_exe, true).unwrap();
+        let bare_content = std::fs::read_to_string(&file).unwrap();
+        assert!(!bare_content.contains("/usr/bin/open"));
+        assert!(bare_content.contains("<string>/usr/local/bin/decibell</string>"));
+
+        // Disabling removes the plist cleanly, and repeating succeeds.
+        sync_macos_plist(dir.path(), bare_exe, false).unwrap();
+        assert!(!file.exists());
+        sync_macos_plist(dir.path(), bare_exe, false).unwrap();
+    }
+
+    #[test]
+    fn macos_plist_escapes_xml_characters() {
+        let exe = Path::new("/Users/me/A & B <Apps>/Decibell 'Test'.app/Contents/MacOS/decibell");
+        let content = format_macos_launch_agent_plist(exe);
+        assert!(content.contains(
+            "<string>/Users/me/A &amp; B &lt;Apps&gt;/Decibell &apos;Test&apos;.app</string>"
+        ));
     }
 
     #[cfg(windows)]

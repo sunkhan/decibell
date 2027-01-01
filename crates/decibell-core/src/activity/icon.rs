@@ -6,6 +6,9 @@
 //!   Falls back to Steam's local `appcache/librarycache` icon when available.
 //! - **Linux**: Reads Steam's local `appcache/librarycache` icon for Steam/Proton games,
 //!   or resolves a `.desktop` entry's `Icon=` PNG from standard XDG icon directories.
+//! - **macOS**: Extracts the enclosing `*.app` bundle's icon as a 64×64 (or 48×48) PNG via
+//!   `NSWorkspace.iconForFile:` + `CGBitmapContext` + `ImageIO`, falling back to Steam's
+//!   local `appcache/librarycache` icon.
 //!
 //! Icons are capped at `MAX_ACTIVITY_ICON_BYTES` (24 KiB) and cached per game in
 //! `GameDetector` so extraction runs at most once per game launch.
@@ -16,6 +19,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_ACTIVITY_ICON_BYTES: usize = 24 * 1024;
 
 /// Maximum icon edge length when encoding extracted RGBA icons (64×64 RGBA PNG ≈ 16.5 KiB).
+#[cfg(target_os = "windows")]
 const MAX_ENCODED_EDGE: u32 = 64;
 
 /// Returns `true` when `bytes` is a non-empty PNG or JPEG within `MAX_ACTIVITY_ICON_BYTES`.
@@ -70,7 +74,24 @@ pub fn extract_game_icon(
         None
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(png) = enclosing_app_bundle(exe_path)
+            .and_then(|app_bundle| extract_macos_app_icon(&app_bundle))
+            .filter(|png| is_valid_icon_bytes(png))
+        {
+            return Some(png);
+        }
+        if let Some(bytes) =
+            steam_app_id.and_then(|app_id| extract_steam_cached_icon(steam_roots, app_id))
+        {
+            return Some(bytes);
+        }
+        let _ = exe_key;
+        None
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (exe_path, exe_key, steam_app_id, steam_roots);
         None
@@ -594,6 +615,56 @@ fn match_desktop_entry(
     }
 }
 
+// ── macOS `.app` bundle icon extraction ──────────────────────────────────
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn enclosing_app_bundle(exe_path: &str) -> Option<String> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let mut found: Option<&Path> = None;
+    for ancestor in Path::new(exe_path).ancestors() {
+        if ancestor
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            found = Some(ancestor);
+        }
+    }
+    found.map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_app_icon(app_bundle_path: &str) -> Option<Vec<u8>> {
+    use std::ffi::{c_char, CString};
+
+    extern "C" {
+        fn decibell_macos_extract_app_icon_png(
+            path_utf8: *const c_char,
+            max_bytes: usize,
+            out_len: *mut usize,
+        ) -> *mut u8;
+        fn decibell_macos_free_bytes(ptr: *mut u8);
+    }
+
+    let c_path = CString::new(app_bundle_path).ok()?;
+    let mut len: usize = 0;
+    let ptr = unsafe {
+        decibell_macos_extract_app_icon_png(c_path.as_ptr(), MAX_ACTIVITY_ICON_BYTES, &mut len)
+    };
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = if len > 0 {
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+    } else {
+        None
+    };
+    unsafe { decibell_macos_free_bytes(ptr) };
+    bytes
+}
+
 // ── Minimal pure-Rust RGBA downsampler + PNG encoder (zero external crates) ──
 
 #[allow(dead_code)]
@@ -784,5 +855,20 @@ mod tests {
         let picked = extract_steam_cached_icon(&[tmp.clone()], 570);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(picked.as_deref(), Some(square_icon.as_slice()));
+    }
+
+    #[test]
+    fn finds_enclosing_macos_app_bundle() {
+        assert_eq!(
+            enclosing_app_bundle("/Applications/Baldur's Gate 3.app/Contents/MacOS/Baldur's Gate 3")
+                .as_deref(),
+            Some("/Applications/Baldur's Gate 3.app")
+        );
+        assert_eq!(
+            enclosing_app_bundle("/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/Inner")
+                .as_deref(),
+            Some("/Applications/Outer.app")
+        );
+        assert_eq!(enclosing_app_bundle("/usr/local/bin/factorio"), None);
     }
 }

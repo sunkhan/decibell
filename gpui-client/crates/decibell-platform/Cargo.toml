@@ -27,6 +27,38 @@ raw-window-handle = "0.6"
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSDistributedNotificationCenter",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSControl",
+    "NSDockTile",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEventSource", "CGEventTypes"] }
+
 # The launcher progress (com.canonical.Unity.LauncherEntry) and the screen saver's lock signal. On
 # async-io, as GPUI's own D-Bus users run (HANDOFF.md §5, "zbus features").
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

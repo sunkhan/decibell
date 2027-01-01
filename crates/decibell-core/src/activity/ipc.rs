@@ -1,4 +1,4 @@
-//! External Rich Presence IPC listeners (Windows Named Pipes & Linux Unix Domain Sockets).
+//! External Rich Presence IPC listeners (Windows Named Pipes & Unix Domain Sockets).
 //!
 //! Supports two local-only protocols:
 //! 1. **Decibell Native IPC** (`decibell-ipc-0`, enabled when `activity_ipc_enabled == true`):
@@ -72,9 +72,9 @@ pub fn spawn_ipc_listener(
     crate::rt::spawn(async move {
         #[cfg(target_os = "windows")]
         run_windows_listener(protocol, table, tx).await;
-        #[cfg(target_os = "linux")]
-        run_linux_listener(protocol, table, tx).await;
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(unix)]
+        run_unix_listener(protocol, table, tx).await;
+        #[cfg(not(any(target_os = "windows", unix)))]
         {
             let _ = (protocol, table, tx);
         }
@@ -167,10 +167,10 @@ async fn run_windows_listener(
     }
 }
 
-// ── Linux Unix Domain Socket listener ─────────────────────────────────────
+// ── Unix Domain Socket listener (Linux & macOS) ───────────────────────────
 
-#[cfg(target_os = "linux")]
-async fn run_linux_listener(
+#[cfg(unix)]
+async fn run_unix_listener(
     protocol: IpcProtocol,
     table: Arc<Mutex<IpcClientTable>>,
     tx: UnboundedSender<Option<UserActivity>>,
@@ -179,9 +179,9 @@ async fn run_linux_listener(
     use std::path::PathBuf;
     use tokio::net::{UnixListener, UnixStream};
 
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let runtime_dir = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
 

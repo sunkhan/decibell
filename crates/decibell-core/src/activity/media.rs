@@ -1,4 +1,5 @@
-//! Music presence ("Listening to Spotify" / "Listening to Apple Music") across Windows SMTC and Linux MPRIS2.
+//! Music presence ("Listening to Spotify" / "Listening to Apple Music") across Windows SMTC,
+//! Linux MPRIS2, and macOS `NSDistributedNotificationCenter`.
 //!
 //! Purely event-driven: no polling loops. Rapid track changes (e.g. skipping songs)
 //! are debounced by 500 ms before emitting a `UserActivity`. Strictly allowlisted to
@@ -68,6 +69,7 @@ pub fn supported_music_player(source_id: &str, player_name: &str) -> Option<&'st
         if lower.contains("applemusic")
             || lower.contains("apple music")
             || lower.contains("appleinc.applemusic")
+            || lower == "com.apple.music"
             || lower.contains("itunes")
             || lower == "cider"
             || lower.contains(".cider")
@@ -91,7 +93,11 @@ pub fn spawn_media_watcher(
     {
         super::media_linux::spawn(tx)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        super::media_macos::spawn(tx)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = tx;
         crate::rt::spawn(async {})
@@ -118,6 +124,8 @@ mod tests {
             Some("Apple Music")
         );
         assert_eq!(supported_music_player("iTunes.exe", ""), Some("Apple Music"));
+        assert_eq!(supported_music_player("com.apple.Music", ""), Some("Apple Music"));
+        assert_eq!(supported_music_player("com.spotify.client", "Spotify"), Some("Spotify"));
         assert_eq!(supported_music_player("cider", "Cider"), Some("Apple Music"));
 
         // Browsers (including opaque Windows AUMID hashes like Firefox's) and other players are ignored.

@@ -9,6 +9,8 @@
 //!   match rule on one connection, read by a task that waits on the socket: nothing runs until the
 //!   screen locks or unlocks. Windows: `WM_WTSSESSION_CHANGE` (`WTSRegisterSessionNotification`)
 //!   to a message-only window on a thread that sleeps in `GetMessageW` (`win32::watch_session_lock`).
+//!   macOS: `NSDistributedNotificationCenter` observing `com.apple.screenIsLocked` and
+//!   `com.apple.screenIsUnlocked` (zero polling).
 
 use decibell_model::Model;
 use gpui::{App, Subscription};
@@ -30,15 +32,19 @@ pub(crate) fn install(cx: &mut App) -> Vec<Subscription> {
             away.update(cx, |a, cx| a.set_locked(false, cx));
         })
     };
-    #[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
-    watch_screen_lock(away, cx);
-    vec![sleeping, waking]
+    let mut subs = vec![sleeping, waking];
+    #[cfg(any(target_os = "linux", target_os = "freebsd", windows, target_os = "macos"))]
+    subs.extend(watch_screen_lock(away, cx));
+    subs
 }
 
 /// Lock / unlock from wherever the platform reports them, applied on the UI thread (one wake per
 /// change; nothing runs between).
-#[cfg(any(target_os = "linux", target_os = "freebsd", windows))]
-fn watch_screen_lock(away: gpui::Entity<decibell_model::live::presence::auto_away::AutoAway>, cx: &mut App) {
+#[cfg(any(target_os = "linux", target_os = "freebsd", windows, target_os = "macos"))]
+fn watch_screen_lock(
+    away: gpui::Entity<decibell_model::live::presence::auto_away::AutoAway>,
+    cx: &mut App,
+) -> Option<Subscription> {
     use futures::StreamExt as _;
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<bool>();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -50,6 +56,10 @@ fn watch_screen_lock(away: gpui::Entity<decibell_model::live::presence::auto_awa
     .detach();
     #[cfg(windows)]
     crate::win32::watch_session_lock(tx);
+    #[cfg(target_os = "macos")]
+    let sub = macos_screen_lock::watch(tx, cx);
+    #[cfg(not(target_os = "macos"))]
+    let sub = None;
     cx.spawn(async move |cx| {
         while let Some(locked) = rx.next().await {
             crate::marker(format_args!("session {}", if locked { "locked" } else { "unlocked" }));
@@ -57,6 +67,93 @@ fn watch_screen_lock(away: gpui::Entity<decibell_model::live::presence::auto_awa
         }
     })
     .detach();
+    sub
+}
+
+#[cfg(target_os = "macos")]
+mod macos_screen_lock {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use futures::channel::mpsc::UnboundedSender;
+    use gpui::{App, Subscription};
+    use objc2::rc::Retained;
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+    use objc2_foundation::{
+        NSDistributedNotificationCenter, NSNotification, NSObject, NSObjectProtocol, ns_string,
+    };
+
+    struct ObserverIvars {
+        tx: UnboundedSender<bool>,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and `ScreenLockObserver`
+        // does not implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[ivars = ObserverIvars]
+        struct ScreenLockObserver;
+
+        unsafe impl NSObjectProtocol for ScreenLockObserver {}
+
+        impl ScreenLockObserver {
+            #[unsafe(method(screenIsLocked:))]
+            fn screen_is_locked(&self, _note: &NSNotification) {
+                let _ = self.ivars().tx.unbounded_send(true);
+            }
+
+            #[unsafe(method(screenIsUnlocked:))]
+            fn screen_is_unlocked(&self, _note: &NSNotification) {
+                let _ = self.ivars().tx.unbounded_send(false);
+            }
+        }
+    );
+
+    impl ScreenLockObserver {
+        fn new(tx: UnboundedSender<bool>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(ObserverIvars { tx });
+            // SAFETY: `NSObject`'s `init` is its designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct ObserverGuard {
+        observer: Retained<ScreenLockObserver>,
+    }
+
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            let center = NSDistributedNotificationCenter::defaultCenter();
+            // SAFETY: `self.observer` was registered on `center` below and is still valid.
+            unsafe { center.removeObserver(&self.observer) };
+        }
+    }
+
+    pub(super) fn watch(tx: UnboundedSender<bool>, cx: &mut App) -> Option<Subscription> {
+        let observer = ScreenLockObserver::new(tx);
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        // SAFETY: `observer` implements both selectors and stays alive inside `ObserverGuard`
+        // until removed in `ObserverGuard::drop`.
+        unsafe {
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(screenIsLocked:),
+                Some(ns_string!("com.apple.screenIsLocked")),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(screenIsUnlocked:),
+                Some(ns_string!("com.apple.screenIsUnlocked")),
+                None,
+            );
+        }
+        let guard = Rc::new(RefCell::new(Some(ObserverGuard { observer })));
+        Some(cx.on_app_quit(move |_| {
+            guard.borrow_mut().take();
+            async {}
+        }))
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

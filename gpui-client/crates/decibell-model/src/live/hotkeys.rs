@@ -594,10 +594,19 @@ impl Hotkeys {
 
     fn sync_fallback(&mut self, settings: &AppSettings) {
         let on = self.status.as_ref().is_some_and(|s| s.focused_fallback) && !self.recording;
-        // macOS: accelerators deliver press actions everywhere, the fallback only holds.
+        // Legacy Electron macOS: accelerators deliver press actions everywhere, fallback only holds.
         let hold_only = self.status.as_ref().is_some_and(|s| s.backend == "electron");
+        // Native macOS Carbon backend: bindings already registered globally with Carbon must not
+        // double-fire via focused fallback; unregistered bindings (mouse, modifier-only, bare
+        // typing keys) continue to work while Decibell is focused.
+        let is_macos = self.status.as_ref().is_some_and(|s| s.backend == "macos");
+        let registered = self.status.as_ref().map(|s| s.registered.as_slice()).unwrap_or(&[]);
         let next = on.then(|| {
-            bindings(settings).into_iter().filter(|b| !hold_only || b.action.is_hold()).collect::<Vec<_>>()
+            bindings(settings)
+                .into_iter()
+                .filter(|b| !hold_only || b.action.is_hold())
+                .filter(|b| !is_macos || !registered.iter().any(|r| r == &b.id))
+                .collect::<Vec<_>>()
         });
         // Re-arming releases whatever is held, so only on a real change.
         if next == self.fallback {

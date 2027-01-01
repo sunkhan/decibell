@@ -15,7 +15,10 @@ fn main() {
         .expect("Failed to compile protobuf");
 
     #[cfg(target_os = "macos")]
-    compile_macos_sck_shim();
+    {
+        compile_macos_sck_shim();
+        compile_macos_platform_shim();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -36,6 +39,20 @@ fn compile_macos_sck_shim() {
         "AppKit",
         "Foundation",
     ] {
+        println!("cargo:rustc-link-lib=framework={fw}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn compile_macos_platform_shim() {
+    println!("cargo:rerun-if-changed=src/macos_platform_shim.m");
+    cc::Build::new()
+        .file("src/macos_platform_shim.m")
+        .flag("-fobjc-arc")
+        .flag("-mmacosx-version-min=12.3")
+        .warnings(false)
+        .compile("decibell_macos_platform_shim");
+    for fw in ["Carbon", "ImageIO"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
 }

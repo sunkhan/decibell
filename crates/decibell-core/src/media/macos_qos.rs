@@ -13,7 +13,6 @@ use std::ptr;
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 const QOS_CLASS_UTILITY: u32 = 0x11;
-#[allow(dead_code)]
 const QOS_CLASS_BACKGROUND: u32 = 0x09;
 
 /// `kAudioDevicePropertyIOThreadOSWorkgroup` (`'oswg'`), `kAudioObjectPropertyScopeGlobal` (`'glob'`).
@@ -64,17 +63,25 @@ pub(crate) fn set_thread_qos_user_interactive() {
 
 /// Hint macOS to schedule the current thread for user-initiated media work.
 #[allow(dead_code)]
-pub(crate) fn set_thread_qos_user_initiated() {
+pub fn set_thread_qos_user_initiated() {
     unsafe {
         let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     }
 }
 
-/// Hint macOS to schedule the current thread on Efficiency cores for background work.
+/// Hint macOS to schedule the current thread on Efficiency cores for utility background work.
 #[allow(dead_code)]
-pub(crate) fn set_thread_qos_utility() {
+pub fn set_thread_qos_utility() {
     unsafe {
         let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// Hint macOS to schedule the current thread on Efficiency cores for lowest-priority housekeeping.
+#[allow(dead_code)]
+pub fn set_thread_qos_background() {
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     }
 }
 

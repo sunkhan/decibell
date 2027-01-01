@@ -2,8 +2,8 @@
 //! for incoming live stream annotations (laser pointers, pen strokes, arrows,
 //! highlight boxes, and text callouts).
 //!
-//! - **Always capture-excluded** (`WDA_EXCLUDEFROMCAPTURE` on Windows) so
-//!   viewer annotations never feedback-loop back into the outgoing stream.
+//! - **Always capture-excluded** (`WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone`
+//!   on macOS) so viewer annotations never feedback-loop back into the outgoing stream.
 //! - **Zero idle cost**: the native overlay window and any Windows `window:`
 //!   bounds tracker exist strictly while the user is actively streaming AND
 //!   at least one non-hidden annotation is visible on their own stream board.
@@ -86,6 +86,12 @@ pub fn should_show_annotation_overlay(
 ///   minimized, hidden, or closed).
 /// - Anything else falls back to the configured overlay monitor or primary display.
 ///
+/// On macOS:
+/// - `"screen:<CGDirectDisplayID>:0"` maps directly to that `DisplayId`.
+/// - `"window:<CGWindowID>:0"` resolves via `CGWindowListCopyWindowInfo` (no
+///   Screen Recording TCC needed) and converts global CoreGraphics points into
+///   display-local GPUI coordinates (returns `None` while minimized/offscreen).
+///
 /// On Linux / other platforms: covers the resolved display output.
 pub fn resolve_capture_target(
     source_id: Option<&str>,
@@ -107,7 +113,22 @@ pub fn resolve_capture_target(
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(target) = source_id.and_then(parse_source_id) {
+            match target {
+                SourceTarget::Window(window_id) => {
+                    return macos_platform::resolve_window_target(window_id, fallback_monitor, cx);
+                }
+                SourceTarget::Screen(display_id) => {
+                    if let Some(found) = macos_platform::resolve_screen_target(display_id, cx) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = source_id;
 
     let display = resolve_display(fallback_monitor, cx)?;
@@ -331,6 +352,131 @@ mod windows_platform {
             *c.borrow_mut() = Some((key, fallback_monitor.map(str::to_string), target));
         });
         Some(target)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_platform {
+    use gpui::{App, Bounds, DisplayId, point, px, size};
+    use objc2::runtime::AnyObject;
+    use objc2_core_graphics::{
+        CGDisplayBounds, CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds,
+        kCGWindowIsOnscreen,
+    };
+    use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
+
+    use super::CaptureTarget;
+    use crate::placement::resolve_display;
+
+    pub(super) fn resolve_screen_target(display_id: u32, cx: &App) -> Option<CaptureTarget> {
+        let target_id = DisplayId::new(u64::from(display_id));
+        let display = cx.displays().into_iter().find(|d| d.id() == target_id)?;
+        Some(CaptureTarget {
+            display_id: display.id(),
+            bounds: display.bounds(),
+            is_window: false,
+        })
+    }
+
+    pub(super) fn resolve_window_target(
+        raw_window_id: usize,
+        fallback_monitor: Option<&str>,
+        cx: &App,
+    ) -> Option<CaptureTarget> {
+        let window_id = u32::try_from(raw_window_id).ok()?;
+        if window_id == 0 {
+            return None;
+        }
+
+        let list =
+            CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window_id)?;
+        // SAFETY: `CFArray` is toll-free bridged to `NSArray`; elements are window info dicts.
+        let array: &NSArray<AnyObject> =
+            unsafe { &*(&*list as *const _ as *const NSArray<AnyObject>) };
+        let first = array.firstObject()?;
+        let info = first.downcast_ref::<NSDictionary>()?;
+
+        // `kCGWindowIsOnscreen` is omitted or false when the window is minimized, hidden, or
+        // on another Space.
+        // SAFETY: `kCGWindowIsOnscreen` is a static `CFString` toll-free bridged to `NSString`
+        // (an Objective-C `AnyObject`).
+        let onscreen_key: &AnyObject =
+            unsafe { &*(kCGWindowIsOnscreen as *const _ as *const AnyObject) };
+        let is_onscreen = info
+            .objectForKey(onscreen_key)
+            .and_then(|v| v.downcast_ref::<NSNumber>().map(|n| n.boolValue()))
+            .unwrap_or(false);
+        if !is_onscreen {
+            return None;
+        }
+
+        // SAFETY: `kCGWindowBounds` is a static `CFString` toll-free bridged to `NSString`.
+        let bounds_key: &AnyObject =
+            unsafe { &*(kCGWindowBounds as *const _ as *const AnyObject) };
+        let bounds_obj = info.objectForKey(bounds_key)?;
+        let bounds_dict = bounds_obj.downcast_ref::<NSDictionary>()?;
+        let get_f64 = |key: &str| -> Option<f64> {
+            let ns_key = NSString::from_str(key);
+            bounds_dict
+                .objectForKey(&*ns_key)
+                .and_then(|v| v.downcast_ref::<NSNumber>().map(|n| n.doubleValue()))
+        };
+        let rect = NSRect::new(
+            NSPoint::new(get_f64("X")?, get_f64("Y")?),
+            NSSize::new(get_f64("Width")?, get_f64("Height")?),
+        );
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            return None;
+        }
+
+        // Match the display whose CoreGraphics global bounds overlap the window most.
+        let win_x1 = rect.origin.x;
+        let win_y1 = rect.origin.y;
+        let win_x2 = win_x1 + rect.size.width;
+        let win_y2 = win_y1 + rect.size.height;
+
+        let mut best: Option<(DisplayId, NSRect, f64)> = None;
+        for display in cx.displays() {
+            let cg_id = u64::from(display.id()) as u32;
+            let d_rect = CGDisplayBounds(cg_id);
+            if d_rect.size.width <= 0.0 || d_rect.size.height <= 0.0 {
+                continue;
+            }
+            let ix1 = win_x1.max(d_rect.origin.x);
+            let iy1 = win_y1.max(d_rect.origin.y);
+            let ix2 = win_x2.min(d_rect.origin.x + d_rect.size.width);
+            let iy2 = win_y2.min(d_rect.origin.y + d_rect.size.height);
+            let area = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+            if area > best.map_or(0.0, |(_, _, a)| a) {
+                best = Some((display.id(), d_rect, area));
+            }
+        }
+
+        let (display_id, disp_rect) = if let Some((id, d_rect, _)) = best {
+            (id, d_rect)
+        } else {
+            let fallback = resolve_display(fallback_monitor, cx)?;
+            let cg_id = u64::from(fallback.id()) as u32;
+            (fallback.id(), CGDisplayBounds(cg_id))
+        };
+
+        // Convert CoreGraphics global points (top-left of primary display) to display-local
+        // top-left logical points matching GPUI's `MacDisplay` / `MacWindow` coordinates.
+        let local_x = (rect.origin.x - disp_rect.origin.x) as f32;
+        let local_y = (rect.origin.y - disp_rect.origin.y) as f32;
+        let bounds = Bounds::new(
+            point(px(local_x.round()), px(local_y.round())),
+            size(
+                px((rect.size.width as f32).round().max(1.0)),
+                px((rect.size.height as f32).round().max(1.0)),
+            ),
+        );
+
+        Some(CaptureTarget {
+            display_id,
+            bounds,
+            is_window: true,
+        })
     }
 }
 

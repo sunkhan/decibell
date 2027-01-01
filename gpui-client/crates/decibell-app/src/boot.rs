@@ -128,11 +128,20 @@ pub fn run(args: Args) -> ExitCode {
     let exit_code = Arc::new(AtomicU8::new(0));
     let application = gpui_platform::application().with_assets(Assets);
     #[cfg(target_os = "macos")]
-    application.on_reopen(crate::macos_menu::handle_reopen);
+    let open_urls_rx = {
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+        application.on_open_urls(move |urls| {
+            let _ = tx.unbounded_send(urls);
+        });
+        application.on_reopen(crate::macos_menu::handle_reopen);
+        Some(rx)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let open_urls_rx: Option<futures::channel::mpsc::UnboundedReceiver<Vec<String>>> = None;
     application.run({
         let exit_code = exit_code.clone();
         move |cx| {
-            if let Err(error) = start(&args, login, app, exit_code.clone(), cx) {
+            if let Err(error) = start(&args, login, app, open_urls_rx, exit_code.clone(), cx) {
                 // Nothing is running yet, and `cx.quit()` from here would be lost: the
                 // platform's event loop only starts after this callback.
                 eprintln!("decibell: {error:#}");
@@ -236,6 +245,7 @@ fn start(
     args: &Args,
     login: Option<(String, String)>,
     app: Option<AppStart>,
+    open_urls_rx: Option<futures::channel::mpsc::UnboundedReceiver<Vec<String>>>,
     exit_code: Arc<AtomicU8>,
     cx: &mut App,
 ) -> Result<()> {
@@ -327,6 +337,24 @@ fn start(
                 manage_autostart,
                 cx,
             );
+            #[cfg(target_os = "macos")]
+            if let Some(mut open_urls_rx) = open_urls_rx {
+                use futures::StreamExt as _;
+                let win_handle: gpui::AnyWindowHandle = window.into();
+                cx.spawn(async move |cx| {
+                    while let Some(urls) = open_urls_rx.next().await {
+                        let launch = decibell_platform::Launch::new(&urls, None);
+                        if !launch.links.is_empty() {
+                            cx.update(|cx| {
+                                decibell_platform::apply(launch, win_handle, true, cx);
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = open_urls_rx;
             window.update(cx, |root, _, cx| root.set_overlay(overlay, cx))?;
             if args.check.is_none() {
                 decibell_overlay::OverlayManager::install(window.into(), cx);

@@ -5,6 +5,10 @@
 //!   single foreground PID against `decibell-core`'s game matcher (Steam library, bundled
 //!   `games_db`, and user `registered_games`). Our own process PID is ignored so unlocking
 //!   `EditCanvasView` over a game never flips `game_active` to `false`.
+//! - **macOS**: observes `NSWorkspace.sharedWorkspace.notificationCenter` for
+//!   `NSWorkspaceDidActivateApplicationNotification` (zero polling, zero threads) with an
+//!   immediate initial check via `frontmostApplication()`. Ignores our own PID so unlocking
+//!   `EditCanvasView` never clears `game_active`.
 //! - **Wayland / Linux**: runs a lightweight 5-second `GameDetector` task only while enabled,
 //!   independently of public Activity Presence settings or Invisible status.
 
@@ -40,6 +44,37 @@ pub(crate) fn process_matches_game(
         has_visible_window: true,
     };
     match_process(&info, registered, steam).is_some()
+}
+
+/// Pure helper matching macOS executable and `.app` bundle paths against game rules.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_paths_match_game(
+    exe_path: Option<&str>,
+    bundle_path: Option<&str>,
+    registered: &[RegisteredGame],
+    steam: &SteamIndex,
+) -> bool {
+    if let Some(exe) = exe_path
+        && !exe.is_empty()
+        && process_matches_game(exe, registered, steam)
+    {
+        return true;
+    }
+    if let Some(bundle) = bundle_path
+        && !bundle.is_empty()
+    {
+        if process_matches_game(bundle, registered, steam) {
+            return true;
+        }
+        let trimmed = bundle.trim_end_matches('/');
+        if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".app") {
+            let without_app = &trimmed[..trimmed.len() - 4];
+            if process_matches_game(without_app, registered, steam) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Active game watcher owned by [`crate::OverlayManager`]. Dropping it unhooks/stops cleanly.
@@ -340,7 +375,170 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::sync::{Arc, Mutex};
+
+    use decibell_core::activity::steam::SteamIndex;
+    use decibell_core::config::RegisteredGame;
+    use futures::channel::mpsc;
+    use gpui::App;
+    use objc2::rc::Retained;
+    use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
+    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
+
+    use super::macos_paths_match_game;
+
+    struct WatcherState {
+        registered: Arc<Mutex<Vec<RegisteredGame>>>,
+        steam: SteamIndex,
+        last_sent: Option<bool>,
+        tx: mpsc::UnboundedSender<bool>,
+    }
+
+    impl WatcherState {
+        fn send(&mut self, active: bool) {
+            if self.last_sent != Some(active) {
+                self.last_sent = Some(active);
+                let _ = self.tx.unbounded_send(active);
+            }
+        }
+
+        fn evaluate_frontmost(&mut self) {
+            let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+                self.send(false);
+                return;
+            };
+            let pid = app.processIdentifier();
+            if pid == std::process::id() as i32 {
+                // Keep previous state when our own overlay/main window takes focus.
+                return;
+            }
+            if pid <= 0 {
+                self.send(false);
+                return;
+            }
+
+            let exe_path = app
+                .executableURL()
+                .and_then(|url| url.path())
+                .map(|p| p.to_string());
+            let bundle_path = app
+                .bundleURL()
+                .and_then(|url| url.path())
+                .map(|p| p.to_string());
+
+            if exe_path.is_none() && bundle_path.is_none() {
+                self.send(false);
+                return;
+            }
+
+            self.steam.refresh_if_needed();
+            let reg = self
+                .registered
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let is_game = macos_paths_match_game(
+                exe_path.as_deref(),
+                bundle_path.as_deref(),
+                &reg,
+                &self.steam,
+            );
+            self.send(is_game);
+        }
+    }
+
+    struct ObserverIvars {
+        state: Arc<Mutex<WatcherState>>,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and `WorkspaceObserver`
+        // does not implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[ivars = ObserverIvars]
+        struct WorkspaceObserver;
+
+        unsafe impl NSObjectProtocol for WorkspaceObserver {}
+
+        impl WorkspaceObserver {
+            #[unsafe(method(didActivateApplication:))]
+            fn did_activate_application(&self, _note: &NSNotification) {
+                if let Ok(mut state) = self.ivars().state.lock() {
+                    state.evaluate_frontmost();
+                }
+            }
+        }
+    );
+
+    impl WorkspaceObserver {
+        fn new(state: Arc<Mutex<WatcherState>>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(ObserverIvars { state });
+            // SAFETY: `NSObject`'s `init` is its designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub struct PlatformWatcher {
+        state: Arc<Mutex<WatcherState>>,
+        observer: Retained<WorkspaceObserver>,
+    }
+
+    impl PlatformWatcher {
+        pub fn start(
+            registered: Arc<Mutex<Vec<RegisteredGame>>>,
+            tx: mpsc::UnboundedSender<bool>,
+            _cx: &mut App,
+        ) -> Self {
+            let mut steam = SteamIndex::new();
+            steam.refresh_if_needed();
+            let state = Arc::new(Mutex::new(WatcherState {
+                registered,
+                steam,
+                last_sent: None,
+                tx,
+            }));
+
+            // Evaluate the current frontmost application immediately on startup.
+            if let Ok(mut s) = state.lock() {
+                s.evaluate_frontmost();
+            }
+
+            let observer = WorkspaceObserver::new(state.clone());
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            // SAFETY: `observer` implements `didActivateApplication:` and stays alive
+            // until unregistered in `PlatformWatcher::drop`.
+            unsafe {
+                center.addObserver_selector_name_object(
+                    &observer,
+                    sel!(didActivateApplication:),
+                    Some(NSWorkspaceDidActivateApplicationNotification),
+                    None,
+                );
+            }
+
+            Self { state, observer }
+        }
+
+        pub fn recheck(&self) {
+            if let Ok(mut s) = self.state.lock() {
+                s.evaluate_frontmost();
+            }
+        }
+    }
+
+    impl Drop for PlatformWatcher {
+        fn drop(&mut self) {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            // SAFETY: `self.observer` was registered on `center` in `start` and is still valid.
+            unsafe { center.removeObserver(&self.observer) };
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -447,5 +645,25 @@ mod tests {
             icon: String::new(),
         }];
         assert!(!process_matches_game(r"C:\Games\dota2\dota2.exe", &hidden, &steam));
+
+        // macOS executable and `.app` bundle path matching.
+        assert!(macos_paths_match_game(
+            Some("/Users/me/Library/Application Support/Steam/steamapps/common/dota 2 beta/game/bin/osx64/dota2"),
+            Some("/Users/me/Library/Application Support/Steam/steamapps/common/dota 2 beta/game/bin/osx64/dota2.app"),
+            &none,
+            &steam,
+        ));
+        assert!(macos_paths_match_game(
+            Some("/Applications/League of Legends.app/Contents/MacOS/RiotClientStub"),
+            Some("/Applications/League of Legends.app"),
+            &none,
+            &steam,
+        ));
+        assert!(!macos_paths_match_game(
+            Some("/Applications/Safari.app/Contents/MacOS/Safari"),
+            Some("/Applications/Safari.app"),
+            &none,
+            &steam,
+        ));
     }
 }

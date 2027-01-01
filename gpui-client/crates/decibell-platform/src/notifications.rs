@@ -1,5 +1,5 @@
-//! Native OS desktop notification banners (Windows WinRT ToastNotification + Linux D-Bus
-//! `org.freedesktop.Notifications`).
+//! Native OS desktop notification banners (Windows WinRT ToastNotification, Linux D-Bus
+//! `org.freedesktop.Notifications`, and macOS `UNUserNotificationCenter` via GPUI).
 //!
 //! - Only shown when the main window is unfocused or minimized (and never under DND or during
 //!   `--check` / self-test runs).
@@ -44,7 +44,7 @@ pub(crate) fn install(window: AnyWindowHandle, cx: &mut App) -> Option<Subscript
     })
     .detach();
 
-    let backend = Backend::new(click_tx);
+    let backend = Backend::new(click_tx, cx);
 
     Some(cx.subscribe(&model.live.desktop_notifications, move |_, notif: &DesktopNotification, cx| {
         // Silence completely during self-tests / `--check` runs.
@@ -68,7 +68,7 @@ pub(crate) fn install(window: AnyWindowHandle, cx: &mut App) -> Option<Subscript
         }
         SENT.fetch_add(1, Ordering::Relaxed);
         crate::marker(format_args!("desktop notification tag={}", notif.tag));
-        backend.show(notif.clone());
+        backend.show(notif.clone(), cx);
     }))
 }
 
@@ -184,7 +184,7 @@ pub(crate) fn ensure_windows_aumid_registered() {
 
 #[cfg(windows)]
 impl Backend {
-    fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>) -> Self {
+    fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>, _cx: &mut App) -> Self {
         if decibell_harness::probes::enabled() {
             return Self { tx: None };
         }
@@ -201,7 +201,7 @@ impl Backend {
         }
     }
 
-    fn show(&self, notif: DesktopNotification) {
+    fn show(&self, notif: DesktopNotification, _cx: &mut App) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(notif);
         }
@@ -346,7 +346,7 @@ struct Backend {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Backend {
-    fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>) -> Self {
+    fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>, _cx: &mut App) -> Self {
         let (tx, rx) = mpsc::unbounded::<DesktopNotification>();
         std::thread::Builder::new()
             .name("decibell-dbus-notify".into())
@@ -357,7 +357,7 @@ impl Backend {
         Self { tx }
     }
 
-    fn show(&self, notif: DesktopNotification) {
+    fn show(&self, notif: DesktopNotification, _cx: &mut App) {
         let _ = self.tx.unbounded_send(notif);
     }
 }
@@ -461,17 +461,68 @@ async fn run_dbus_loop(
     }
 }
 
-// ── Fallback (macOS / other targets) ────────────────────────────────────────
+// ── macOS UNUserNotificationCenter backend (via GPUI) ──────────────────────
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(target_os = "macos")]
+const MAX_MACOS_TARGETS: usize = 256;
+
+#[cfg(target_os = "macos")]
+struct Backend {
+    targets: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, NotificationNavTarget>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Backend {
+    fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>, cx: &mut App) -> Self {
+        let targets: std::rc::Rc<
+            std::cell::RefCell<std::collections::HashMap<String, NotificationNavTarget>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        if !decibell_harness::probes::enabled() {
+            let targets_for_resp = targets.clone();
+            // GPUI's macOS notification center guards unbundled bare binaries via
+            // `NSBundle::mainBundle().bundleIdentifier().is_none()` and posts silently
+            // (no `UNNotificationSound`), keeping Decibell's audio engine as the sole sound source.
+            cx.on_system_notification_response(move |response, cx| {
+                let tag = response.tag.to_string();
+                let target = targets_for_resp.borrow_mut().remove(&tag);
+                cx.dismiss_system_notification(&tag).detach();
+                if let Some(target) = target {
+                    let _ = click_tx.unbounded_send(target);
+                }
+            });
+        }
+        Self { targets }
+    }
+
+    fn show(&self, notif: DesktopNotification, cx: &mut App) {
+        let tag = notif.tag.to_string();
+        {
+            let mut map = self.targets.borrow_mut();
+            if map.len() >= MAX_MACOS_TARGETS && !map.contains_key(&tag) {
+                map.clear();
+            }
+            map.insert(tag, notif.target);
+        }
+        cx.show_system_notification(gpui::SystemNotification {
+            tag: notif.tag,
+            title: notif.title,
+            body: notif.body,
+            actions: Vec::new(),
+        });
+    }
+}
+
+// ── Fallback (other targets) ────────────────────────────────────────────────
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 struct Backend;
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 impl Backend {
-    fn new(_click_tx: mpsc::UnboundedSender<NotificationNavTarget>) -> Self {
+    fn new(_click_tx: mpsc::UnboundedSender<NotificationNavTarget>, _cx: &mut App) -> Self {
         Self
     }
-    fn show(&self, _notif: DesktopNotification) {}
+    fn show(&self, _notif: DesktopNotification, _cx: &mut App) {}
 }
 
 #[cfg(test)]

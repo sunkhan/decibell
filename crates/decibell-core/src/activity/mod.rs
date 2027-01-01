@@ -13,6 +13,8 @@ pub mod games;
 pub mod games_db;
 #[cfg(target_os = "linux")]
 mod games_linux;
+#[cfg(target_os = "macos")]
+mod games_macos;
 #[cfg(target_os = "windows")]
 mod games_win;
 pub mod icon;
@@ -20,6 +22,8 @@ pub mod ipc;
 pub mod media;
 #[cfg(target_os = "linux")]
 mod media_linux;
+#[cfg(target_os = "macos")]
+mod media_macos;
 #[cfg(target_os = "windows")]
 mod media_win;
 pub mod steam;

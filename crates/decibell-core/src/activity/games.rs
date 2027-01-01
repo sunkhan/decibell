@@ -18,11 +18,13 @@ use super::{now_unix_secs, RunningApp};
 use super::games_win::ProcessScanner;
 #[cfg(target_os = "linux")]
 use super::games_linux::ProcessScanner;
+#[cfg(target_os = "macos")]
+use super::games_macos::ProcessScanner;
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 #[derive(Default)]
 struct ProcessScanner;
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 impl ProcessScanner {
     fn new() -> Self {
         Self

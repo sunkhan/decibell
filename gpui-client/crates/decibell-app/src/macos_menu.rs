@@ -36,7 +36,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
     ]);
 
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        if let Some(guard) = decibell_platform::quit_guard(cx) {
+            guard.update(cx, |g, cx| g.quit_app(|_| {}, cx));
+        } else {
+            cx.quit();
+        }
+    });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -106,6 +112,10 @@ pub fn init(cx: &mut App) {
 
 /// Clicking the Dock icon when no window is visible activates the app and surfaces the main window.
 pub fn handle_reopen(cx: &mut App) {
+    if let Some(tray) = decibell_platform::tray(cx) {
+        tray.restore(None, cx);
+        return;
+    }
     cx.activate(true);
     if let Some(handle) = cx.windows().into_iter().next() {
         let _ = handle.update(cx, |_, window, _| window.activate_window());

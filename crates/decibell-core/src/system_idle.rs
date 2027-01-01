@@ -1,28 +1,17 @@
-//! Auto-away on Linux (docs/superpowers/specs/2026-10-11-user-status-design.md).
+//! Auto-away idle & screen-lock detection (docs/superpowers/specs/2026-10-11-user-status-design.md).
 //!
-//! Electron's powerMonitor reads no idle time on a Wayland session: on KDE
-//! Plasma it reports 0 s / "active" forever, natively and through XWayland
-//! alike (measured 2026-10-12), and KDE's org.freedesktop.ScreenSaver
-//! answers GetSessionIdleTime with "not supported on this platform". So:
-//!
-//! - Wayland: the compositor announces it. ext-idle-notify-v1 (KWin, Sway,
-//!   Hyprland, niri, …) sends `idled` after the threshold without input and
-//!   `resumed` on the next input. Version 2's input-idle notification is used
-//!   when offered, so a playing video elsewhere doesn't keep the user online.
-//! - GNOME (Mutter has no ext-idle-notify): org.gnome.Mutter.IdleMonitor.
-//! - Screen lock: org.freedesktop.ScreenSaver / org.gnome.ScreenSaver
-//!   GetActive (powerMonitor's lock events are macOS / Windows only).
-//!
-//! X11 sessions, Windows and macOS answer "unsupported" and the renderer
-//! falls back to powerMonitor, which works there.
-//!
-//! [`subscribe`] turns the Wayland watcher's transitions into events
-//! (`CoreEvent::SystemIdleChanged`), so a client needn't ask [`state`] on a
-//! timer: the watcher thread sleeps until the compositor says idle / resumed
-//! or it is replaced (a pipe wakes it; no poll timeout).
+//! - **Linux Wayland**: `ext-idle-notify-v1` (KWin, Sway, Hyprland, niri, …) pushes
+//!   `idled` / `resumed` via [`subscribe`] (`CoreEvent::SystemIdleChanged`); GNOME
+//!   Mutter falls back to `org.gnome.Mutter.IdleMonitor`; screen lock comes from
+//!   `org.freedesktop.ScreenSaver` / `org.gnome.ScreenSaver`.
+//! - **macOS**: CoreGraphics (`CGSessionCopyCurrentDictionary` for screen lock and
+//!   `CGEventSourceSecondsSinceLastEventType` for idle seconds) queried on demand
+//!   with zero polling threads or timers (`subscribe` returns `false`).
+//! - **X11 / Windows**: answered directly by the client's platform layer (`state`
+//!   returns `"unsupported"`).
 
 /// "idle" | "active" | "locked" | "unsupported" for a threshold in seconds.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn state(_threshold_secs: u32) -> &'static str {
     "unsupported"
 }
@@ -31,13 +20,58 @@ pub fn state(_threshold_secs: u32) -> &'static str {
 /// `threshold_secs`. True when events will come (a Wayland compositor with
 /// ext-idle-notify); false: keep asking [`state`] (GNOME, X11, Windows,
 /// macOS). Screen lock is not an event: `state` still reports it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn subscribe(_threshold_secs: u32) -> bool {
     false
 }
 
+/// Seconds since the last HID input event when directly queryable without a
+/// polling thread (macOS CoreGraphics). Returns `None` on other platforms or
+/// if unavailable.
+pub fn idle_seconds() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::idle_seconds()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{state, subscribe};
+
+#[cfg(target_os = "macos")]
+pub use macos::{state, subscribe};
+
+#[cfg(target_os = "macos")]
+mod macos {
+    extern "C" {
+        fn decibell_macos_screen_locked() -> bool;
+        fn decibell_macos_idle_seconds() -> f64;
+    }
+
+    pub fn idle_seconds() -> Option<f64> {
+        let secs = unsafe { decibell_macos_idle_seconds() };
+        (secs >= 0.0 && secs.is_finite()).then_some(secs)
+    }
+
+    pub fn state(threshold_secs: u32) -> &'static str {
+        if unsafe { decibell_macos_screen_locked() } {
+            return "locked";
+        }
+        match idle_seconds() {
+            Some(secs) if secs >= f64::from(threshold_secs) => "idle",
+            Some(_) => "active",
+            None => "unsupported",
+        }
+    }
+
+    pub fn subscribe(_threshold_secs: u32) -> bool {
+        false
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -327,6 +361,22 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(3), "{:?}", t0.elapsed());
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
             assert!(!first);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    #[test]
+    fn macos_state_and_idle_seconds_are_valid() {
+        let st = super::state(600);
+        assert!(
+            matches!(st, "locked" | "idle" | "active" | "unsupported"),
+            "unexpected state: {st}"
+        );
+        assert!(!super::subscribe(600));
+        if let Some(secs) = super::idle_seconds() {
+            assert!(secs >= 0.0 && secs.is_finite(), "invalid idle_seconds: {secs}");
         }
     }
 }

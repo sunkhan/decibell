@@ -492,6 +492,12 @@ impl Render for OverlayTab {
                 "Ready — renders above borderless fullscreen and windowed apps with zero game injection.",
                 true,
             )
+        } else if cfg!(target_os = "macos") && supported {
+            (
+                "macOS Floating Panel Overlay",
+                "Ready — renders above windowed and borderless fullscreen apps without stealing focus. Native macOS Full Screen Spaces isolate apps from floating panels.",
+                true,
+            )
         } else if supported {
             (
                 "Wayland Layer Shell Overlay",

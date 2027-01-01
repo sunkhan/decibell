@@ -57,7 +57,8 @@ const RUNTIME_WORKERS: usize = 2;
 fn build_runtime() -> Result<tokio::runtime::Runtime> {
     use std::sync::atomic::AtomicUsize;
     static THREADS: AtomicUsize = AtomicUsize::new(0);
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(RUNTIME_WORKERS)
         .thread_name_fn(|| {
             if THREADS.fetch_add(1, Ordering::Relaxed) < RUNTIME_WORKERS {
@@ -65,7 +66,17 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
             } else {
                 decibell_panic::RUNTIME_BLOCKING.to_string()
             }
-        })
+        });
+    // On Apple Silicon, steer blocking background worker threads (attachment probing, thumbnail
+    // generation, cache housekeeping) to Efficiency cores via QOS_CLASS_UTILITY while leaving
+    // latency-sensitive async runtime workers at normal QoS.
+    #[cfg(target_os = "macos")]
+    builder.on_thread_start(|| {
+        if std::thread::current().name() == Some(decibell_panic::RUNTIME_BLOCKING) {
+            decibell_core::media::macos_qos::set_thread_qos_utility();
+        }
+    });
+    builder
         .enable_all()
         .build()
         .context("building the core's runtime")

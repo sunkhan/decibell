@@ -118,6 +118,8 @@ pub fn install(window: AnyWindowHandle, tray: Option<crate::tray::Tray>, cx: &mu
         QuitGuard { window, open: false, confirmed: false, uploads: 0, pending_quit: None, _subscriptions: subscriptions }
     });
     let for_button = guard.clone();
+    #[cfg(target_os = "macos")]
+    let tray_for_close = tray.clone();
     cx.set_global(CloseHandler(std::rc::Rc::new(move |window, cx| {
         if let Some(tray) = &tray
             && tray.minimize_on_close(window, cx)
@@ -130,7 +132,19 @@ pub fn install(window: AnyWindowHandle, tray: Option<crate::tray::Tray>, cx: &mu
     })));
     let for_desktop = guard.clone();
     let _ = window.update(cx, |_, window, cx| {
-        window.on_window_should_close(cx, move |_, cx| for_desktop.update(cx, |g, cx| g.allow_close(cx)));
+        window.on_window_should_close(cx, move |window, cx| {
+            // On macOS, the native red traffic-light close button invokes `windowShouldClose:`
+            // directly instead of `CloseHandler`, so intercept minimize-to-tray here before AppKit
+            // destroys the main `NSWindow` (while `Cmd+Q` and tray "Quit" still call `quit_app`).
+            #[cfg(target_os = "macos")]
+            if let Some(tray) = &tray_for_close
+                && tray.minimize_on_close(window, cx)
+            {
+                return false;
+            }
+            let _ = window;
+            for_desktop.update(cx, |g, cx| g.allow_close(cx))
+        });
     });
     guard
 }

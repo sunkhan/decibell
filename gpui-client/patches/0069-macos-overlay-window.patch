@@ -1,0 +1,372 @@
+diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.rs
+index 9abd2e0..a6c8eaf 100644
+--- a/crates/gpui_macos/src/platform.rs
++++ b/crates/gpui_macos/src/platform.rs
+@@ -747,16 +747,21 @@ impl Platform for MacPlatform {
+         Some(MacWindow::ordered_windows())
+     }
+ 
++    fn compositor_name(&self) -> &'static str {
++        "AppKit"
++    }
++
++    fn supports_native_overlay(&self) -> bool {
++        true
++    }
++
+     fn open_window(
+         &self,
+         handle: AnyWindowHandle,
+         options: WindowParams,
+     ) -> Result<Box<dyn PlatformWindow>> {
+-        // Native popups and overlays are not yet implemented on macOS.
+-        if matches!(
+-            options.kind,
+-            WindowKind::AnchoredPopup(_) | WindowKind::Overlay(_)
+-        ) {
++        // Native anchored popups are not yet implemented on macOS.
++        if matches!(options.kind, WindowKind::AnchoredPopup(_)) {
+             return Err(PopupNotSupportedError.into());
+         }
+ 
+diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
+index 5a9e42c..e9f8f25 100644
+--- a/crates/gpui_macos/src/window.rs
++++ b/crates/gpui_macos/src/window.rs
+@@ -422,11 +422,11 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
+ 
+         decl.add_method(
+             sel!(canBecomeMainWindow),
+-            yes as extern "C" fn(_, Sel) -> Bool,
++            can_become_main_window as extern "C" fn(_, Sel) -> Bool,
+         );
+         decl.add_method(
+             sel!(canBecomeKeyWindow),
+-            yes as extern "C" fn(_, Sel) -> Bool,
++            can_become_key_window as extern "C" fn(_, Sel) -> Bool,
+         );
+         decl.add_method(
+             sel!(windowDidResize:),
+@@ -726,6 +726,11 @@ struct MacWindowState {
+     pointer_lock_hidden: bool,
+     // Visible cursor confinement rectangle in window-local logical pixels.
+     cursor_clip: Option<Bounds<Pixels>>,
++    // Native overlay panel state (`WindowKind::Overlay`).
++    is_overlay: bool,
++    no_activate: bool,
++    click_through: bool,
++    overlay_display_id: Option<CGDirectDisplayID>,
+ }
+ 
+ impl MacWindowState {
+@@ -1114,8 +1119,16 @@ impl MacWindow {
+                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
+             }
+ 
++            let overlay_opts = match &kind {
++                WindowKind::Overlay(opts) => Some(opts.clone()),
++                _ => None,
++            };
++            let is_overlay = overlay_opts.is_some();
++
+             let mut style_mask;
+-            if let Some(titlebar) = titlebar.as_ref() {
++            if is_overlay {
++                style_mask = NSWindowStyleMask::Borderless;
++            } else if let Some(titlebar) = titlebar.as_ref() {
+                 style_mask = NSWindowStyleMask::Closable | NSWindowStyleMask::Titled;
+ 
+                 if is_resizable {
+@@ -1137,12 +1150,16 @@ impl MacWindow {
+                 WindowKind::Normal => {
+                     msg_send![WINDOW_CLASS, alloc]
+                 }
+-                // `AnchoredPopup` and `Overlay` are rejected in `MacPlatform::open_window` for now,
+-                // grouped here only for exhaustiveness.
+-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) | WindowKind::Overlay(_) => {
++                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                     msg_send![PANEL_CLASS, alloc]
+                 }
++                WindowKind::Overlay(ref opts) => {
++                    if opts.no_activate {
++                        style_mask |= NSWindowStyleMask::NonactivatingPanel;
++                    }
++                    msg_send![PANEL_CLASS, alloc]
++                }
+                 WindowKind::Floating | WindowKind::Dialog => {
+                     msg_send![PANEL_CLASS, alloc]
+                 }
+@@ -1187,15 +1204,17 @@ impl MacWindow {
+                 screen: target_screen.as_deref()
+             ];
+             assert!(!native_window.is_null());
+-            #[expect(
+-                deprecated,
+-                reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
+-            )]
+-            let () = msg_send![
+-                native_window,
+-                registerForDraggedTypes:
+-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
+-            ];
++            if !is_overlay {
++                #[expect(
++                    deprecated,
++                    reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
++                )]
++                let () = msg_send![
++                    native_window,
++                    registerForDraggedTypes:
++                        &*NSArray::from_slice(&[NSFilenamesPboardType])
++                ];
++            }
+             let () = msg_send![
+                 native_window,
+                 setReleasedWhenClosed: Bool::NO
+@@ -1270,6 +1289,10 @@ impl MacWindow {
+                 pointer_lock_gen: 0,
+                 pointer_lock_hidden: false,
+                 cursor_clip: None,
++                is_overlay,
++                no_activate: overlay_opts.as_ref().is_some_and(|o| o.no_activate),
++                click_through: overlay_opts.as_ref().is_some_and(|o| o.click_through),
++                overlay_display_id: is_overlay.then_some(display.0),
+             }));
+             let mut window = Self(state, marker, metal_frames);
+ 
+@@ -1303,7 +1326,7 @@ impl MacWindow {
+                 }];
+             }
+ 
+-            if titlebar.is_none_or(|titlebar| titlebar.appears_transparent) {
++            if !is_overlay && titlebar.is_none_or(|titlebar| titlebar.appears_transparent) {
+                 let _: () = msg_send![native_window, setTitlebarAppearsTransparent: Bool::YES];
+                 let _: () =
+                     msg_send![native_window, setTitleVisibility: NSWindowTitleVisibility::Hidden];
+@@ -1355,9 +1378,7 @@ impl MacWindow {
+                         let _: () = msg_send![native_window, setTabbingIdentifier:ptr::null_mut::<AnyObject>()];
+                     }
+                 }
+-                // `AnchoredPopup` and `Overlay` are rejected in `MacPlatform::open_window` for now,
+-                // grouped here only for exhaustiveness.
+-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) | WindowKind::Overlay(_) => {
++                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                     add_mouse_tracking_area(tracking_view);
+ 
+                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
+@@ -1368,6 +1389,37 @@ impl MacWindow {
+                     let _: () = msg_send![native_window, setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
+                             | NSWindowCollectionBehavior::FullScreenAuxiliary];
+                 }
++                WindowKind::Overlay(ref opts) => {
++                    add_mouse_tracking_area(tracking_view);
++                    // Floating NSPanel configured to stay visible above windowed and borderless
++                    // fullscreen apps without stealing focus or hiding on app deactivation.
++                    // Note: native macOS Full Screen Spaces isolate apps in their own Space.
++                    let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
++                    let _: () = msg_send![native_window, setFloatingPanel: Bool::YES];
++                    let _: () =
++                        msg_send![native_window, setBecomesKeyOnlyIfNeeded: opts.no_activate.to_objc()];
++                    let _: () = msg_send![native_window, setHasShadow: Bool::NO];
++                    let _: () = msg_send![native_window, setOpaque: Bool::NO];
++                    let clear = NSColor::clearColor();
++                    let _: () = msg_send![native_window, setBackgroundColor: &*clear];
++                    let _: () =
++                        msg_send![native_window, setIgnoresMouseEvents: opts.click_through.to_objc()];
++                    // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1
++                    let sharing_type: NSUInteger = if opts.exclude_from_capture { 0 } else { 1 };
++                    let _: () = msg_send![native_window, setSharingType: sharing_type];
++                    let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
++                    let _: () = msg_send![
++                        native_window,
++                        setAnimationBehavior: NSWindowAnimationBehavior::None
++                    ];
++                    let _: () = msg_send![
++                        native_window,
++                        setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
++                            | NSWindowCollectionBehavior::FullScreenAuxiliary
++                            | NSWindowCollectionBehavior::Stationary
++                            | NSWindowCollectionBehavior::IgnoresCycle
++                    ];
++                }
+                 WindowKind::Dialog => {
+                     if !main_window.is_null() {
+                         let parent = {
+@@ -1416,9 +1468,17 @@ impl MacWindow {
+                 }
+             }
+ 
++            // Position overlays at their final top-left origin BEFORE ordering front so they never
++            // flash at the unadjusted `initWithContentRect:` Y coordinate.
++            if is_overlay {
++                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
++            }
++
+             if focus && show {
+                 let _: () =
+                     msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
++            } else if show && is_overlay {
++                let _: () = msg_send![native_window, orderFrontRegardless];
+             } else if show {
+                 let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+             }
+@@ -1427,7 +1487,9 @@ impl MacWindow {
+             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
+             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
+             //  is different from the primary screen.
+-            let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
++            if !is_overlay {
++                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
++            }
+             {
+                 let mut window_state = window.0.lock();
+                 window_state.move_traffic_light();
+@@ -1982,6 +2044,8 @@ impl PlatformWindow for MacWindow {
+             let _: () = msg_send![this.native_window, setOpaque: opaque.to_objc()];
+             let background_color = if opaque {
+                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 1f64)
++            } else if this.is_overlay {
++                NSColor::clearColor()
+             } else {
+                 // Not using `+[NSColor clearColor]` to avoid broken shadow.
+                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 0.0001)
+@@ -2697,6 +2761,105 @@ impl PlatformWindow for MacWindow {
+         }
+     }
+ 
++    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
++        let click_through = matches!(region, Some([]));
++        let (native_window, is_overlay) = {
++            let mut lock = self.0.lock();
++            if lock.closed.load(Ordering::Acquire) {
++                return;
++            }
++            lock.click_through = click_through;
++            if lock.is_overlay {
++                lock.no_activate = click_through;
++            }
++            (lock.native_window, lock.is_overlay)
++        };
++        unsafe {
++            let _: () = msg_send![native_window, setIgnoresMouseEvents: click_through.to_objc()];
++            // `setBecomesKeyOnlyIfNeeded:` is an `NSPanel`-only selector (`PANEL_CLASS`);
++            // guard it so calling `set_input_region` on a regular `NSWindow` never throws.
++            if is_overlay {
++                let _: () =
++                    msg_send![native_window, setBecomesKeyOnlyIfNeeded: click_through.to_objc()];
++            }
++        }
++    }
++
++    fn set_exclude_from_capture(&self, exclude: bool) {
++        let native_window = {
++            let lock = self.0.lock();
++            if lock.closed.load(Ordering::Acquire) {
++                return;
++            }
++            lock.native_window
++        };
++        // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1
++        let sharing_type: NSUInteger = if exclude { 0 } else { 1 };
++        unsafe {
++            let _: () = msg_send![native_window, setSharingType: sharing_type];
++        }
++    }
++
++    fn set_window_bounds(&self, bounds: Bounds<Pixels>) {
++        let (native_window, overlay_display_id) = {
++            let lock = self.0.lock();
++            if lock.closed.load(Ordering::Acquire) {
++                return;
++            }
++            (lock.native_window, lock.overlay_display_id)
++        };
++        unsafe {
++            let screen: *mut AnyObject = msg_send![native_window, screen];
++            let screen_frame: NSRect = if !screen.is_null() {
++                msg_send![screen, frame]
++            } else if let Some(target_id) = overlay_display_id
++                && let Some(found) = NSScreen::screens(self.1).iter().find(|s| {
++                    display_id_for_screen(Retained::as_ptr(s).cast_mut().cast()) == Some(target_id)
++                })
++            {
++                found.frame()
++            } else if let Some(main) = NSScreen::mainScreen(self.1) {
++                main.frame()
++            } else {
++                return;
++            };
++            let w = bounds.size.width.as_f32().max(1.0) as f64;
++            let h = bounds.size.height.as_f32().max(1.0) as f64;
++            let x = screen_frame.origin.x + bounds.origin.x.as_f32() as f64;
++            let y = screen_frame.origin.y + screen_frame.size.height
++                - bounds.origin.y.as_f32() as f64
++                - h;
++            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
++            let _: () = msg_send![native_window, setFrame: frame, display: Bool::YES];
++        }
++    }
++
++    fn set_overlay_visible(&self, visible: bool, focus: bool) {
++        let (native_window, no_activate) = {
++            let lock = self.0.lock();
++            if lock.closed.load(Ordering::Acquire) {
++                return;
++            }
++            (lock.native_window, lock.no_activate)
++        };
++        unsafe {
++            if visible {
++                if focus && !no_activate {
++                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
++                    let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
++                    let _: () = msg_send![
++                        native_window,
++                        makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()
++                    ];
++                } else {
++                    let _: () = msg_send![native_window, orderFrontRegardless];
++                }
++            } else {
++                let _: () = msg_send![native_window, orderOut: ptr::null_mut::<AnyObject>()];
++            }
++        }
++    }
++
+     fn play_system_bell(&self) {
+         NSBeep()
+     }
+@@ -2884,10 +3047,6 @@ unsafe fn drop_window_state(object: &AnyObject) {
+     }
+ }
+ 
+-extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
+-    Bool::YES
+-}
+-
+ extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
+     unsafe {
+         drop_window_state(this);
+@@ -4546,6 +4705,21 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
+     }
+ }
+ 
++extern "C" fn can_become_main_window(this: &AnyObject, _sel: Sel) -> Bool {
++    let Some(state) = (unsafe { window_state_if_set(this) }) else {
++        return Bool::YES;
++    };
++    Bool::from(!state.lock().is_overlay)
++}
++
++extern "C" fn can_become_key_window(this: &AnyObject, _sel: Sel) -> Bool {
++    let Some(state) = (unsafe { window_state_if_set(this) }) else {
++        return Bool::YES;
++    };
++    let lock = state.lock();
++    Bool::from(!lock.is_overlay || !lock.no_activate)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

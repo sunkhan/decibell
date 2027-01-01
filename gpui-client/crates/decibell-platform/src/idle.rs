@@ -10,7 +10,8 @@
 //!   threshold and at the next input), MIT-SCREEN-SAVER's `QueryInfo` on a server without them.
 //! - **Windows**: `GetLastInputInfo`, which knows how long the session has been idle, so `AutoAway`
 //!   arms its one timer for exactly when the threshold can be reached.
-//! - macOS: the core's answer ("unsupported": Away only on lock / sleep).
+//! - **macOS**: `CGEventSource::seconds_since_last_event_type` (zero polling, zero threads:
+//!   queried by `AutoAway` to arm its single timer for when the threshold can be reached).
 //!
 //! Lock and sleep come from [`crate::session`].
 
@@ -35,7 +36,9 @@ pub fn source(model: &Model, cx: &mut App) -> Rc<dyn IdleSource> {
     let _ = (model, &cx);
     #[cfg(windows)]
     let (name, source): (_, Rc<dyn IdleSource>) = ("windows", Rc::new(last_input::LastInput));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (name, source): (_, Rc<dyn IdleSource>) = ("macos", Rc::new(macos_idle::MacIdle));
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (name, source): (_, Rc<dyn IdleSource>) = ("core", Rc::new(decibell_model::actions::presence::CoreIdleSource::new()));
     crate::marker(format_args!("idle source {name}"));
     source
@@ -101,6 +104,45 @@ mod last_input {
                 Some(idle) if idle >= threshold => IdleReading::Idle,
                 Some(idle) => IdleReading::Active { idle_for: Some(idle) },
                 None => IdleReading::Unsupported,
+            };
+            Box::pin(async move { reading })
+        }
+
+        fn pushes_resume(&self) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_idle {
+    use std::time::Duration;
+
+    use decibell_model::live::presence::{IdleReading, IdleSource};
+    use futures::future::LocalBoxFuture;
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
+
+    /// `kCGAnyInputEventType` (`~0u32`): seconds since the last keyboard, mouse, or tablet event
+    /// across the combined user session. Zero polling and zero background threads.
+    const ANY_INPUT_EVENT_TYPE: CGEventType = CGEventType(u32::MAX);
+
+    pub struct MacIdle;
+
+    impl IdleSource for MacIdle {
+        fn read(&self, threshold: Duration) -> LocalBoxFuture<'static, IdleReading> {
+            let secs = CGEventSource::seconds_since_last_event_type(
+                CGEventSourceStateID::CombinedSessionState,
+                ANY_INPUT_EVENT_TYPE,
+            );
+            let reading = if !secs.is_finite() || secs < 0.0 {
+                IdleReading::Unsupported
+            } else {
+                let idle = Duration::from_secs_f64(secs);
+                if idle >= threshold {
+                    IdleReading::Idle
+                } else {
+                    IdleReading::Active { idle_for: Some(idle) }
+                }
             };
             Box::pin(async move { reading })
         }

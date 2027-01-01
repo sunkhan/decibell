@@ -10,13 +10,17 @@
 //!   release is polled — from the pointer query, or for an ordinary key
 //!   from the keymap, which X only gives whole (`x11.rs`);
 //! - Windows: the state of the bound keys only, polled (`windows.rs`);
-//! - macOS: none here — Electron main registers accelerators and injects.
+//! - macOS: Carbon HIToolbox `RegisterEventHotKey` on eligible bound combos
+//!   (`macos.rs`), with focused fallback for mouse / bare typing / modifier-only
+//!   bindings (no `CGEventTap` or global keyboard hook).
 //!
 //! `dispatch` drives push-to-talk / push-to-mute straight into the voice
 //! gate and tells the renderer about every transition (`hotkey_action`),
 //! which runs the press actions (mute, deafen, leave, answer, decline).
 
 pub mod keys;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod matcher;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -103,7 +107,7 @@ pub struct Binding {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// "portal" | "x11" | "xwayland" | "windows" | "electron" (macOS) | "none"
+    /// "portal" | "x11" | "xwayland" | "windows" | "macos" | "none"
     pub backend: &'static str,
     /// "idle" (no bindings) | "starting" | "active" | "error"
     pub state: &'static str,
@@ -130,9 +134,8 @@ fn initial_backend() -> &'static str {
     return linux_backend().name();
     #[cfg(target_os = "windows")]
     return "windows";
-    // Electron main registers press actions as accelerators.
     #[cfg(target_os = "macos")]
-    return "electron";
+    return "macos";
     #[allow(unreachable_code)]
     "none"
 }
@@ -145,7 +148,7 @@ impl Status {
             state: "idle",
             detail: None,
             mouse: matches!(backend, "x11" | "windows"),
-            focused_fallback: matches!(backend, "electron" | "none"),
+            focused_fallback: matches!(backend, "macos" | "none"),
             can_configure: false,
             triggers: HashMap::new(),
             failed: Vec::new(),
@@ -277,6 +280,8 @@ pub fn set_paused(paused: bool) {
     // System hotkeys would keep the recorder from seeing a bound combo: drop them while recording.
     #[cfg(target_os = "windows")]
     windows::set_paused(paused);
+    #[cfg(target_os = "macos")]
+    macos::set_paused(paused);
 }
 
 pub fn status() -> Status {
@@ -350,7 +355,9 @@ fn apply_backend(bindings: &[Binding]) {
     }
     #[cfg(target_os = "windows")]
     windows::apply(bindings);
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    macos::apply(bindings);
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let _ = bindings;
 }
 

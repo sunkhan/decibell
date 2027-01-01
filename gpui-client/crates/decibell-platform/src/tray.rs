@@ -184,13 +184,51 @@ fn show_window(window: &mut Window) {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(target_os = "macos")]
+fn macos_ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    let ns_view_ptr = appkit.ns_view.as_ptr().cast::<objc2_app_kit::NSView>();
+    // SAFETY: `RawWindowHandle::AppKit::ns_view` is a valid non-null `NSView *`
+    // owned by GPUI's `MacWindow` for the lifetime of `&Window` on the main thread.
+    let ns_view: &objc2_app_kit::NSView = unsafe { &*ns_view_ptr };
+    ns_view.window()
+}
+
+#[cfg(target_os = "macos")]
+fn hide_window(window: &mut Window) -> bool {
+    if let Some(ns_window) = macos_ns_window(window) {
+        ns_window.orderOut(None);
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn show_window(window: &mut Window) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+    if let Some(ns_window) = macos_ns_window(window) {
+        if ns_window.isMiniaturized() {
+            ns_window.deminiaturize(None);
+        }
+        ns_window.makeKeyAndOrderFront(None);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn hide_window(window: &mut Window) -> bool {
     window.minimize_window();
     true
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 fn show_window(_window: &mut Window) {}
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -600,13 +638,178 @@ mod linux_sni {
     }
 }
 
+// ── macOS NSStatusBar backend ──────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct Backend {
+    state: Rc<std::cell::RefCell<macos_tray::MacTrayState>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Backend {
+    fn start(tx: futures::channel::mpsc::UnboundedSender<TrayAction>, _cx: &mut App) -> Self {
+        Self {
+            state: Rc::new(std::cell::RefCell::new(macos_tray::MacTrayState::new(tx))),
+        }
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.state.borrow_mut().set_visible(visible);
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn shutdown(&self) {
+        self.state.borrow_mut().set_visible(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_tray {
+    use futures::channel::mpsc::UnboundedSender;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSImage, NSMenu, NSMenuItem, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
+    };
+    use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, ns_string};
+
+    use super::TrayAction;
+
+    static ICON_PNG: &[u8] =
+        include_bytes!("../../../assets/linux/icons/hicolor/64x64/apps/decibell.png");
+
+    struct TargetIvars {
+        tx: UnboundedSender<TrayAction>,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and `TrayMenuTarget`
+        // does not implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = TargetIvars]
+        struct TrayMenuTarget;
+
+        unsafe impl NSObjectProtocol for TrayMenuTarget {}
+
+        impl TrayMenuTarget {
+            #[unsafe(method(openDecibell:))]
+            fn open_decibell(&self, _sender: Option<&AnyObject>) {
+                let _ = self.ivars().tx.unbounded_send(TrayAction::Open { token: None });
+            }
+
+            #[unsafe(method(quitDecibell:))]
+            fn quit_decibell(&self, _sender: Option<&AnyObject>) {
+                let _ = self.ivars().tx.unbounded_send(TrayAction::Quit);
+            }
+        }
+    );
+
+    impl TrayMenuTarget {
+        fn new(tx: UnboundedSender<TrayAction>, mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(TargetIvars { tx });
+            // SAFETY: `NSObject`'s `init` is its designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub(super) struct MacTrayState {
+        tx: UnboundedSender<TrayAction>,
+        status_item: Option<Retained<NSStatusItem>>,
+        // Retained while the menu items hold weak target references to it.
+        target: Option<Retained<TrayMenuTarget>>,
+    }
+
+    impl MacTrayState {
+        pub(super) fn new(tx: UnboundedSender<TrayAction>) -> Self {
+            Self {
+                tx,
+                status_item: None,
+                target: None,
+            }
+        }
+
+        pub(super) fn set_visible(&mut self, visible: bool) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            if !visible {
+                if let Some(item) = self.status_item.take() {
+                    item.setMenu(None);
+                    NSStatusBar::systemStatusBar().removeStatusItem(&item);
+                }
+                self.target = None;
+                return;
+            }
+            if self.status_item.is_some() {
+                return;
+            }
+
+            let target = TrayMenuTarget::new(self.tx.clone(), mtm);
+            let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Decibell"));
+
+            // SAFETY: `openDecibell:` is implemented on `TrayMenuTarget`, which stays retained in
+            // `self.target` until after `item.setMenu(None)` and `removeStatusItem`.
+            let open_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    ns_string!("Open Decibell"),
+                    Some(sel!(openDecibell:)),
+                    ns_string!(""),
+                )
+            };
+            unsafe { open_item.setTarget(Some(&target)) };
+            menu.addItem(&open_item);
+
+            // SAFETY: `quitDecibell:` is implemented on `TrayMenuTarget`, kept alive in `self.target`.
+            let quit_item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    ns_string!("Quit Decibell"),
+                    Some(sel!(quitDecibell:)),
+                    ns_string!(""),
+                )
+            };
+            unsafe { quit_item.setTarget(Some(&target)) };
+            menu.addItem(&quit_item);
+
+            let status_bar = NSStatusBar::systemStatusBar();
+            let item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
+            if let Some(button) = item.button(mtm) {
+                let data = NSData::with_bytes(ICON_PNG);
+                if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                    image.setSize(NSSize::new(18.0, 18.0));
+                    image.setTemplate(false);
+                    button.setImage(Some(&image));
+                }
+                button.setToolTip(Some(ns_string!("Decibell")));
+            }
+            item.setMenu(Some(&menu));
+
+            self.target = Some(target);
+            self.status_item = Some(item);
+        }
+    }
+
+    impl Drop for MacTrayState {
+        fn drop(&mut self) {
+            self.set_visible(false);
+        }
+    }
+}
+
 // ── Fallback backend (other platforms) ─────────────────────────────────────────────────────────
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 #[derive(Clone)]
 struct Backend;
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 impl Backend {
     fn start(_tx: futures::channel::mpsc::UnboundedSender<TrayAction>, _cx: &mut App) -> Self {
         Self

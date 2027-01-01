@@ -565,9 +565,10 @@ impl OverlayManager {
     /// desktop annotation overlay independently from the gaming HUD widgets.
     fn reconcile_annotations(&mut self, cx: &mut Context<Self>) {
         // Desktop annotation overlay requires true OS-level capture exclusion
-        // (`WDA_EXCLUDEFROMCAPTURE` on Windows). On Wayland `exclude_from_capture`
-        // is a no-op, so opening it while screen-sharing creates a video feedback loop.
-        let supported = cfg!(windows) && cx.supports_native_overlay();
+        // (`WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on macOS). On Wayland
+        // `exclude_from_capture` is a no-op, so opening it while screen-sharing creates a video
+        // feedback loop.
+        let supported = cfg!(any(windows, target_os = "macos")) && cx.supports_native_overlay();
         if !supported || !cx.windows().contains(&self.main_window) {
             self.close_annotation_overlay(cx);
             return;
@@ -732,7 +733,7 @@ fn close_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
 }
 
 fn hide_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(managed) = slot.as_mut() {
             if !managed.visible {
@@ -752,7 +753,7 @@ fn hide_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         close_window(slot, cx);
     }
@@ -770,11 +771,12 @@ fn sync_compact_window<V: gpui::Render + 'static>(
     build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) {
-    // On Windows DirectComposition handles per-pixel premultiplied alpha natively; legacy
-    // acrylic blur paints a full-rectangle halo behind rounded/transparent overlay widgets.
-    #[cfg(windows)]
+    // On Windows DirectComposition handles per-pixel premultiplied alpha natively (legacy
+    // acrylic blur paints a rectangular halo behind rounded cards); on macOS `Blurred` attaches
+    // a rectangular `NSVisualEffectView` halo behind rounded overlay HUDs.
+    #[cfg(any(windows, target_os = "macos"))]
     let background = WindowBackgroundAppearance::Transparent;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let background = if settings.style.blur {
         WindowBackgroundAppearance::Blurred
     } else {

@@ -8,6 +8,8 @@
 //!   [`DESKTOP_ID`]. The session connection exists only while a progress shows: made on the first
 //!   value, dropped after the clear.
 //! - Windows: `ITaskbarList3` (normal / paused / none).
+//! - macOS: `NSDockTile` content view holding the app icon (`NSImageView`) plus a horizontal
+//!   `NSProgressIndicator` bar, cleared back to the default icon on `Shown::None`.
 //!
 //! Sent only when what shows changes (to the 1/1000), at most four times a second while it moves
 //! (the renderer's rate), always at once when it appears, pauses or clears. No timer: the store
@@ -184,12 +186,100 @@ impl Sink {
     }
 }
 
-/// macOS (the dock tile's progress) and others: not built.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Sink {
+    indicator: Option<objc2::rc::Retained<objc2_app_kit::NSProgressIndicator>>,
+    content_view: Option<objc2::rc::Retained<objc2_app_kit::NSImageView>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Sink {
+    fn show(&mut self, shown: Shown, _: AnyWindowHandle, _: &mut App) {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{
+            NSApplication, NSImageView, NSProgressIndicator, NSProgressIndicatorStyle,
+        };
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let dock_tile = app.dockTile();
+
+        match shown {
+            Shown::None => {
+                if self.indicator.is_some() || self.content_view.is_some() {
+                    self.indicator = None;
+                    self.content_view = None;
+                    dock_tile.setContentView(None);
+                    dock_tile.display();
+                }
+            }
+            Shown::Value { permille, .. } => {
+                if self.indicator.is_none() {
+                    let raw_size = dock_tile.size();
+                    let tile_size = if raw_size.width > 0.0 && raw_size.height > 0.0 {
+                        raw_size
+                    } else {
+                        NSSize::new(128.0, 128.0)
+                    };
+                    let frame = NSRect::new(NSPoint::new(0.0, 0.0), tile_size);
+                    let image_view = NSImageView::initWithFrame(mtm.alloc(), frame);
+                    if let Some(icon) = app.applicationIconImage() {
+                        image_view.setImage(Some(&icon));
+                    }
+
+                    let pad_x = (tile_size.width * 0.06).round();
+                    let bar_h = (tile_size.height * 0.14).clamp(10.0, 20.0);
+                    let bar_y = (tile_size.height * 0.08).round();
+                    let bar_frame = NSRect::new(
+                        NSPoint::new(pad_x, bar_y),
+                        NSSize::new((tile_size.width - pad_x * 2.0).max(16.0), bar_h),
+                    );
+                    let indicator = NSProgressIndicator::initWithFrame(mtm.alloc(), bar_frame);
+                    indicator.setStyle(NSProgressIndicatorStyle::Bar);
+                    indicator.setIndeterminate(false);
+                    indicator.setMinValue(0.0);
+                    indicator.setMaxValue(1.0);
+                    indicator.setDoubleValue(0.0);
+                    image_view.addSubview(&indicator);
+
+                    dock_tile.setContentView(Some(&image_view));
+                    self.content_view = Some(image_view);
+                    self.indicator = Some(indicator);
+                }
+                if let Some(indicator) = &self.indicator {
+                    indicator.setDoubleValue(f64::from(permille) / 1000.0);
+                    dock_tile.display();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if self.indicator.is_some() || self.content_view.is_some() {
+            self.indicator = None;
+            self.content_view = None;
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let dock_tile = objc2_app_kit::NSApplication::sharedApplication(mtm).dockTile();
+                dock_tile.setContentView(None);
+                dock_tile.display();
+            }
+        }
+    }
+}
+
+/// Other platforms: not built.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows, target_os = "macos")))]
 #[derive(Default)]
 struct Sink;
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows, target_os = "macos")))]
 impl Sink {
     fn show(&mut self, _: Shown, _: AnyWindowHandle, _: &mut App) {}
 }
