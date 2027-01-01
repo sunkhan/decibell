@@ -1729,11 +1729,7 @@ fn quick_sound_button(sound_available: bool, share_audio: bool, disabled: bool, 
         .when(share_audio, |this| this.bg(theme.color_accent_soft))
         .when(off, |this| this.opacity(0.5))
         .when(!sound_available, |this| {
-            this.tooltip(title_tooltip(if cfg!(target_os = "macos") {
-                "Not available on macOS yet."
-            } else {
-                "Needs hardware video encoding."
-            }))
+            this.tooltip(title_tooltip("Needs native video encoding."))
         })
         .when(!off, |this| {
             this.cursor_pointer()

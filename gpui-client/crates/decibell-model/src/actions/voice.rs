@@ -1635,10 +1635,10 @@ pub fn toggle_stream_audio_app(id: &str, cx: &mut App) {
     push_live_audio_filter(&model, cx);
 }
 
-/// Whether this session can pick stream-audio apps (native capture is the only path
-/// here; macOS has no per-app stream audio).
+/// Whether this session can pick stream-audio apps (native capture across
+/// Linux, Windows, and macOS ScreenCaptureKit).
 pub fn can_pick_stream_audio_apps() -> bool {
-    !cfg!(target_os = "macos")
+    true
 }
 
 /// Go Live (`handleGoLive` on the native path): the core opens capture (the portal's
@@ -1661,7 +1661,7 @@ pub fn go_live(cx: &mut App) {
         o.set_phase(OwnStreamPhase::Starting, cx);
         (o.source_id.clone(), o.attempt)
     });
-    if cfg!(target_os = "windows") && source_id.is_none() {
+    if cfg!(any(target_os = "windows", target_os = "macos")) && source_id.is_none() {
         model.live.voice.own_stream.update(cx, |o, cx| {
             o.set_error(Some("Pick a screen or window to share first.".into()), cx);
             o.set_phase(OwnStreamPhase::Idle, cx);
@@ -1671,9 +1671,9 @@ pub fn go_live(cx: &mut App) {
     let st = StreamSettings::of(model.settings.read(cx).get());
     let share_audio = can_pick_stream_audio_apps() && st.share_audio;
 
-    // On Windows, when streaming a window with sound on in "Only these" mode, automatically
-    // include the chosen window's owning app for this stream if it has an audio identity.
-    let resolve_window_audio = cfg!(target_os = "windows")
+    // On Windows and macOS, when streaming a window with sound on in "Only these" mode,
+    // automatically include the chosen window's owning app for this stream.
+    let resolve_window_audio = cfg!(any(target_os = "windows", target_os = "macos"))
         && share_audio
         && st.audio_mode == StreamAudioMode::Selected
         && source_id.as_deref().is_some_and(|id| id.starts_with("window:"));
@@ -1909,7 +1909,7 @@ pub fn set_live_stream_audio(enabled: bool, cx: &mut App) {
     let st = StreamSettings::of(model.settings.read(cx).get());
     let source_id = model.live.voice.own_stream.read(cx).source_id.clone();
 
-    let resolve_window_audio = cfg!(target_os = "windows")
+    let resolve_window_audio = cfg!(any(target_os = "windows", target_os = "macos"))
         && enabled
         && st.audio_mode == StreamAudioMode::Selected
         && source_id.as_deref().is_some_and(|id| id.starts_with("window:"));
@@ -2050,7 +2050,7 @@ pub fn switch_stream_source(
                     super::calls::announce_stream_start(&model, &next, cx);
                     // On Windows, keep auto-included window audio aligned when switching windows/screens
                     // in "Only these" audio mode without restarting the audio mixer.
-                    if cfg!(target_os = "windows") && next.has_audio {
+                    if cfg!(any(target_os = "windows", target_os = "macos")) && next.has_audio {
                         let st = StreamSettings::of(model.settings.read(cx).get());
                         if st.audio_mode == StreamAudioMode::Selected {
                             if source_id.as_deref().is_some_and(|id| id.starts_with("window:")) {
@@ -2173,7 +2173,7 @@ fn cap_values(caps: &[CodecCap]) -> Vec<api::streaming::CodecCapValue> {
         .collect()
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 async fn probe_encoders(force: bool) -> Result<Vec<EncoderCap>, UiError> {
     let raw = if force {
         let res = core(api::streaming::probe_native_encoders()).await;
@@ -2206,7 +2206,7 @@ async fn probe_encoders(force: bool) -> Result<Vec<EncoderCap>, UiError> {
         .collect())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 async fn probe_encoders(_force: bool) -> Result<Vec<EncoderCap>, UiError> {
     Ok(Vec::new())
 }

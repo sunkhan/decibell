@@ -49,6 +49,7 @@ pub enum EncoderWireTag {
     Qsv = 3,
     Vaapi = 4,
     SoftwareSvtAv1 = 5,
+    VideoToolbox = 6,
 }
 
 impl EncoderWireTag {
@@ -59,6 +60,7 @@ impl EncoderWireTag {
             Backend::Amf => Self::Amf,
             Backend::Qsv => Self::Qsv,
             Backend::Vaapi => Self::Vaapi,
+            Backend::VideoToolbox => Self::VideoToolbox,
             Backend::Software => Self::SoftwareSvtAv1,
         }
     }

@@ -993,8 +993,8 @@ impl H264Encoder {
                     let vbv_bits = super::bitrate_preset::rate_buffer_bits(codec_name, config.bitrate_kbps, fps);
                     unsafe { (*context.as_mut_ptr()).rc_buffer_size = vbv_bits; }
                 }
-                // Software was opened above; AMF / Quick Sync are Windows'.
-                Backend::Software | Backend::Amf | Backend::Qsv => {}
+                // Software was opened above; AMF / Quick Sync are Windows'; VideoToolbox is macOS'.
+                Backend::Software | Backend::Amf | Backend::Qsv | Backend::VideoToolbox => {}
             }
             if config.detail {
                 for (k, v) in super::bitrate_preset::detail_opts(codec_name) {

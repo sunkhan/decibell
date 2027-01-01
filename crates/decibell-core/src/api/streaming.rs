@@ -19,7 +19,9 @@ use crate::net::proto::{packet, *};
 use crate::state;
 
 #[cfg(target_os = "windows")]
-use crate::media::{capture_audio_wasapi, AudioStreamEngine};
+use crate::media::capture_audio_wasapi;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::media::AudioStreamEngine;
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct StartScreenShareArgs {
@@ -211,17 +213,22 @@ fn start_stream_packet(
 pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScreenShareResult, CoreError> {
     crate::rt::run(async move {
         let state_arc = state::shared();
-        // Linux-only: renderer opted into native encoding. Drives whether we
-        // defer engine storage to attach the capture pipeline after the lock.
+        // Linux / macOS native encode: defer engine storage so blocking capture
+        // startup (XDG portal on Linux, ScreenCaptureKit on macOS) runs off the
+        // AppState lock and off the Tokio async worker thread.
         let native_linux = cfg!(target_os = "linux") && args.native_encode.unwrap_or(false);
+        let native_macos = cfg!(target_os = "macos") && args.native_encode.unwrap_or(true);
         // Native encode: resolve what to open BEFORE taking the AppState
         // lock (and, on Linux, before the portal dialog). The probe
         // test-encodes on real hardware (hundreds of ms); its result is
         // cached for the process and on disk, so this only probes (off the
         // runtime) the first time on a machine, or after a driver change.
         let chroma_444 = args.chroma_444.unwrap_or(false);
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        let native_plan = if native_linux || (cfg!(target_os = "windows") && args.native_encode.unwrap_or(true)) {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let native_plan = if native_linux
+            || (cfg!(any(target_os = "windows", target_os = "macos"))
+                && args.native_encode.unwrap_or(true))
+        {
             let probed = crate::rt::spawn_blocking(crate::media::encoder_probe::cached)
                 .await
                 .map_err(|e| CoreError::other(format!("encoder probe failed: {e}")))?;
@@ -425,17 +432,17 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     }
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
                 // source_id is ignored on the renderer (WebCodecs) path;
-                // getDisplayMedia / ScreenCaptureKit handle the picker there.
+                // getDisplayMedia handles the picker there.
                 let _ = args.source_id;
             }
 
-            // Linux native encode is attached AFTER the lock (below) because
-            // the portal dialog blocks on the user — so defer storing the
-            // engine. Every other path stores it here under the lock.
-            if native_linux {
+            // Linux and macOS native encode are attached AFTER the lock (below)
+            // because portal / ScreenCaptureKit startup blocks — so defer storing
+            // the engine. Every other path stores it here under the lock.
+            if native_linux || native_macos {
                 (announce, Some(engine), session_id, size)
             } else {
                 let own_uid = s.uid;
@@ -622,7 +629,171 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 encoder: started.label,
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        if let Some(mut engine) = deferred_engine {
+            let source_id = args
+                .source_id
+                .clone()
+                .ok_or_else(|| CoreError::invalid("source_id required on macOS"))?;
+            let plan = native_plan.transpose()?.unwrap_or_default();
+            let detail = args.detail.unwrap_or(false);
+            let choices: Vec<_> = plan
+                .iter()
+                .map(|c| {
+                    let ceiling = if detail && c.hardware {
+                        crate::media::encode_util::DETAIL_CEILING
+                    } else {
+                        c.ceiling
+                    };
+                    (c.candidate, c.codec, c.label.clone(), ceiling)
+                })
+                .collect();
+            let own_uid_mac = state_arc.lock().await.uid;
+            crate::media::clip::recorder().start_own_stream(own_uid_mac, args.width, args.height);
+
+            let orig_w = args.width;
+            let orig_h = args.height;
+            let fps = args.fps;
+            let req_kbps = args.video_bitrate_kbps;
+            let clippable_gop = args.clippable_gop.unwrap_or(false);
+            let include_cursor = args.include_cursor.unwrap_or(true);
+            let (mut engine, start_res) = crate::rt::spawn_blocking(move || {
+                let res = engine.start_macos(
+                    &source_id,
+                    &choices,
+                    orig_w,
+                    orig_h,
+                    fps,
+                    req_kbps,
+                    auto_bitrate,
+                    detail,
+                    clippable_gop,
+                    include_cursor,
+                );
+                (engine, res)
+            })
+            .await
+            .map_err(|e| {
+                crate::media::clip::recorder().stop_own_stream();
+                CoreError::other(format!("macOS screen share task failed: {e}"))
+            })?;
+            let (width, height, codec_kind, label, eff_total_kbps) = match start_res {
+                Ok(res) => res,
+                Err(e) => {
+                    crate::media::clip::recorder().stop_own_stream();
+                    return Err(CoreError::other(e));
+                }
+            };
+
+            let audio_engine = if args.share_audio {
+                let voice_ctx = {
+                    let s = state_arc.lock().await;
+                    let filter = s.stream_audio_filter.clone();
+                    let mls_ring = s.voice_mls.as_ref().map(|h| h.ring.clone());
+                    s.voice_engine
+                        .as_ref()
+                        .map(|v| (v.voice_socket(), v.sender_id().to_string(), filter, mls_ring))
+                };
+                match voice_ctx {
+                    Some((voice_socket, audio_sender_id, filter, mls_ring)) => {
+                        let audio_res = crate::rt::spawn_blocking(move || {
+                            crate::media::capture_sck::SckAudioCapture::start(&filter)
+                        })
+                        .await
+                        .map_err(|e| format!("ScreenCaptureKit audio task failed: {e}"))
+                        .and_then(|r| r);
+                        match audio_res {
+                            Ok((cap, frame_rx)) => {
+                                log::info!("[stream-audio] ScreenCaptureKit audio capture started");
+                                Some(AudioStreamEngine::start(
+                                    frame_rx,
+                                    voice_socket,
+                                    audio_sender_id,
+                                    args.audio_bitrate_kbps,
+                                    Some(Box::new(cap)),
+                                    mls_ring,
+                                ))
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "[stream-audio] ScreenCaptureKit audio start failed: {e}"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let announced_codec = if args.initial_codec == 0 {
+                0
+            } else {
+                codec_kind as u8
+            };
+            if let Some((write_tx, channel_id)) = announce {
+                let data = start_stream_packet(
+                    &args,
+                    channel_id,
+                    width,
+                    height,
+                    announced_codec,
+                    eff_total_kbps,
+                );
+                match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        crate::media::clip::recorder().stop_own_stream();
+                        return Err(CoreError::other("Connection closed"));
+                    }
+                    Err(_) => {
+                        crate::media::clip::recorder().stop_own_stream();
+                        return Err(CoreError::other("Send timed out"));
+                    }
+                }
+            }
+            let mut s = state_arc.lock().await;
+            if s.video_engine.is_some() {
+                crate::media::clip::recorder().stop_own_stream();
+                return Err(CoreError::other("Already sharing screen"));
+            }
+            let own_uid = s.uid;
+            crate::media::clip::recorder().start_own_stream(own_uid, width, height);
+            engine.set_announced_meta(crate::media::AnnouncedStreamMeta {
+                fps: args.fps,
+                width,
+                height,
+                video_bitrate_kbps: eff_total_kbps,
+                has_audio: audio_engine.is_some(),
+                chosen_codec: codec_kind as u8,
+                enforced_codec: args.enforced_codec,
+                takeover_enabled: args.takeover_enabled.unwrap_or(false),
+                takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
+                blocked_annotators: resolve_blocked_annotators(args.blocked_annotators.as_deref()),
+                allow_clipping: args.allow_clipping.unwrap_or(true),
+                source_app: args.source_app.clone().unwrap_or_default(),
+                auto_bitrate,
+                detail,
+                chroma_444,
+                clippable_gop,
+                requested_size: (args.width, args.height),
+            });
+            s.video_engine = Some(engine);
+            if let Some(a) = audio_engine {
+                s.audio_stream_engine = Some(a);
+            }
+            return Ok(StartScreenShareResult {
+                width,
+                height,
+                codec: codec_kind as u8,
+                encoder: label,
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = deferred_engine;
 
         // Renderer-WebCodecs path (Linux without native, macOS) and Windows
@@ -706,7 +877,7 @@ async fn discard_session_engines(session_id: u64) {
 
 /// One encoder a native start may open, with what the platform's start
 /// needs to know about it.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug)]
 struct PlannedEncoder {
     candidate: crate::media::encoder_backend::Candidate,
@@ -714,7 +885,7 @@ struct PlannedEncoder {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     encoder_name: String,
     label: String,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     hardware: bool,
     /// The largest size a "Source" stream is encoded at with it.
     ceiling: (u32, u32),
@@ -726,7 +897,7 @@ struct PlannedEncoder {
 /// the codec (the stream may then not fall through to software AV1 unless
 /// AV1 is what was asked for). An empty plan is an error: nothing on this
 /// machine encodes the codec.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn native_start_plan(
     probed: &crate::media::encoder_probe::Probed,
     initial: u8,
@@ -734,7 +905,7 @@ fn native_start_plan(
     chroma_444: bool,
 ) -> Result<Vec<PlannedEncoder>, CoreError> {
     use crate::media::encoder_backend::{backend_label, hardware_ceiling, software_limits, Backend, Os};
-    let os = if cfg!(target_os = "windows") { Os::Windows } else { Os::Linux };
+    let os = Os::current().unwrap_or(Os::Linux);
     let plan = if chroma_444 {
         crate::media::encoder_probe::plan_444(probed)
     } else {
@@ -944,7 +1115,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                 video.retarget(media_socket, Some(ring.clone()), recv_demand);
                 // Native-encode paths force their own keyframe; the renderer forces
                 // one for the WebCodecs path.
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 video.request_keyframe();
             }
             // Re-point stream audio too (present only when sharing audio).
@@ -1073,7 +1244,20 @@ pub async fn update_stream_params(
                 )
                 .map_err(CoreError::other)?;
 
-            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            #[cfg(target_os = "macos")]
+            let (width, height, codec, encoder, eff_kbps) = video
+                .reconfigure_macos(
+                    args.width,
+                    args.height,
+                    args.fps,
+                    args.video_bitrate_kbps,
+                    auto_bitrate,
+                    detail,
+                    clippable_gop,
+                )
+                .map_err(CoreError::other)?;
+
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
             let (width, height, codec, encoder, eff_kbps) = {
                 return Err(CoreError::other(
                     "Live parameter updates are not supported on this platform",
@@ -1320,7 +1504,87 @@ pub async fn switch_stream_source(
             return Ok(result);
         }
 
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let source_id = args
+                .source_id
+                .as_deref()
+                .ok_or_else(|| CoreError::invalid("source_id required on macOS"))?
+                .to_string();
+            let (session_id, cur_w, cur_h, fps, include_cursor) = {
+                let s = state_arc.lock().await;
+                let video = s
+                    .video_engine
+                    .as_ref()
+                    .ok_or_else(|| CoreError::other("Not currently streaming"))?;
+                let (w, h, fps, cursor) =
+                    video.macos_switch_context().map_err(CoreError::other)?;
+                (video.session_id(), w, h, fps, cursor)
+            };
+            let (new_capture, new_rx, new_end) = crate::rt::spawn_blocking(move || {
+                crate::media::capture_sck::SckVideoCapture::start(
+                    &source_id,
+                    cur_w,
+                    cur_h,
+                    fps,
+                    include_cursor,
+                )
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("capture switch join failed: {e}")))?
+            .map_err(CoreError::other)?;
+
+            let (result, announce) = {
+                let mut s = state_arc.lock().await;
+                let in_call = s.active_call.is_some();
+                let Some(video) = s
+                    .video_engine
+                    .as_mut()
+                    .filter(|v| v.session_id() == session_id)
+                else {
+                    drop(s);
+                    crate::rt::spawn_blocking(move || drop(new_capture));
+                    return Err(CoreError::other("Stream ended while switching source"));
+                };
+                let (width, height, codec, encoder, eff_kbps) = video
+                    .commit_macos_source_switch(new_capture, new_rx, new_end)
+                    .map_err(CoreError::other)?;
+                let meta = video.announced_meta_mut();
+                meta.width = width;
+                meta.height = height;
+                meta.video_bitrate_kbps = eff_kbps;
+                meta.chosen_codec = codec;
+                meta.source_app = args.source_app.clone().unwrap_or_default();
+                let announce = if !in_call {
+                    let target_ch = video.announce_target();
+                    let meta_snap = video.announced_meta().clone();
+                    target_ch.and_then(|(server_id, channel_id)| {
+                        s.communities
+                            .get(&server_id)
+                            .and_then(|c| c.connection_write_tx())
+                            .map(|tx| (tx, announced_meta_packet(&meta_snap, channel_id)))
+                    })
+                } else {
+                    None
+                };
+                (
+                    StartScreenShareResult {
+                        width,
+                        height,
+                        codec,
+                        encoder,
+                    },
+                    announce,
+                )
+            };
+            if let Some((tx, pkt)) = announce {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await;
+            }
+            return Ok(result);
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = args;
             Err(CoreError::other(
@@ -1457,7 +1721,28 @@ pub async fn set_stream_audio_enabled(
             .map_err(CoreError::other)?
         };
 
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        let audio_engine = {
+            let bitrate = args.audio_bitrate_kbps;
+            crate::rt::spawn_blocking(move || {
+                crate::media::capture_sck::SckAudioCapture::start(&filter).map(|(cap, frame_rx)| {
+                    log::info!("[stream-audio] ScreenCaptureKit audio capture started mid-stream");
+                    AudioStreamEngine::start(
+                        frame_rx,
+                        voice_socket,
+                        audio_sender_id,
+                        bitrate,
+                        Some(Box::new(cap)),
+                        mls_ring,
+                    )
+                })
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("audio start join failed: {e}")))?
+            .map_err(CoreError::other)?
+        };
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (session_id, voice_socket, audio_sender_id, filter, mls_ring);
             return Err(CoreError::other(
@@ -1465,7 +1750,7 @@ pub async fn set_stream_audio_enabled(
             ));
         }
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             let announce = {
                 let mut s = state_arc.lock().await;
@@ -1973,7 +2258,7 @@ where
 /// Native encoder capability returned by `probe_native_encoders`: one per
 /// codec that has a working encoder, hardware first (software, AV1 only,
 /// is listed only when no hardware encoder works at all).
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct NativeEncoderCap {
     /// VideoCodec wire id (1=H264_HW, 3=H265, 4=AV1).
@@ -2001,7 +2286,7 @@ pub struct NativeEncoderCap {
     pub chroma_444_label: Option<String>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn native_caps(report: &crate::media::encoder_probe::ProbeReport) -> Vec<NativeEncoderCap> {
     report
         .caps
@@ -2030,7 +2315,7 @@ fn native_caps(report: &crate::media::encoder_probe::ProbeReport) -> Vec<NativeE
 /// Async + spawn_blocking: the probe opens real hardware encoder sessions,
 /// which takes hundreds of ms — as a sync napi fn it ran on the Electron
 /// main thread and froze every window for the duration.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub async fn probe_native_encoders() -> Result<Vec<NativeEncoderCap>, CoreError> {
     crate::rt::run(async move {
         let probed = crate::rt::spawn_blocking(crate::media::encoder_probe::probe)
@@ -2046,7 +2331,7 @@ pub async fn probe_native_encoders() -> Result<Vec<NativeEncoderCap>, CoreError>
 /// (`<user data>/encoder_probe.json`), else a probe now. What a client
 /// without its own cache (the GPUI client) calls when it needs the list,
 /// e.g. on opening Go Live; never on the startup path.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub async fn cached_native_encoders() -> Result<Vec<NativeEncoderCap>, CoreError> {
     crate::rt::run(async move {
         let probed = crate::rt::spawn_blocking(crate::media::encoder_probe::cached)
@@ -2067,7 +2352,7 @@ pub async fn force_keyframe() -> Result<(), CoreError> {
         // Native pipelines (Windows always; Linux when native_encode is on)
         // own keyframe forcing. On macOS / the Linux renderer-fallback path
         // this is a no-op — WebCodecs forces keyframes JS-side.
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             let state_arc = state::shared();
             let guard = state_arc.lock().await;

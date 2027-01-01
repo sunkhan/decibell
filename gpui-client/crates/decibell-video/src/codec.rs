@@ -196,6 +196,7 @@ pub enum EncodeBackend {
     Qsv,
     Vaapi,
     SoftwareSvtAv1,
+    VideoToolbox,
 }
 
 impl EncodeBackend {
@@ -206,6 +207,7 @@ impl EncodeBackend {
             3 => Some(Self::Qsv),
             4 => Some(Self::Vaapi),
             5 => Some(Self::SoftwareSvtAv1),
+            6 => Some(Self::VideoToolbox),
             _ => None,
         }
     }
@@ -217,6 +219,7 @@ impl EncodeBackend {
             Self::Qsv => 3,
             Self::Vaapi => 4,
             Self::SoftwareSvtAv1 => 5,
+            Self::VideoToolbox => 6,
         }
     }
 
@@ -226,13 +229,14 @@ impl EncodeBackend {
 
     /// Human-readable path + API for the stream details overlay:
     /// `"Hardware (NVENC)"`, `"Hardware (AMF)"`, `"Hardware (Quick Sync)"`,
-    /// `"Hardware (VA-API)"`, `"Software (SVT-AV1)"`.
+    /// `"Hardware (VA-API)"`, `"Hardware (VideoToolbox)"`, `"Software (SVT-AV1)"`.
     pub fn display_path(self) -> &'static str {
         match self {
             Self::Nvenc => "Hardware (NVENC)",
             Self::Amf => "Hardware (AMF)",
             Self::Qsv => "Hardware (Quick Sync)",
             Self::Vaapi => "Hardware (VA-API)",
+            Self::VideoToolbox => "Hardware (VideoToolbox)",
             Self::SoftwareSvtAv1 => "Software (SVT-AV1)",
         }
     }

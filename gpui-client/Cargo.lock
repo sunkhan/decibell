@@ -1901,6 +1901,7 @@ dependencies = [
  "audiopus",
  "base64 0.22.1",
  "bytes",
+ "cc",
  "cpal",
  "dfn3_rs",
  "ed25519-dalek",

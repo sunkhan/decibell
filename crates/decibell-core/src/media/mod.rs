@@ -67,11 +67,20 @@ pub mod stream_audio_mixer;
 // (pure decisions, tested everywhere).
 pub mod encoder_backend;
 // The real probe (test encodes) and its cache.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod encoder_probe;
 // SVT-AV1 through FFmpeg's libsvtav1: the software last resort.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod encoder_software;
+// Apple Silicon direct VideoToolbox hardware encoder + VTPixelTransferSession.
+#[cfg(target_os = "macos")]
+pub mod encoder_videotoolbox;
+// macOS ScreenCaptureKit video/audio capture, source listing, and TCC permissions.
+#[cfg(target_os = "macos")]
+pub mod capture_sck;
+// macOS zero-copy ScreenCaptureKit -> VideoToolbox / SVT-AV1 encoder thread.
+#[cfg(target_os = "macos")]
+pub mod encoder_thread_macos;
 #[cfg(target_os = "windows")]
 pub mod gpu_pipeline;
 // Captured D3D11 frames → CPU NV12 for the software encoder, never waiting
@@ -103,7 +112,7 @@ mod encoder_content;
 #[cfg(all(test, target_os = "linux"))]
 mod encoder_bench;
 // The harnesses' synthetic screen and output checks (tests only).
-#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod encoder_checks;
 // PipeWire / XDG-portal screen capture (universal Linux capture path).
 #[cfg(target_os = "linux")]
@@ -131,8 +140,8 @@ pub mod encoder_thread;
 #[cfg(target_os = "windows")]
 pub mod thumbnail;
 // Thumbnail downscale + capped JPEG encode on a worker thread, shared by
-// the Windows and Linux native capture paths.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+// the Windows, Linux, and macOS native capture paths.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod thumb_encode;
 pub mod pipeline;
 pub mod punch;
@@ -788,12 +797,12 @@ fn active_force_keyframe_slot() -> &'static arc_swap::ArcSwapOption<AtomicBool> 
     ACTIVE_FORCE_KEYFRAME.get_or_init(arc_swap::ArcSwapOption::empty)
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn set_active_force_keyframe(flag: Arc<AtomicBool>) {
     active_force_keyframe_slot().store(Some(flag));
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn clear_active_force_keyframe_if(flag: &Arc<AtomicBool>) {
     active_force_keyframe_slot().rcu(|cur| match cur {
         Some(existing) if Arc::ptr_eq(existing, flag) => None,
@@ -1147,6 +1156,20 @@ pub struct VideoEngine {
     lin_force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "linux")]
     lin_thumbnail_task: Option<tokio::task::JoinHandle<()>>,
+    /// macOS-only: native ScreenCaptureKit + VideoToolbox/SVT-AV1 encode thread,
+    /// keyframe flag handle, and thumbnail drain task.
+    #[cfg(target_os = "macos")]
+    mac_ceiling: (u32, u32),
+    #[cfg(target_os = "macos")]
+    mac_source_size: (u32, u32),
+    #[cfg(target_os = "macos")]
+    mac_include_cursor: bool,
+    #[cfg(target_os = "macos")]
+    mac_encoder_thread: Option<encoder_thread_macos::MacEncoderThread>,
+    #[cfg(target_os = "macos")]
+    mac_force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(target_os = "macos")]
+    mac_thumbnail_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Which native capture backend is feeding the Windows encoder thread.
@@ -1243,7 +1266,7 @@ type AnnounceTarget = Arc<arc_swap::ArcSwapOption<(String, String)>>;
 /// call). The channel is bounded at 1 and the encoder thread uses try_send,
 /// so a slow server drops a thumbnail instead of back-pressuring the encoder.
 /// The task ends once the encoder thread drops its sender.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn spawn_thumbnail_sender(
     target: AnnounceTarget,
 ) -> (tokio::sync::mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
@@ -1326,6 +1349,18 @@ impl VideoEngine {
             lin_force_keyframe: None,
             #[cfg(target_os = "linux")]
             lin_thumbnail_task: None,
+            #[cfg(target_os = "macos")]
+            mac_ceiling: (3840, 2160),
+            #[cfg(target_os = "macos")]
+            mac_source_size: (0, 0),
+            #[cfg(target_os = "macos")]
+            mac_include_cursor: true,
+            #[cfg(target_os = "macos")]
+            mac_encoder_thread: None,
+            #[cfg(target_os = "macos")]
+            mac_force_keyframe: None,
+            #[cfg(target_os = "macos")]
+            mac_thumbnail_task: None,
         }
     }
 
@@ -2055,6 +2090,275 @@ impl VideoEngine {
         }
     }
 
+    /// macOS-only: start zero-copy ScreenCaptureKit capture + VideoToolbox / SVT-AV1 encode.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_macos(
+        &mut self,
+        source_id: &str,
+        choices: &[(encoder_backend::Candidate, caps::CodecKind, String, (u32, u32))],
+        orig_width: u32,
+        orig_height: u32,
+        fps: u32,
+        requested_total_kbps: u32,
+        auto_bitrate: bool,
+        detail: bool,
+        clippable_gop: bool,
+        include_cursor: bool,
+    ) -> Result<(u32, u32, caps::CodecKind, String, u32), String> {
+        let (req_w, req_h) = if orig_width > 0 && orig_height > 0 {
+            ((orig_width & !1).max(64), (orig_height & !1).max(64))
+        } else {
+            (0, 0)
+        };
+        let (capture, rx, end) =
+            capture_sck::SckVideoCapture::start(source_id, req_w, req_h, fps, include_cursor)?;
+        let src_w = capture.source_width.max(64);
+        let src_h = capture.source_height.max(64);
+        let mut current_cap_size = if req_w > 0 && req_h > 0 {
+            (req_w, req_h)
+        } else {
+            ((src_w & !1).max(64), (src_h & !1).max(64))
+        };
+
+        let initial_codec = choices.first().map_or(1u8, |c| c.1 as u8);
+        let (thumb_tx, thumb_task) = spawn_thumbnail_sender(self.announce_target.clone());
+        let mut last_err = "No usable macOS encoder available".to_string();
+        let mut capture_opt = Some((capture, rx, end));
+        for &(candidate, codec, ref label, ceiling) in choices {
+            // Recompute the "Source" encode dimensions against THIS candidate's ceiling so
+            // falling back from 4K VideoToolbox to 1080p Software sizes within CPU limits.
+            let (enc_w, enc_h) = if orig_width > 0 && orig_height > 0 {
+                ((orig_width & !1).max(64), (orig_height & !1).max(64))
+            } else {
+                encode_util::source_encode_size(src_w, src_h, ceiling.0, ceiling.1)
+            };
+            if candidate.backend == encoder_backend::Backend::Software {
+                if let Some(why) = encoder_backend::software_refusal(
+                    enc_w,
+                    enc_h,
+                    fps,
+                    encoder_probe::logical_cpus(),
+                ) {
+                    last_err = why;
+                    continue;
+                }
+            }
+            let software_fallback = choices
+                .iter()
+                .any(|c| c.0.backend == encoder_backend::Backend::Software)
+                && encoder_backend::software_refusal(
+                    enc_w,
+                    enc_h,
+                    fps,
+                    encoder_probe::logical_cpus(),
+                )
+                .is_none();
+
+            let actual_codec_byte = codec as u8;
+            let eff_total = resolve_stream_bitrate_kbps(
+                auto_bitrate,
+                orig_width,
+                orig_height,
+                enc_w,
+                enc_h,
+                fps,
+                initial_codec,
+                actual_codec_byte,
+                requested_total_kbps,
+                false,
+            );
+            let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total);
+            self.sender.set_frame_rate(fps);
+            self.sender.set_total_bitrate(eff_total);
+            let Some((mut cap, frame_rx, cap_end)) = capture_opt.take() else {
+                break;
+            };
+            if (enc_w, enc_h) != current_cap_size {
+                cap.update_config(enc_w, enc_h, fps, include_cursor);
+                current_cap_size = (enc_w, enc_h);
+            }
+            let cfg = encoder_thread_macos::MacEncoderConfig {
+                candidate,
+                codec,
+                encoder_label: label.clone(),
+                software_fallback: software_fallback
+                    && candidate.backend != encoder_backend::Backend::Software,
+                codec_wire_byte: actual_codec_byte,
+                width: enc_w,
+                height: enc_h,
+                fps,
+                bitrate_kbps: picture_kbps,
+                total_kbps: eff_total,
+                adaptive_bitrate: auto_bitrate,
+                detail,
+                clippable_gop,
+                include_cursor,
+                local_username: Arc::from(self.self_username.as_str()),
+                video_sender: Arc::clone(&self.sender),
+                thumbnail_tx: thumb_tx.clone(),
+            };
+            match encoder_thread_macos::MacEncoderThread::start(cap, frame_rx, cap_end, cfg) {
+                Ok(thread) => {
+                    let kf = thread.force_keyframe_handle();
+                    set_active_force_keyframe(Arc::clone(&kf));
+                    self.mac_ceiling = ceiling;
+                    self.mac_source_size = (src_w, src_h);
+                    self.mac_include_cursor = include_cursor;
+                    self.mac_encoder_thread = Some(thread);
+                    self.mac_force_keyframe = Some(kf);
+                    self.mac_thumbnail_task = Some(thumb_task);
+                    return Ok((enc_w, enc_h, codec, label.clone(), eff_total));
+                }
+                Err((e, returned_capture)) => {
+                    log::warn!("[stream/macos] {} open failed: {e}", label);
+                    encoder_probe::note_failed(candidate, codec, &e);
+                    last_err = e;
+                    // Reuse the existing SCStream for the next candidate without tearing it down.
+                    capture_opt = returned_capture;
+                }
+            }
+        }
+        thumb_task.abort();
+        Err(last_err)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_macos(
+        &mut self,
+        orig_width: u32,
+        orig_height: u32,
+        fps: u32,
+        requested_total_kbps: u32,
+        auto_bitrate: bool,
+        detail: bool,
+        clippable_gop: bool,
+    ) -> Result<(u32, u32, u8, String, u32), String> {
+        let thread = self
+            .mac_encoder_thread
+            .as_ref()
+            .ok_or_else(|| "Not running native macOS encoder".to_string())?;
+        let (src_w, src_h) = self.mac_source_size;
+        let (enc_w, enc_h) = if orig_width > 0 && orig_height > 0 {
+            ((orig_width & !1).max(64), (orig_height & !1).max(64))
+        } else {
+            encode_util::source_encode_size(src_w, src_h, self.mac_ceiling.0, self.mac_ceiling.1)
+        };
+        let cur_codec = self.announced_meta.chosen_codec;
+        let eff_total = resolve_stream_bitrate_kbps(
+            auto_bitrate,
+            orig_width,
+            orig_height,
+            enc_w,
+            enc_h,
+            fps,
+            cur_codec,
+            cur_codec,
+            requested_total_kbps,
+            false,
+        );
+        let params = encoder_thread_macos::MacReconfigureParams {
+            width: enc_w,
+            height: enc_h,
+            fps,
+            bitrate_kbps: video_pipeline::PictureKbps::of_total(eff_total),
+            total_kbps: eff_total,
+            adaptive_bitrate: auto_bitrate,
+            detail,
+            clippable_gop,
+            include_cursor: self.mac_include_cursor,
+        };
+        let (w, h, codec, label) = thread.reconfigure(params)?;
+        Ok((w, h, codec as u8, label, eff_total))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_switch_context(&self) -> Result<(u32, u32, u32, bool), String> {
+        if self.mac_encoder_thread.is_none() {
+            return Err("Not running native macOS encoder".to_string());
+        }
+        Ok((
+            self.announced_meta.width,
+            self.announced_meta.height,
+            self.announced_meta.fps,
+            self.mac_include_cursor,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn commit_macos_source_switch(
+        &mut self,
+        new_capture: capture_sck::SckVideoCapture,
+        new_rx: std::sync::mpsc::Receiver<capture_sck::SckVideoFrame>,
+        new_end: Arc<capture_sck::SckCaptureEndSlot>,
+    ) -> Result<(u32, u32, u8, String, u32), String> {
+        let thread = self
+            .mac_encoder_thread
+            .as_ref()
+            .ok_or_else(|| "Not running native macOS encoder".to_string())?;
+        let src_w = new_capture.source_width.max(64);
+        let src_h = new_capture.source_height.max(64);
+        self.mac_source_size = (src_w, src_h);
+        let (req_w, req_h) = self.announced_meta.requested_size;
+        let (enc_w, enc_h) = if req_w > 0 && req_h > 0 {
+            ((req_w & !1).max(64), (req_h & !1).max(64))
+        } else {
+            encode_util::source_encode_size(src_w, src_h, self.mac_ceiling.0, self.mac_ceiling.1)
+        };
+        let meta = &self.announced_meta;
+        let eff_total = resolve_stream_bitrate_kbps(
+            meta.auto_bitrate,
+            req_w,
+            req_h,
+            enc_w,
+            enc_h,
+            meta.fps,
+            meta.chosen_codec,
+            meta.chosen_codec,
+            meta.video_bitrate_kbps,
+            false,
+        );
+        let reconfigure = if (enc_w, enc_h) != (meta.width, meta.height) {
+            Some(encoder_thread_macos::MacReconfigureParams {
+                width: enc_w,
+                height: enc_h,
+                fps: meta.fps,
+                bitrate_kbps: video_pipeline::PictureKbps::of_total(eff_total),
+                total_kbps: eff_total,
+                adaptive_bitrate: meta.auto_bitrate,
+                detail: meta.detail,
+                clippable_gop: meta.clippable_gop,
+                include_cursor: self.mac_include_cursor,
+            })
+        } else {
+            None
+        };
+        let (w, h, codec, label) = thread.swap_source(new_capture, new_rx, new_end, reconfigure)?;
+        Ok((w, h, codec as u8, label, eff_total))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stop_macos(&mut self) {
+        if let Some(flag) = self.mac_force_keyframe.take() {
+            clear_active_force_keyframe_if(&flag);
+        }
+        if let Some(mut thread) = self.mac_encoder_thread.take() {
+            thread.stop();
+        }
+        if let Some(task) = self.mac_thumbnail_task.take() {
+            task.abort();
+        }
+    }
+
+    /// macOS-only: nudge the encode thread to emit a keyframe.
+    #[cfg(target_os = "macos")]
+    pub fn request_keyframe(&self) {
+        if let Some(flag) = &self.mac_force_keyframe {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Send a single encoded chunk produced by the renderer's
     /// `WebCodecs.VideoEncoder`. The renderer-side `StreamCapture`
     /// also paints a self-preview locally from raw `VideoFrame`s, so
@@ -2084,6 +2388,8 @@ impl VideoEngine {
         self.stop_windows();
         #[cfg(target_os = "linux")]
         self.stop_linux();
+        #[cfg(target_os = "macos")]
+        self.stop_macos();
         // Only OUR sink: this runs on a blocking thread after
         // stop_screen_share returned, and the next stream may already own
         // the slot (see clear_frame_sink_if).
@@ -2105,7 +2411,7 @@ impl Drop for VideoEngine {
 /// falling through from H.264 to software AV1) recompute the perceptual
 /// sweet-spot cap for the actual `(enc_w, enc_h, codec_wire)` while preserving
 /// Data saver mode if the caller requested a saver-scaled bitrate.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn resolve_stream_bitrate_kbps(
     auto_bitrate: bool,
@@ -2513,7 +2819,7 @@ mod video_recv_tests {
         handle.join().unwrap();
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn direct_keyframe_hook_sets_atomic_and_scopes_clear() {
         let _guard = KF_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());

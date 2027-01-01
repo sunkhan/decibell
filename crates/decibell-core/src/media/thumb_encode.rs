@@ -8,7 +8,7 @@
 //! (`features/voice/thumbnailConfig.ts`) and the community server's
 //! `MAX_STREAM_THUMB_BYTES` (src/community/main.cpp).
 
-#![cfg(any(target_os = "linux", target_os = "windows"))]
+#![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::{Duration, Instant};

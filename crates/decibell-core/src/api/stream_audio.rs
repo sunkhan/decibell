@@ -92,9 +92,30 @@ pub async fn list_stream_audio_apps(args: ListStreamAudioAppsArgs) -> Result<Str
                     .collect(),
             });
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "macos")]
         {
-            // macOS has no native stream audio — unsupported.
+            let source_id = args.source_id;
+            let rows = crate::rt::spawn_blocking(move || {
+                crate::media::capture_sck::list_audio_apps(source_id.as_deref())
+            })
+            .await
+            .map_err(|e| CoreError::other(format!("app enumeration failed: {}", e)))?;
+            return Ok(StreamAudioAppList {
+                supported: true,
+                apps: rows
+                    .into_iter()
+                    .map(|r| StreamAudioAppValue {
+                        id: r.id,
+                        name: r.name,
+                        pids: r.pids,
+                        active: true,
+                        owns_window_source: r.owns_window_source,
+                    })
+                    .collect(),
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
             let _ = args;
             Ok(StreamAudioAppList { supported: false, apps: Vec::new() })
         }

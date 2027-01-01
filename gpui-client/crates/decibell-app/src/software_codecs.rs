@@ -51,13 +51,13 @@ async fn run(cx: TestCx) -> anyhow::Result<()> {
 
 /// The round trip; the report's lines on success, the first broken rule otherwise.
 pub fn roundtrip() -> Result<String, String> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     return imp::roundtrip();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     Ok("skipped: no native encoder on this OS".to_string())
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod imp {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
@@ -188,15 +188,15 @@ mod imp {
         }
     }
 
-    /// Windows: the software path's encoder, fed the NV12 picture its D3D11 readback produces.
-    #[cfg(target_os = "windows")]
+    /// Windows / macOS: the software path's encoder, fed NV12 frames directly.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     struct Encoder {
         inner: encoder_software::SoftwareEncoder,
         y: Vec<u8>,
         uv: Vec<u8>,
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     impl Encoder {
         fn open() -> Result<(Self, &'static str), String> {
             let inner =

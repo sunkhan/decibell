@@ -11,7 +11,7 @@
 //! Absent from an FFmpeg build without `--enable-libsvtav1` (the Electron
 //! addon's): `available()` is false, the probe reports no software backend,
 //! and nothing else changes.
-#![cfg(any(target_os = "linux", target_os = "windows"))]
+#![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 
 use ffmpeg_next as ff;
 

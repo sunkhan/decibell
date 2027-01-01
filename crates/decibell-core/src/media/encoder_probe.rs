@@ -26,7 +26,7 @@
 //! backend fail corrects the entry (`note_failed` / `note_working`). A
 //! result with no encoder at all is never trusted from the cache: the next
 //! question probes again (the GPU may only have been busy).
-#![cfg(any(target_os = "linux", target_os = "windows"))]
+#![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 
 use std::sync::Mutex;
 
@@ -49,6 +49,8 @@ const PROBE_FRAMES: usize = 3;
 fn os() -> Os {
     if cfg!(target_os = "windows") {
         Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Macos
     } else {
         Os::Linux
     }
@@ -196,6 +198,53 @@ pub fn adapters() -> Vec<Adapter> {
     out
 }
 
+/// macOS (Apple Silicon): one primary Apple adapter keyed by SoC brand + macOS build string.
+#[cfg(target_os = "macos")]
+pub fn adapters() -> Vec<Adapter> {
+    fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+        let mut size: usize = 0;
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf8(buf).ok()
+    }
+    let name = sysctl_string(c"machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
+    let driver = sysctl_string(c"kern.osversion").unwrap_or_else(|| "macos".into());
+    vec![Adapter {
+        vendor_id: backend::VENDOR_APPLE,
+        device_id: 0,
+        name,
+        driver,
+        primary: true,
+        render_node: None,
+    }]
+}
+
 /// The core's and the app's versions (a release that fixes a backend must
 /// not keep believing an older one's failure) and which of the encoders
 /// this FFmpeg build has (the Electron addon's has no libsvtav1, the GPUI
@@ -203,7 +252,14 @@ pub fn adapters() -> Vec<Adapter> {
 pub fn build_id() -> String {
     let _ = ffmpeg_next::init();
     let mut bits = String::new();
-    for b in [Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Vaapi, Backend::Software] {
+    for b in [
+        Backend::Nvenc,
+        Backend::Amf,
+        Backend::Qsv,
+        Backend::Vaapi,
+        Backend::VideoToolbox,
+        Backend::Software,
+    ] {
         for codec in STREAM_CODECS {
             if let Some(name) = b.encoder_name(codec) {
                 bits.push(if ffmpeg_next::encoder::find_by_name(name).is_some() { '1' } else { '0' });
@@ -212,6 +268,93 @@ pub fn build_id() -> String {
     }
     let app = crate::state::boot_opt().map_or("", |b| b.app_version.as_str());
     format!("{}-{app}-{bits}", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(target_os = "macos")]
+fn test_encode(
+    candidate: Candidate,
+    _adapters: &[Adapter],
+    codec: CodecKind,
+    chroma_444: bool,
+) -> ProbeResult {
+    if chroma_444 {
+        return Err("VideoToolbox does not expose hardware HEVC 4:4:4 encoding".to_string());
+    }
+    match candidate.backend {
+        Backend::VideoToolbox => {
+            if !matches!(codec, CodecKind::H264Hw | CodecKind::H265) {
+                return Err(format!("VideoToolbox has no hardware {codec:?} encoder"));
+            }
+            let mut enc = super::encoder_videotoolbox::VideoToolboxEncoder::open(
+                codec,
+                PROBE_W,
+                PROBE_H,
+                PROBE_FPS,
+                PROBE_KBPS,
+                2,
+                false,
+            )?;
+            let mut packets = 0usize;
+            let mut first_is_key = None;
+            for i in 0..PROBE_FRAMES as u32 {
+                let pb = super::encoder_videotoolbox::create_probe_nv12_buffer(PROBE_W, PROBE_H, i)?;
+                enc.encode_pixel_buffer(&pb, i as i64 * (90_000 / PROBE_FPS as i64), i == 0)?;
+            }
+            enc.complete_frames()?;
+            enc.drain_packets(|data, is_key, _pts| {
+                if !data.is_empty() {
+                    if first_is_key.is_none() {
+                        first_is_key = Some(is_key);
+                    }
+                    packets += 1;
+                }
+            });
+            check_probe_output(packets, first_is_key)
+        }
+        Backend::Software => {
+            if codec != CodecKind::Av1 {
+                return Err(format!("software backend encodes AV1 only (not {codec:?})"));
+            }
+            let mut enc = super::encoder_software::SoftwareEncoder::open(
+                PROBE_W,
+                PROBE_H,
+                PROBE_FPS,
+                PROBE_KBPS,
+                PROBE_FPS * 2,
+                false,
+            )?;
+            let (w, h) = (PROBE_W as usize, PROBE_H as usize);
+            let mut y = vec![16u8; w * h];
+            let uv = vec![128u8; w * (h / 2)];
+            let mut packets = 0usize;
+            let mut first_is_key = None;
+            for i in 0..PROBE_FRAMES {
+                for row in 0..h {
+                    let v = 16 + (((row + i * 17) % 219) as u8);
+                    y[row * w..(row + 1) * w].fill(v);
+                }
+                enc.send_nv12(&y, w, &uv, w, i as i64, i == 0)?;
+                let _ = enc.for_each_packet(|data, is_key, _pts| {
+                    if !data.is_empty() {
+                        if first_is_key.is_none() {
+                            first_is_key = Some(is_key);
+                        }
+                        packets += 1;
+                    }
+                });
+            }
+            let _ = enc.finish(|data, is_key, _pts| {
+                if !data.is_empty() {
+                    if first_is_key.is_none() {
+                        first_is_key = Some(is_key);
+                    }
+                    packets += 1;
+                }
+            });
+            check_probe_output(packets, first_is_key)
+        }
+        other => Err(format!("{} is not built on macOS", other.id())),
+    }
 }
 
 // ─── Test encodes ──────────────────────────────────────────────────────
@@ -490,6 +633,7 @@ fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String
     let started = std::time::Instant::now();
     #[cfg(target_os = "windows")]
     let mut win_cache = WinProbeCache::new();
+    #[allow(unused_mut)]
     let mut run_one = |candidate: Candidate, codec: CodecKind, chroma_444: bool| -> ProbeResult {
         #[cfg(target_os = "windows")]
         {
@@ -498,7 +642,7 @@ fn run_locked(adapters: Vec<Adapter>, order: Vec<Candidate>, fingerprint: String
             }))
             .unwrap_or_else(|_| Err("the test encode panicked".to_string()))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             std::panic::catch_unwind(|| test_encode(candidate, &adapters, codec, chroma_444))
                 .unwrap_or_else(|_| Err("the test encode panicked".to_string()))
@@ -730,7 +874,7 @@ mod tests {
     /// a second run agrees with the first, and it prints what it found and
     /// how long it took. (No GPU and no SVT-AV1: an empty list, with a
     /// reason per backend.)
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_real_probe_is_consistent() {
         let _one_at_a_time = crate::media::encoder_checks::encoder_lock();
@@ -771,7 +915,7 @@ mod tests {
     fn the_build_id_names_the_version_and_the_encoders() {
         let id = build_id();
         assert!(id.starts_with(concat!(env!("CARGO_PKG_VERSION"), "-")));
-        // 4 hardware backends × 3 codecs + software AV1.
-        assert_eq!(id.rsplit('-').next().unwrap().len(), 13);
+        // 4 three-codec hardware backends + VideoToolbox (2 codecs) + software AV1 = 15 bits.
+        assert_eq!(id.rsplit('-').next().unwrap().len(), 15);
     }
 }

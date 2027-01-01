@@ -220,6 +220,9 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "crypt
 [build-dependencies]
 prost-build = "0.13"
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [features]
 # zbus's runtime on Linux (D-Bus: the GlobalShortcuts and ScreenCast portals,
 # screen lock / GNOME idle in system_idle.rs). `zbus-tokio` (default, what the

@@ -714,7 +714,7 @@ pub fn holds(wait: &LiveWait, model: &Model, cx: &App) -> bool {
 /// step loads them: `encoders` with each one's backend, label and limits). One line
 /// `DUMP codecs <json>`.
 pub async fn dump_codecs(model: &Model, cx: &mut AsyncApp) -> Result<(), String> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     let encoders: Vec<Value> = decibell_core::api::streaming::probe_native_encoders()
         .await
         .map_err(|e| format!("dump codecs: the encoder probe failed: {e}"))?
@@ -727,7 +727,7 @@ pub async fn dump_codecs(model: &Model, cx: &mut AsyncApp) -> Result<(), String>
             })
         })
         .collect();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let encoders: Vec<Value> = Vec::new();
     let caps = cx.update(|cx| {
         let c = model.live.voice.codecs.read(cx);

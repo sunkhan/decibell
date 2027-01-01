@@ -41,6 +41,7 @@ pub const CORE_GUARDED_THREADS: &[&str] = &[
     "decibell-video-recv",
     "decibell-encoder",
     "decibell-encoder-linux",
+    "decibell-encoder-macos",
     "decibell-wgc-capture",
     "decibell-dxgi-capture",
 ];

@@ -13,6 +13,31 @@ fn main() {
     napi_type_defs();
     prost_build::compile_protos(&["../../proto/messages.proto"], &["../../proto/"])
         .expect("Failed to compile protobuf");
+
+    #[cfg(target_os = "macos")]
+    compile_macos_sck_shim();
+}
+
+#[cfg(target_os = "macos")]
+fn compile_macos_sck_shim() {
+    println!("cargo:rerun-if-changed=src/media/sck_shim.m");
+    cc::Build::new()
+        .file("src/media/sck_shim.m")
+        .flag("-fobjc-arc")
+        .flag("-mmacosx-version-min=12.3")
+        .warnings(false)
+        .compile("decibell_sck_shim");
+    for fw in [
+        "ScreenCaptureKit",
+        "AVFoundation",
+        "CoreMedia",
+        "CoreVideo",
+        "CoreGraphics",
+        "AppKit",
+        "Foundation",
+    ] {
+        println!("cargo:rustc-link-lib=framework={fw}");
+    }
 }
 
 /// With the `napi` feature, `api`'s structs carry `#[napi(object)]`, and

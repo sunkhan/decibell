@@ -14,6 +14,8 @@
 //! `DECIBELL_GO_LIVE_SOURCES=fixture` in a development build: a made-up list, so that the grid
 //! can be looked at and tested without Windows.
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -69,7 +71,7 @@ pub fn fit_within(size: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
 
 /// Whether this build shows the in-app grid at all.
 pub fn supported() -> bool {
-    cfg!(windows) || fixture_requested()
+    cfg!(any(windows, target_os = "macos")) || fixture_requested()
 }
 
 fn fixture_requested() -> bool {
@@ -94,7 +96,14 @@ pub fn list(
 ) -> Result<Vec<ListedSource>, String> {
     #[cfg(windows)]
     return windows::list(thumbnails, wants_icon);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if fixture_requested() {
+            return Ok(fixture(thumbnails, wants_icon));
+        }
+        macos::list(thumbnails, wants_icon)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if fixture_requested() {
             Ok(fixture(thumbnails, wants_icon))

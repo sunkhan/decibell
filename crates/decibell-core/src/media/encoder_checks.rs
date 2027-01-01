@@ -5,7 +5,7 @@
 //! bitstream and by decoding it with FFmpeg's software decoders (when the
 //! linked FFmpeg has them: the development prefix does, the Electron
 //! addon's does not, and the decode check then reports itself skipped).
-#![cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#![cfg(all(test, any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 
 use ffmpeg_next as ff;
 

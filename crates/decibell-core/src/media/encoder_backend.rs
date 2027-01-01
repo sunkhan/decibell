@@ -27,6 +27,7 @@ use super::caps::CodecKind;
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
 pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_INTEL: u32 = 0x8086;
+pub const VENDOR_APPLE: u32 = 0x106B;
 
 /// The environment variable that forces one backend.
 pub const FORCE_ENV: &str = "DECIBELL_ENCODER";
@@ -38,6 +39,7 @@ pub enum Backend {
     Amf,
     Qsv,
     Vaapi,
+    VideoToolbox,
     Software,
 }
 
@@ -45,6 +47,7 @@ pub enum Backend {
 pub enum Os {
     Linux,
     Windows,
+    Macos,
 }
 
 impl Os {
@@ -53,6 +56,8 @@ impl Os {
             Some(Os::Linux)
         } else if cfg!(target_os = "windows") {
             Some(Os::Windows)
+        } else if cfg!(target_os = "macos") {
+            Some(Os::Macos)
         } else {
             None
         }
@@ -70,6 +75,7 @@ impl Backend {
             Backend::Amf => "amf",
             Backend::Qsv => "qsv",
             Backend::Vaapi => "vaapi",
+            Backend::VideoToolbox => "videotoolbox",
             Backend::Software => "software",
         }
     }
@@ -80,6 +86,7 @@ impl Backend {
             "amf" => Some(Backend::Amf),
             "qsv" | "quicksync" => Some(Backend::Qsv),
             "vaapi" => Some(Backend::Vaapi),
+            "videotoolbox" | "vt" => Some(Backend::VideoToolbox),
             "software" | "sw" | "svtav1" => Some(Backend::Software),
             _ => None,
         }
@@ -90,19 +97,21 @@ impl Backend {
     }
 
     /// Whether this backend can be probed for hardware HEVC 4:4:4 (`rext`)
-    /// encoding. AMD AMF and software SVT-AV1 are 4:2:0-only and skipped
-    /// without opening a test session.
+    /// encoding. AMD AMF, Apple VideoToolbox, and software SVT-AV1 are
+    /// 4:2:0-only and skipped without opening a test session.
     pub fn supports_chroma_444_probe(self) -> bool {
         matches!(self, Backend::Nvenc | Backend::Qsv | Backend::Vaapi)
     }
 
     /// Does this backend exist on `os`? (VAAPI is Linux's AMD / Intel path,
-    /// AMF and Quick Sync are Windows'.)
+    /// AMF and Quick Sync are Windows', VideoToolbox is macOS'.)
     pub fn exists_on(self, os: Os) -> bool {
         match (self, os) {
-            (Backend::Nvenc | Backend::Software, _) => true,
+            (Backend::Software, _) => true,
+            (Backend::Nvenc, Os::Linux | Os::Windows) => true,
             (Backend::Vaapi, Os::Linux) => true,
             (Backend::Amf | Backend::Qsv, Os::Windows) => true,
+            (Backend::VideoToolbox, Os::Macos) => true,
             _ => false,
         }
     }
@@ -114,25 +123,36 @@ impl Backend {
             Backend::Amf => &[VENDOR_AMD],
             Backend::Qsv => &[VENDOR_INTEL],
             Backend::Vaapi => &[VENDOR_AMD, VENDOR_INTEL],
+            Backend::VideoToolbox => &[VENDOR_APPLE],
             Backend::Software => &[],
         }
     }
 
     /// The FFmpeg encoder this backend uses for `codec`; None when it has
-    /// none (software encodes AV1 only: no software H.264 by owner rule).
+    /// none (software encodes AV1 only; VideoToolbox encodes H.264/HEVC only).
     pub fn encoder_name(self, codec: CodecKind) -> Option<&'static str> {
-        let names: [&'static str; 3] = match self {
-            Backend::Nvenc => ["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
-            Backend::Amf => ["h264_amf", "hevc_amf", "av1_amf"],
-            Backend::Qsv => ["h264_qsv", "hevc_qsv", "av1_qsv"],
-            Backend::Vaapi => ["h264_vaapi", "hevc_vaapi", "av1_vaapi"],
-            Backend::Software => return (codec == CodecKind::Av1).then_some(SOFTWARE_ENCODER),
-        };
-        match codec {
-            CodecKind::H264Hw => Some(names[0]),
-            CodecKind::H265 => Some(names[1]),
-            CodecKind::Av1 => Some(names[2]),
-            CodecKind::H264Sw | CodecKind::Unknown => None,
+        match self {
+            Backend::VideoToolbox => match codec {
+                CodecKind::H264Hw => Some("h264_videotoolbox"),
+                CodecKind::H265 => Some("hevc_videotoolbox"),
+                CodecKind::Av1 | CodecKind::H264Sw | CodecKind::Unknown => None,
+            },
+            Backend::Software => (codec == CodecKind::Av1).then_some(SOFTWARE_ENCODER),
+            _ => {
+                let names: [&'static str; 3] = match self {
+                    Backend::Nvenc => ["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
+                    Backend::Amf => ["h264_amf", "hevc_amf", "av1_amf"],
+                    Backend::Qsv => ["h264_qsv", "hevc_qsv", "av1_qsv"],
+                    Backend::Vaapi => ["h264_vaapi", "hevc_vaapi", "av1_vaapi"],
+                    Backend::VideoToolbox | Backend::Software => unreachable!(),
+                };
+                match codec {
+                    CodecKind::H264Hw => Some(names[0]),
+                    CodecKind::H265 => Some(names[1]),
+                    CodecKind::Av1 => Some(names[2]),
+                    CodecKind::H264Sw | CodecKind::Unknown => None,
+                }
+            }
         }
     }
 
@@ -148,6 +168,8 @@ impl Backend {
             Some(Backend::Qsv)
         } else if name.ends_with("_vaapi") {
             Some(Backend::Vaapi)
+        } else if name.ends_with("_videotoolbox") {
+            Some(Backend::VideoToolbox)
         } else {
             None
         }
@@ -162,18 +184,20 @@ pub fn vendor_name(vendor_id: u32) -> &'static str {
         VENDOR_NVIDIA => "NVIDIA",
         VENDOR_AMD => "AMD",
         VENDOR_INTEL => "Intel",
+        VENDOR_APPLE => "Apple",
         _ => "GPU",
     }
 }
 
 /// What a UI shows for "Encoding: …": "NVENC (NVIDIA)", "VAAPI (AMD)",
-/// "Quick Sync (Intel)", "AMF (AMD)", "Software (SVT-AV1)".
+/// "Quick Sync (Intel)", "AMF (AMD)", "VideoToolbox (Apple)", "Software (SVT-AV1)".
 pub fn backend_label(backend: Backend, vendor_id: u32) -> String {
     match backend {
         Backend::Nvenc => "NVENC (NVIDIA)".to_string(),
         Backend::Amf => "AMF (AMD)".to_string(),
         Backend::Qsv => "Quick Sync (Intel)".to_string(),
         Backend::Vaapi => format!("VAAPI ({})", vendor_name(vendor_id)),
+        Backend::VideoToolbox => "VideoToolbox (Apple)".to_string(),
         Backend::Software => "Software (SVT-AV1)".to_string(),
     }
 }
@@ -215,7 +239,7 @@ pub fn forced_backend() -> Option<Backend> {
     }
     let parsed = Backend::from_id(&raw);
     if parsed.is_none() {
-        log::warn!("[encoder] {FORCE_ENV}={raw:?} names no backend (nvenc, amf, qsv, vaapi, software); ignored");
+        log::warn!("[encoder] {FORCE_ENV}={raw:?} names no backend (nvenc, amf, qsv, vaapi, videotoolbox, software); ignored");
     }
     parsed
 }
@@ -265,6 +289,7 @@ pub fn backend_order(os: Os, adapters: &[Adapter], forced: Option<Backend>) -> V
                 &[Backend::Nvenc, Backend::Amf, Backend::Qsv]
             }
         }
+        Os::Macos => &[Backend::VideoToolbox],
     };
     let mut order = Vec::new();
     for &backend in hardware {
@@ -364,6 +389,7 @@ pub fn hardware_ceiling(os: Os, codec: CodecKind) -> (u32, u32, u32) {
         (Os::Windows, CodecKind::H264Hw) => (2560, 1440, 120),
         (Os::Windows, _) => (3840, 2160, 120),
         (Os::Linux, _) => (3840, 2160, 120),
+        (Os::Macos, _) => (3840, 2160, 120),
     }
 }
 
@@ -918,7 +944,14 @@ mod tests {
 
     #[test]
     fn backend_ids_round_trip_and_name_encoders() {
-        for b in [Backend::Nvenc, Backend::Amf, Backend::Qsv, Backend::Vaapi, Backend::Software] {
+        for b in [
+            Backend::Nvenc,
+            Backend::Amf,
+            Backend::Qsv,
+            Backend::Vaapi,
+            Backend::VideoToolbox,
+            Backend::Software,
+        ] {
             assert_eq!(Backend::from_id(b.id()), Some(b));
             for codec in STREAM_CODECS {
                 if let Some(name) = b.encoder_name(codec) {
@@ -1217,5 +1250,31 @@ mod tests {
         assert!(!report.cap(H265).unwrap().chroma_444);
         let plan = start_plan_444(&order, &adapters, &report);
         assert_eq!(plan_ids(&plan), ["hevc_qsv:3"]);
+    }
+
+    #[test]
+    fn macos_prefers_videotoolbox_then_software_av1() {
+        use CodecKind::*;
+        let adapters = [gpu(VENDOR_APPLE, true, None)];
+        let works = [
+            (Backend::VideoToolbox, VENDOR_APPLE, H264Hw),
+            (Backend::VideoToolbox, VENDOR_APPLE, H265),
+        ];
+        let (order, report, _) = probe(Os::Macos, &adapters, &works);
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0].backend, Backend::VideoToolbox);
+        assert_eq!(order[1].backend, Backend::Software);
+        assert_eq!(summary(&report), ["1:videotoolbox", "3:videotoolbox"]);
+        assert_eq!(Backend::from_id("videotoolbox"), Some(Backend::VideoToolbox));
+        assert_eq!(Backend::from_id("vt"), Some(Backend::VideoToolbox));
+        assert_eq!(Backend::from_id("software"), Some(Backend::Software));
+        assert_eq!(hardware_ceiling(Os::Macos, H265), (3840, 2160, 120));
+        // Forced software returns only software AV1.
+        let sw_order = backend_order(Os::Macos, &adapters, Some(Backend::Software));
+        assert_eq!(sw_order, vec![Candidate { backend: Backend::Software, adapter: None }]);
+        // NVENC does not exist on macOS.
+        assert!(!Backend::Nvenc.exists_on(Os::Macos));
+        assert!(Backend::VideoToolbox.exists_on(Os::Macos));
+        assert!(!Backend::VideoToolbox.exists_on(Os::Linux));
     }
 }
