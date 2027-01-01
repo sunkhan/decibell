@@ -383,7 +383,7 @@ jobs:
 
   macos:
     needs: version
-    runs-on: macos-15
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: gpui-client

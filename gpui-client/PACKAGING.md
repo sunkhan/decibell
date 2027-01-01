@@ -179,7 +179,7 @@ tarball's and the `.deb`'s files, the kind and version in each package's `resour
 AppImage's from `--appimage-extract`), `desktop-file-validate`, the AppImage's `--version`, `install-size.sh`);
 `windows` (the same vcpkg pin, overlay and binary cache key as the Windows Native Check's gpui-client job,
 the ship build, `package.ps1`, `test-install.ps1`, `tools/perf/windows/install-size.ps1` on the staged
-tree); `macos` (`macos-15`, Apple Silicon `aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=12.3`,
+tree); `macos` (`macos-latest`, Apple Silicon `aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=12.3`,
 `RUSTFLAGS="-C target-cpu=apple-m1"`, GPUI fetch + patches, static LGPL FFmpeg from
 `tools/build-ffmpeg.sh`, `tools/fetch-assets.mjs`, `cargo test -p decibell-release`, ship build, optional
 Developer ID certificate import, `packaging/macos/package.sh` producing `.zip`, `.dmg`, and `.dSYM.zip`,
@@ -997,9 +997,9 @@ and runs the same 60 s `--update-trial` + rollback flow as Linux AppImage and Wi
 on a read-only volume (e.g. launched straight from a mounted `.dmg`) or is App Translocated, the updater
 falls back to notify-only.
 
-### CI job (`macos-15`)
+### CI job (`macos-latest`)
 
-`.github/workflows/gpui-release.yml` runs a `macos` job on `macos-15` with
+`.github/workflows/gpui-release.yml` runs a `macos` job on `macos-latest` with
 `MACOSX_DEPLOYMENT_TARGET=12.3` and `RUSTFLAGS="-C target-cpu=apple-m1"`. It fetches and patches GPUI,
 builds the cached static LGPL FFmpeg prefix via `tools/build-ffmpeg.sh` (VideoToolbox hwaccels +
 `h264_videotoolbox`/`hevc_videotoolbox` + `dav1d` + `SVT-AV1`), fetches assets, runs
