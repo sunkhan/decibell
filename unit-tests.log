@@ -1,0 +1,1206 @@
+=== cargo test -p decibell-theme
+[1m[92m   Compiling[0m decibell-theme v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-theme)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.85s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-theme/ee7a677a861254b7\out\decibell_theme-ee7a677a861254b7.exe)
+
+running 9 tests
+test tests::all_themes_are_dark ... ok
+test tests::color_conversions ... ok
+test tests::css_round_semantics ... ok
+test tests::every_theme_resolves_every_field ... ok
+test tests::info_is_apart_from_warning ... ok
+test tests::scaled_at_the_default_and_the_extremes ... ok
+test tests::scope_color_mix_agrees_with_color_mix ... ok
+test tests::settings_clamps_follow_ui_store ... ok
+test tests::theme_ids_and_fallbacks ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m decibell_theme
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== cargo test -p decibell-highlight
+[1m[92m   Compiling[0m adler2 v2.0.1
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m cfg-if v1.0.4
+[1m[92m   Compiling[0m simd-adler32 v0.3.7
+[1m[92m   Compiling[0m crc32fast v1.5.0
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m regress v0.12.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-highlight\vendor\regress)
+[1m[92m   Compiling[0m flate2 v1.1.8
+[1m[92m   Compiling[0m decibell-highlight v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-highlight)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 6.67s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-highlight/2d337be28c99dd51\out\decibell_highlight-2d337be28c99dd51.exe)
+
+running 7 tests
+test callbacks::tests::js_space ... ok
+test callbacks::tests::end_same_as_begin_undefined_groups ... ok
+test callbacks::tests::end_same_as_begin ... ok
+test callbacks::tests::php_heredoc_begin ... ok
+test callbacks::tests::shebang_at_start ... ok
+test callbacks::tests::skip_if_has_preceding_dot ... ok
+test callbacks::tests::js_is_truly_opening_tag ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\differential.rs (target\debug\build\decibell-highlight/0394959da59b4b37\out\differential-0394959da59b4b37.exe)
+
+running 3 tests
+test full_fuzz_matches_lowlight ... ok
+test corpus_matches_lowlight ... ok
+test fuzz_matches_lowlight ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.62s
+
+[1m[92m     Running[0m tests\engine.rs (target\debug\build\decibell-highlight/41591220ca4f4966\out\engine-41591220ca4f4966.exe)
+
+running 18 tests
+test a_boundary_inside_a_surrogate_pair_snaps_to_the_character ... ok
+test byte_ranges_with_wide_characters ... ok
+test colour_table_matches_the_renderer_stylesheet ... ok
+test every_styled_class_can_be_emitted_or_is_known_unused ... ok
+test highlight_language_is_the_same_as_by_name ... ok
+test budget_fallbacks_are_plain_text ... ok
+test joined_regexes_equal_highlight_js ... ok
+test keyword_pattern_decides_what_a_word_is ... ok
+test keywords_follow_the_language_case_rule ... ok
+test language_names_and_aliases ... ok
+test relevance_matches_highlight_js ... ok
+test spans_carry_colour_italic_and_path ... ok
+test step_budget_is_deterministic_and_tight ... ok
+test unknown_or_missing_language_is_plain_text ... ok
+test unstyled_scopes_inherit_the_enclosing_colour ... ok
+test html_picks_the_same_sub_languages_as_highlight_js ... ok
+test budget_stops_a_sub_language_too ... ok
+test every_grammar_regex_compiles ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+[1m[92m   Doc-tests[0m decibell_highlight
+
+running 1 test
+test crates\decibell-highlight\src\lib.rs - (line 11) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+=== cargo test -p decibell-tex
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m itoa v1.0.18
+[1m[92m   Compiling[0m flate2 v1.1.8
+[1m[92m   Compiling[0m decibell-tex v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-tex)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 9.54s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-tex/4000d92d13523f29\out\decibell_tex-4000d92d13523f29.exe)
+
+running 15 tests
+test delimiter::tests::js_math_round ... ok
+test environments::array::tests::parse_float_like_js ... ok
+test lexer::tests::tokens ... ok
+test parser::tests::size_regexes ... ok
+test svg_geometry::tests::paths_sorted ... ok
+test symbols::tests::tables_sorted ... ok
+test unicode_accents::tests::lookups ... ok
+test unicode_scripts::tests::scripts ... ok
+test unicode_sup_or_sub::tests::lookups ... ok
+test unicode_symbols::tests::lookups ... ok
+test utils::tests::js_number_formatting ... ok
+test svg_geometry::tests::parametric_paths_match_katex ... ok
+test utils::tests::to_fixed_rounding ... ok
+test functions::tests::table_is_current ... ok
+test wide_character::tests::fonts ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\adversarial.rs (target\debug\build\decibell-tex/3757126cf70f7f3b\out\adversarial-3757126cf70f7f3b.exe)
+
+running 2 tests
+test everyday_api ... ok
+test adversarial_inputs_are_bounded ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+
+[1m[92m     Running[0m tests\layout.rs (target\debug\build\decibell-tex/0922048dc8c67627\out\layout-0922048dc8c67627.exe)
+
+running 1 test
+test layout_matches_chromium ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+
+[1m[92m     Running[0m tests\markup.rs (target\debug\build\decibell-tex/f0f8af3bc8733e94\out\markup-f0f8af3bc8733e94.exe)
+
+running 1 test
+test markup_matches_katex ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+
+[1m[92m   Doc-tests[0m decibell_tex
+
+running 1 test
+test crates\decibell-tex\src\lib.rs - (line 12) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+all doctests ran in 0.40s; merged doctests compilation took 0.37s
+=== cargo test -p decibell-richtext
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m stable_deref_trait v1.2.1
+[1m[92m   Compiling[0m litemap v0.8.0
+[1m[92m   Compiling[0m writeable v0.6.4
+[1m[92m   Compiling[0m generic-array v0.14.7
+[1m[92m   Compiling[0m utf8_iter v1.0.4
+[1m[92m   Compiling[0m typenum v1.20.1
+[1m[92m   Compiling[0m icu_properties_data v2.3.0
+[1m[92m   Compiling[0m icu_normalizer_data v2.3.0
+[1m[92m   Compiling[0m smallvec v1.16.1
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m syn v2.0.117
+[1m[92m   Compiling[0m syn v3.0.3
+[1m[92m   Compiling[0m crypto-common v0.1.6
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m synstructure v0.13.2
+[1m[92m   Compiling[0m zerovec-derive v0.11.5
+[1m[92m   Compiling[0m zerofrom-derive v0.1.6
+[1m[92m   Compiling[0m yoke-derive v0.8.2
+[1m[92m   Compiling[0m displaydoc v0.2.5
+[1m[92m   Compiling[0m zerofrom v0.1.6
+[1m[92m   Compiling[0m yoke v0.8.3
+[1m[92m   Compiling[0m zerovec v0.11.8
+[1m[92m   Compiling[0m zerotrie v0.2.5
+[1m[92m   Compiling[0m tinystr v0.8.4
+[1m[92m   Compiling[0m potential_utf v0.1.3
+[1m[92m   Compiling[0m icu_collections v2.3.0
+[1m[92m   Compiling[0m icu_locale_core v2.3.0
+[1m[92m   Compiling[0m icu_provider v2.3.0
+[1m[92m   Compiling[0m icu_normalizer v2.3.0
+[1m[92m   Compiling[0m icu_properties v2.3.0
+[1m[92m   Compiling[0m idna_adapter v1.2.1
+[1m[92m   Compiling[0m idna v1.1.0
+[1m[92m   Compiling[0m decibell-richtext v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-richtext)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 34.71s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-richtext/c2315bdd06d4dbc1\out\decibell_richtext-c2315bdd06d4dbc1.exe)
+
+running 5 tests
+test doc::mention_tests::replaces_canonical_mentions_for_preview ... ok
+test emoji::tests::basics ... ok
+test doc::mention_tests::parses_mentions_outside_code_only ... ok
+test plain::tests::copies_as_the_electron_clipboard_holds_them ... ok
+test emoji::tests::the_shortcode_of_an_emoji ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\differential.rs (target\debug\build\decibell-richtext/57ee5734272c26ee\out\differential-57ee5734272c26ee.exe)
+
+running 7 tests
+test edge_and_url_suites ... ok
+test emoji_suite ... ok
+test stress ... ignored
+test matrix_suite ... ok
+test fixture_suite ... ok
+test url_fuzz_suite ... FAILED
+test fuzz_suite ... FAILED
+
+failures:
+
+---- url_fuzz_suite stdout ----
+urlfuzz: 30000 cases compared (by chunk hash), 1 mismatching chunks, 0 mismatching cases
+
+thread 'url_fuzz_suite' (5832) panicked at crates\decibell-richtext\tests\differential.rs:93:5:
+urlfuzz: chunks [24] differ (run tests/vectors/gen.mjs for a per-case diff)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- fuzz_suite stdout ----
+fuzz: 60000 cases compared (by chunk hash), 15 mismatching chunks, 0 mismatching cases
+
+thread 'fuzz_suite' (9040) panicked at crates\decibell-richtext\tests\differential.rs:93:5:
+fuzz: chunks [5, 10, 11, 13, 18, 20, 29, 34, 44, 45, 46, 47, 49, 50, 59] differ (run tests/vectors/gen.mjs for a per-case diff)
+
+
+failures:
+    fuzz_suite
+    url_fuzz_suite
+
+test result: FAILED. 4 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.79s
+
+[1m[91merror[0m: test failed, to rerun pass `-p decibell-richtext --test differential`
+=== FAILED: decibell-richtext
+=== cargo test -p decibell-attachments
+[1m[92m   Compiling[0m getrandom v0.2.16
+[1m[92m   Compiling[0m windows-link v0.2.1
+[1m[92m   Compiling[0m syn v3.0.3
+[1m[92m   Compiling[0m bytes v1.12.1
+[1m[92m   Compiling[0m windows-sys v0.61.2
+[1m[92m   Compiling[0m rand_core v0.6.4
+[1m[92m   Compiling[0m crypto-common v0.1.6
+[1m[92m   Compiling[0m smallvec v1.16.1
+[1m[92m   Compiling[0m scopeguard v1.2.0
+[1m[92m   Compiling[0m lock_api v0.4.14
+[1m[92m   Compiling[0m parking_lot_core v0.9.12
+[1m[92m   Compiling[0m subtle v2.6.1
+[1m[92m   Compiling[0m pin-project-lite v0.2.16
+[1m[92m   Compiling[0m num-traits v0.2.19
+[1m[92m   Compiling[0m parking_lot v0.12.5
+[1m[92m   Compiling[0m fnv v1.0.7
+[1m[92m   Compiling[0m simd-adler32 v0.3.7
+[1m[92m   Compiling[0m zeroize v1.9.2
+[1m[92m   Compiling[0m untrusted v0.9.0
+[1m[92m   Compiling[0m ring v0.17.14
+[1m[92m   Compiling[0m socket2 v0.6.5
+[1m[92m   Compiling[0m mio v1.2.4
+[1m[92m   Compiling[0m rustls-pki-types v1.16.0
+[1m[92m   Compiling[0m http v1.3.1
+[1m[92m   Compiling[0m inout v0.1.4
+[1m[92m   Compiling[0m futures-core v0.3.34
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m cipher v0.4.4
+[1m[92m   Compiling[0m http-body v1.0.1
+[1m[92m   Compiling[0m universal-hash v0.5.1
+[1m[92m   Compiling[0m powerfmt v0.2.0
+[1m[92m   Compiling[0m rustls v0.23.46
+[1m[92m   Compiling[0m try-lock v0.2.5
+[1m[92m   Compiling[0m opaque-debug v0.3.1
+[1m[92m   Compiling[0m polyval v0.6.2
+[1m[92m   Compiling[0m want v0.3.2
+[1m[92m   Compiling[0m deranged v0.5.4
+[1m[92m   Compiling[0m pxfm v0.1.25
+[1m[92m   Compiling[0m flate2 v1.1.8
+[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m   Compiling[0m rustls-webpki v0.103.17
+[1m[92m   Compiling[0m fdeflate v0.3.7
+[1m[92m   Compiling[0m time-core v0.1.8
+[1m[92m   Compiling[0m bitflags v2.13.1
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m weezl v0.1.10
+[1m[92m   Compiling[0m num-conv v0.2.0
+[1m[92m   Compiling[0m color_quant v1.1.0
+[1m[92m   Compiling[0m zune-core v0.5.1
+[1m[92m   Compiling[0m quick-error v2.0.1
+[1m[92m   Compiling[0m atomic-waker v1.1.2
+[1m[92m   Compiling[0m byteorder-lite v0.1.0
+[1m[92m   Compiling[0m zune-jpeg v0.5.15
+[1m[92m   Compiling[0m image-webp v0.2.4
+[1m[92m   Compiling[0m gif v0.14.2
+[1m[92m   Compiling[0m time v0.3.47
+[1m[92m   Compiling[0m png v0.18.0
+[1m[92m   Compiling[0m moxcms v0.8.1
+[1m[92m   Compiling[0m ghash v0.5.1
+[1m[92m   Compiling[0m aes v0.8.4
+[1m[92m   Compiling[0m ctr v0.9.2
+[1m[92m   Compiling[0m aead v0.5.2
+[1m[92m   Compiling[0m bytemuck v1.24.0
+[1m[92m   Compiling[0m futures-sink v0.3.34
+[1m[92m   Compiling[0m base64 v0.23.1
+[1m[92m   Compiling[0m pem v4.0.0
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m tokio-macros v2.7.2
+[1m[92m   Compiling[0m thiserror-impl v2.0.21
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m hyper v1.13.0
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m hyper-util v0.1.21
+[1m[92m   Compiling[0m thiserror v2.0.21
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m tokio-util v0.7.20
+[1m[92m   Compiling[0m image v0.25.10
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m aes-gcm v0.10.3
+[1m[92m   Compiling[0m yasna v0.6.0
+[1m[92m   Compiling[0m http-body-util v0.1.5
+[1m[92m   Compiling[0m base64 v0.22.1
+[1m[92m   Compiling[0m log v0.4.29
+[1m[92m   Compiling[0m rcgen v0.14.10
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m decibell-attachments v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-attachments)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1m 50s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-attachments/d47536a0dfb883df\out\decibell_attachments-d47536a0dfb883df.exe)
+
+running 22 tests
+test crypto::tests::sizes_and_offsets ... ok
+test crypto::tests::ranges ... ok
+test error::tests::upload_refusals_read_as_the_renderer_writes_them ... ok
+test kind::tests::mime_and_kind ... ok
+test names::tests::extname_like_node ... ok
+test media::tests::budget_keeps_most_recent ... ok
+test names::tests::sanitize_table ... ok
+test pacer::tests::chunk_sizes ... ok
+test pacer::tests::idle_buckets_are_pruned ... ok
+test names::tests::unique_and_risky ... ok
+test crypto::tests::seal_open_roundtrip_and_tamper ... ok
+test thumbhash::tests::js_round_matches_math_round ... ok
+test thumbhash::tests::roundtrip_shape ... ok
+test pacer::tests::pacer_cancels ... ok
+test thumbs::tests::animated_gif_gives_its_first_frame ... ok
+test thumbs::tests::dims_follow_the_renderer ... ok
+test thumbs::tests::exif_orientation_is_applied ... ok
+test thumbs::tests::a_poster_smaller_than_the_video ... ok
+test thumbs::tests::thumbnail_choice ... ok
+test thumbs::tests::facts_of_a_picture ... ok
+test pacer::tests::pacer_holds_the_rate ... ok
+test pacer::tests::a_cap_changed_mid_transfer_applies_at_once ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.44s
+
+[1m[92m     Running[0m tests\bigfile.rs (target\debug\build\decibell-attachments/f5e6c2a8567f8c98\out\bigfile-f5e6c2a8567f8c98.exe)
+
+running 2 tests
+test client_side ... ignored
+test big_sealed_transfer_streams ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\picture_bomb.rs (target\debug\build\decibell-attachments/e1229d5b58667b6b\out\picture_bomb-e1229d5b58667b6b.exe)
+
+running 5 tests
+test a_declared_size_over_the_caps ... ok
+test gpui_gets_no_animation_whose_frames_together_are_too_large ... ok
+test without_the_check_the_bomb_allocates_its_claim ... ok
+test a_bomb_is_refused_from_its_header_in_every_format ... ok
+test pictures_within_the_caps_decode ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+[1m[92m     Running[0m tests\stack.rs (target\debug\build\decibell-attachments/877fde7194db4d9c\out\stack-877fde7194db4d9c.exe)
+
+running 1 test
+test local_stack_round_trip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\transfers.rs (target\debug\build\decibell-attachments/9188b115f20591a4\out\transfers-9188b115f20591a4.exe)
+
+running 14 tests
+test image_cache_shares_and_bounds ... ok
+test a_whole_file_is_handed_over_at_its_length ... ok
+test manager_downloads_pauses_resumes_and_persists ... ok
+test media_reader_dual_slot_avoids_thrashing_on_non_interleaved_streams ... ok
+test pinned_to_the_fingerprint ... ok
+test manager_sealed_failures_and_odd_servers ... ok
+test download_cap_and_media_reader ... ok
+test plain_upload_with_thumbnails_and_reuse ... ok
+test sealed_thumbnails_and_fallback_size ... ok
+test sealed_upload_roundtrip ... ok
+test resumes_from_the_servers_offset_after_a_cut ... ok
+test cancel_and_pause ... ok
+test upload_speed_cap_holds ... ok
+test server_refusals_map_to_errors ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.72s
+
+[1m[92m     Running[0m tests\vectors.rs (target\debug\build\decibell-attachments/6e3fe50cc0ae6156\out\vectors-6e3fe50cc0ae6156.exe)
+
+running 7 tests
+test big_vectors_both_ways_and_streamed_ranges ... ok
+test range_plans_match_main ... ok
+test rust_opens_the_committed_renderer_files ... ok
+test thumbnails_match_both_ways ... ok
+test thumbhash_is_bit_identical ... ok
+test thumbhash_fuzz_is_bit_identical ... ok
+test rust_sealing_is_byte_identical_to_the_renderer ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s
+
+[1m[92m   Doc-tests[0m decibell_attachments
+
+running 1 test
+test crates\decibell-attachments\src\lib.rs - (line 20) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== cargo test -p decibell-unfurl
+[1m[92m   Compiling[0m syn v3.0.3
+[1m[92m   Compiling[0m windows-sys v0.61.2
+[1m[92m   Compiling[0m aho-corasick v1.1.3
+[1m[92m   Compiling[0m regex-syntax v0.8.11
+[1m[92m   Compiling[0m mio v1.2.4
+[1m[92m   Compiling[0m socket2 v0.6.5
+[1m[92m   Compiling[0m percent-encoding v2.3.2
+[1m[92m   Compiling[0m alloc-no-stdlib v2.0.4
+[1m[92m   Compiling[0m alloc-stdlib v0.2.4
+[1m[92m   Compiling[0m form_urlencoded v1.2.2
+[1m[92m   Compiling[0m regex-automata v0.4.18
+[1m[92m   Compiling[0m brotli-decompressor v5.0.3
+[1m[92m   Compiling[0m webpki-roots v1.0.12
+[1m[92m   Compiling[0m encoding_rs v0.8.35
+[1m[92m   Compiling[0m regex v1.12.3
+[1m[92m   Compiling[0m zerovec-derive v0.11.5
+[1m[92m   Compiling[0m tokio-macros v2.7.2
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m zerovec v0.11.8
+[1m[92m   Compiling[0m tinystr v0.8.4
+[1m[92m   Compiling[0m icu_locale_core v2.3.0
+[1m[92m   Compiling[0m potential_utf v0.1.3
+[1m[92m   Compiling[0m icu_collections v2.3.0
+[1m[92m   Compiling[0m icu_provider v2.3.0
+[1m[92m   Compiling[0m icu_normalizer v2.3.0
+[1m[92m   Compiling[0m icu_properties v2.3.0
+[1m[92m   Compiling[0m hyper v1.13.0
+[1m[92m   Compiling[0m idna_adapter v1.2.1
+[1m[92m   Compiling[0m idna v1.1.0
+[1m[92m   Compiling[0m url v2.5.8
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m hyper-util v0.1.21
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m decibell-unfurl v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-unfurl)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1m 03s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-unfurl/da2c6165c37ad459\out\decibell_unfurl-da2c6165c37ad459.exe)
+
+running 58 tests
+test api_tests::public_types_are_send_sync ... ok
+test http::tests::collector_marker_and_limit ... ok
+test http::tests::happy_eyeballs_order ... ok
+test http::tests::host_and_target ... ok
+test http::tests::empty_gzip_member_flood_rejected ... ok
+test http::tests::decoders ... ok
+test images::tests::only_https_is_fetched ... ok
+test images::tests::only_web_pictures_and_http_is_upgraded ... ok
+test images::tests::private_addresses_are_refused ... ok
+test images::tests::the_shared_fetch_refuses_private_destinations ... ok
+test js::tests::encode_uri_component_matches_js ... ok
+test js::tests::parse_int_matches_js ... ok
+test js::tests::number_to_string_matches_js ... ok
+test js::tests::trims_js_whitespace_only ... ok
+test js::tests::utf16_slicing ... ok
+test link_preview::extract::tests::cleaning ... ok
+test link_preview::extract::tests::attributes ... ok
+test link_preview::extract::tests::colors_and_types ... ok
+test link_preview::extract::tests::entities ... ok
+test link_preview::extract::tests::to_int_cases ... ok
+test link_preview::extract::tests::tags_need_a_word_boundary ... ok
+test link_preview::probe::tests::png_gif_webp_jpeg ... ok
+test links::tests::external ... ok
+test links::tests::media ... ok
+test http::tests::oversized_gzip_header_rejected ... ok
+test public_net::tests::every_v4_range_is_refused_at_both_ends ... ok
+test public_net::tests::every_v6_range_is_refused_at_both_ends ... ok
+test public_net::tests::loopback_relaxation_is_narrow ... ok
+test links::tests::invites ... ok
+test public_net::tests::named_addresses ... ok
+test public_net::tests::names_resolving_to_private_addresses_are_refused ... ok
+test public_net::tests::url_checks ... ok
+test tests::loopback::a_remote_picture_is_handed_over_at_its_length ... ok
+test tests::loopback::bodies_that_cannot_matter_are_not_read ... ok
+test tests::loopback::cache_drops_its_oldest_quarter_when_full ... ok
+test http::tests::decompression_bomb_stays_bounded ... ok
+test tests::loopback::concurrent_requests_for_one_url_share_one_fetch ... ok
+test tests::loopback::a_caller_that_goes_away_still_fills_the_cache ... ok
+test tests::loopback::https_by_ip_and_by_name ... ok
+test tests::loopback::names_are_resolved_once_and_every_answer_checked ... ok
+test tests::loopback::at_most_four_unfurls_run_at_once ... ok
+test tests::loopback::production_client_refuses_loopback ... ok
+test tests::loopback::pipeline_matches_the_ts ... ok
+test tests::loopback::remote_images_follow_redirects_within_the_guard_and_the_cap ... ok
+test tests::loopback::each_request_has_a_deadline ... ok
+test tests::loopback::sends_electrons_request_headers ... ok
+test tests::vectors::gif_config_loads_like_the_ts ... ok
+test tests::vectors::gif_helpers_match_the_ts ... ok
+test tests::vectors::gif_requests_and_answers_match_the_ts ... ok
+test tests::vectors::guard_checks_urls_like_assert_allowed ... ok
+test tests::vectors::guard_classifies_addresses_like_blocklist ... ok
+test tests::vectors::image_probe_matches_the_ts ... ok
+test tests::vectors::links_match_the_ts ... ok
+test tests::vectors::pages_decode_and_parse_like_the_ts ... ok
+test tests::vectors::text_helpers_match_the_ts ... ok
+test tests::loopback::reads_stop_at_the_caps ... ok
+test tests::loopback::results_are_cached_and_expire_on_access ... ok
+test tests::loopback::gif_search_end_to_end ... ok
+
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.78s
+
+[1m[92m     Running[0m tests\live.rs (target\debug\build\decibell-unfurl/e87bbaa6dcde2855\out\live-e87bbaa6dcde2855.exe)
+
+running 2 tests
+test klipy_or_giphy_search_for_cat ... ignored, network; spends one request of the GIF key's quota
+test unfurls_a_public_page_over_real_tls ... ignored, network
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m decibell_unfurl
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== cargo test -p decibell-harness
+[1m[92m   Compiling[0m smallvec v1.16.1
+[1m[92m   Compiling[0m syn v2.0.117
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m stable_deref_trait v1.2.1
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m num-traits v0.2.19
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m libm v0.2.16
+[1m[92m   Compiling[0m crossbeam-utils v0.8.21
+[1m[92m   Compiling[0m futures-core v0.3.34
+[1m[92m   Compiling[0m litemap v0.8.0
+[1m[92m   Compiling[0m writeable v0.6.4
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m log v0.4.29
+[1m[92m   Compiling[0m synstructure v0.13.2
+[1m[92m   Compiling[0m arrayvec v0.7.6
+[1m[92m   Compiling[0m futures-io v0.3.34
+[1m[92m   Compiling[0m rand_core v0.10.1
+[1m[92m   Compiling[0m futures-sink v0.3.34
+[1m[92m   Compiling[0m crossbeam-epoch v0.9.20
+[1m[92m   Compiling[0m getrandom v0.3.4
+[1m[92m   Compiling[0m unicode-segmentation v1.13.3
+[1m[92m   Compiling[0m hashbrown v0.17.1
+[1m[92m   Compiling[0m equivalent v1.0.2
+[1m[92m   Compiling[0m crossbeam-deque v0.8.6
+[1m[92m   Compiling[0m futures-channel v0.3.34
+[1m[92m   Compiling[0m indexmap v2.14.2
+[1m[92m   Compiling[0m futures-macro v0.3.34
+[1m[92m   Compiling[0m windows-strings v0.5.1
+[1m[92m   Compiling[0m windows-result v0.4.1
+[1m[92m   Compiling[0m float-cmp v0.9.0
+[1m[92m   Compiling[0m parking v2.2.1
+[1m[92m   Compiling[0m slab v0.4.11
+[1m[92m   Compiling[0m futures-task v0.3.34
+[1m[92m   Compiling[0m fastrand v2.3.0
+[1m[92m   Compiling[0m strict-num v0.1.1
+[1m[92m   Compiling[0m slotmap v1.0.7
+[1m[92m   Compiling[0m getrandom v0.4.1
+[1m[92m   Compiling[0m rayon-core v1.13.0
+[1m[92m   Compiling[0m parking_lot_core v0.9.12
+[1m[92m   Compiling[0m polycool v0.4.0
+[1m[92m   Compiling[0m futures-util v0.3.34
+[1m[92m   Compiling[0m arrayref v0.3.9
+[1m[92m   Compiling[0m foldhash v0.2.0
+[1m[92m   Compiling[0m tinyvec_macros v0.1.1
+[1m[92m   Compiling[0m either v1.15.0
+[1m[92m   Compiling[0m form_urlencoded v1.2.2
+[1m[92m   Compiling[0m tinyvec v1.10.0
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m kurbo v0.13.1
+[1m[92m   Compiling[0m futures-executor v0.3.34
+[1m[92m   Compiling[0m parking_lot v0.12.5
+[1m[92m   Compiling[0m anyhow v1.0.104
+[1m[92m   Compiling[0m rand_core v0.9.3
+[1m[92m   Compiling[0m serde_derive_internals v0.29.1
+[1m[92m   Compiling[0m euclid v0.22.14
+[1m[92m   Compiling[0m tracing-core v0.1.36
+[1m[92m   Compiling[0m windows-sys v0.61.2
+[1m[92m   Compiling[0m memmap2 v0.9.11
+[1m[92m   Compiling[0m regex-syntax v0.8.11
+[1m[92m   Compiling[0m siphasher v1.0.1
+[1m[92m   Compiling[0m byteorder v1.5.0
+[1m[92m   Compiling[0m hash32 v0.3.1
+[1m[92m   Compiling[0m svgtypes v0.16.1
+[1m[92m   Compiling[0m tempfile v3.27.0
+[1m[92m   Compiling[0m fontdb v0.24.0
+[1m[92m   Compiling[0m futures v0.3.34
+[1m[92m   Compiling[0m icu_locale_fallback_data v2.3.0
+[1m[92m   Compiling[0m rayon v1.12.0
+[1m[92m   Compiling[0m event-listener v5.4.2
+[1m[92m   Compiling[0m convert_case v0.10.0
+[1m[92m   Compiling[0m convert_case v0.11.0
+[1m[92m   Compiling[0m spin v0.9.8
+[1m[92m   Compiling[0m simplecss v0.2.2
+[1m[92m   Compiling[0m pxfm v0.1.25
+[1m[92m   Compiling[0m zune-inflate v0.2.54
+[1m[92m   Compiling[0m roxmltree v0.21.2
+[1m[92m   Compiling[0m aho-corasick v1.1.3
+[1m[92m   Compiling[0m windows-threading v0.2.1
+[1m[92m   Compiling[0m rustc-demangle v0.1.26
+[1m[92m   Compiling[0m unicode-bidi v0.3.18
+[1m[92m   Compiling[0m zerofrom-derive v0.1.6
+[1m[92m   Compiling[0m yoke-derive v0.8.2
+[1m[92m   Compiling[0m displaydoc v0.2.5
+[1m[92m   Compiling[0m bytemuck_derive v1.10.2
+[1m[92m   Compiling[0m zerocopy-derive v0.8.27
+[1m[92m   Compiling[0m windows-implement v0.60.2
+[1m[92m   Compiling[0m zerofrom v0.1.6
+[1m[92m   Compiling[0m yoke v0.8.3
+[1m[92m   Compiling[0m zerovec v0.11.8
+[1m[92m   Compiling[0m bytemuck v1.24.0
+[1m[92m   Compiling[0m tinystr v0.8.4
+[1m[92m   Compiling[0m icu_locale_core v2.3.0
+[1m[92m   Compiling[0m potential_utf v0.1.3
+[1m[92m   Compiling[0m zerotrie v0.2.5
+[1m[92m   Compiling[0m icu_collections v2.3.0
+[1m[92m   Compiling[0m zerocopy v0.8.27
+[1m[92m   Compiling[0m icu_provider v2.3.0
+[1m[92m   Compiling[0m font-types v0.12.7
+[1m[92m   Compiling[0m windows-interface v0.59.3
+[1m[92m   Compiling[0m read-fonts v0.41.0
+[1m[92m   Compiling[0m icu_normalizer v2.3.0
+[1m[92m   Compiling[0m icu_properties v2.3.0
+[1m[92m   Compiling[0m windows-core v0.62.2
+[1m[92m   Compiling[0m idna_adapter v1.2.1
+[1m[92m   Compiling[0m ppv-lite86 v0.2.21
+[1m[92m   Compiling[0m half v2.7.1
+[1m[92m   Compiling[0m tiny-skia-path v0.12.0
+[1m[92m   Compiling[0m pin-project-internal v1.1.10
+[1m[92m   Compiling[0m ref-cast-impl v1.0.25
+[1m[92m   Compiling[0m fax_derive v0.2.0
+[1m[92m   Compiling[0m tracing-attributes v0.1.31
+[1m[92m   Compiling[0m fax v0.2.6
+[1m[92m   Compiling[0m ref-cast v1.0.25
+[1m[92m   Compiling[0m skrifa v0.44.0
+[1m[92m   Compiling[0m pin-project v1.1.10
+[1m[92m   Compiling[0m harfrust v0.12.0
+[1m[92m   Compiling[0m tracing v0.1.44
+[1m[92m   Compiling[0m rand_chacha v0.9.0
+[1m[92m   Compiling[0m idna v1.1.0
+[1m[92m   Compiling[0m thiserror-impl v1.0.69
+[1m[92m   Compiling[0m schemars_derive v1.0.4
+[1m[92m   Compiling[0m imagesize v0.15.0
+[1m[92m   Compiling[0m unicode-script v0.5.8
+[1m[92m   Compiling[0m cpufeatures v0.3.0
+[1m[92m   Compiling[0m pico-args v0.5.0
+[1m[92m   Compiling[0m ryu v1.0.23
+[1m[92m   Compiling[0m xmlwriter v0.1.0
+[1m[92m   Compiling[0m bit_field v0.10.3
+[1m[92m   Compiling[0m quick-error v1.2.3
+[1m[92m   Compiling[0m lebe v0.5.3
+[1m[92m   Compiling[0m dyn-clone v1.0.20
+[1m[92m   Compiling[0m unicode-vo v0.1.0
+[1m[92m   Compiling[0m wait-timeout v0.2.1
+[1m[92m   Compiling[0m data-url v0.3.2
+[1m[92m   Compiling[0m bit-vec v0.10.1
+[1m[92m   Compiling[0m which v8.0.5
+[1m[92m   Compiling[0m base64 v0.23.1
+[1m[92m   Compiling[0m usvg v0.49.0
+[1m[92m   Compiling[0m gpui_util v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui_util)
+[1m[92m   Compiling[0m bit-set v0.11.1
+[1m[92m   Compiling[0m rusty-fork v0.3.1
+[1m[92m   Compiling[0m ztracing v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\ztracing)
+[1m[92m   Compiling[0m exr v1.74.0
+[1m[92m   Compiling[0m serde_urlencoded v0.7.1
+[1m[92m   Compiling[0m chacha20 v0.10.1
+[1m[92m   Compiling[0m thiserror v1.0.69
+[1m[92m   Compiling[0m url v2.5.8
+[1m[92m   Compiling[0m schemars v1.0.4
+[1m[92m   Compiling[0m rand v0.9.4
+[1m[92m   Compiling[0m tiff v0.11.3
+[1m[92m   Compiling[0m tiny-skia v0.12.0
+[1m[92m   Compiling[0m windows-numerics v0.3.1
+[1m[92m   Compiling[0m windows-collections v0.3.2
+[1m[92m   Compiling[0m windows-future v0.3.2
+[1m[92m   Compiling[0m icu_locale_fallback v2.3.0
+[1m[92m   Compiling[0m qoi v0.4.1
+[1m[92m   Compiling[0m rgb v0.8.52
+[1m[92m   Compiling[0m enumn v0.1.14
+[1m[92m   Compiling[0m profiling-procmacros v1.0.17
+[1m[92m   Compiling[0m derive_refineable v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\refineable\derive_refineable)
+[1m[92m   Compiling[0m strum_macros v0.28.0
+[1m[92m   Compiling[0m derive_more-impl v2.1.1
+[1m[92m   Compiling[0m backtrace v0.3.76
+[1m[92m   Compiling[0m regex-automata v0.4.18
+[1m[92m   Compiling[0m moxcms v0.8.1
+[1m[92m   Compiling[0m flume v0.12.0
+[1m[92m   Compiling[0m proptest-macro v0.6.0
+[1m[92m   Compiling[0m event-listener-strategy v0.5.4
+[1m[92m   Compiling[0m heapless v0.9.2
+[1m[92m   Compiling[0m icu_segmenter_data v2.3.0
+[1m[92m   Compiling[0m lyon_geom v1.0.19
+[1m[92m   Compiling[0m rand v0.10.2
+[1m[92m   Compiling[0m futures-lite v2.6.1
+[1m[92m   Compiling[0m uuid v1.18.1
+[1m[92m   Compiling[0m rand_xorshift v0.5.0
+[1m[92m   Compiling[0m chrono v0.4.42
+[1m[92m   Compiling[0m crossbeam-queue v0.3.12
+[1m[92m   Compiling[0m concurrent-queue v2.5.0
+[1m[92m   Compiling[0m smol_str v0.3.6
+[1m[92m   Compiling[0m thiserror-impl v2.0.21
+[1m[92m   Compiling[0m fixedbitset v0.5.7
+[1m[92m   Compiling[0m async-task v4.7.1 (https://github.com/smol-rs/async-task?rev=41fd3359c75e221bd8b187a8ee361aa309c1714c#41fd3359)
+[1m[92m   Compiling[0m core_detect v1.0.0
+[1m[92m   Compiling[0m rustc-hash v2.1.3
+[1m[92m   Compiling[0m web-time v1.1.0
+[1m[92m   Compiling[0m gpui v0.2.2 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui)
+[1m[92m   Compiling[0m svg_fmt v0.4.5
+[1m[92m   Compiling[0m pollster v0.2.5
+[1m[92m   Compiling[0m atomic v0.5.3
+[1m[92m   Compiling[0m unarray v0.1.4
+[1m[92m   Compiling[0m static_assertions v1.1.0
+[1m[92m   Compiling[0m proptest v1.12.0
+[1m[92m   Compiling[0m postage v0.5.0
+[1m[92m   Compiling[0m etagere v0.2.15
+[1m[92m   Compiling[0m scheduler v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\scheduler)
+[1m[92m   Compiling[0m collections v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\collections)
+[1m[92m   Compiling[0m futures-concurrency v7.7.1
+[1m[92m   Compiling[0m thiserror v2.0.21
+[1m[92m   Compiling[0m gpui_shared_string v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui_shared_string)
+[1m[92m   Compiling[0m async-channel v2.5.0
+[1m[92m   Compiling[0m accesskit v0.24.1
+[1m[92m   Compiling[0m lyon_path v1.0.19
+[1m[92m   Compiling[0m icu_segmenter v2.3.0
+[1m[92m   Compiling[0m sum_tree v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\sum_tree)
+[1m[92m   Compiling[0m http_client v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\http_client)
+[1m[92m   Compiling[0m derive_more v2.1.1
+[1m[92m   Compiling[0m image v0.25.10
+[1m[92m   Compiling[0m strum v0.28.0
+[1m[92m   Compiling[0m regex v1.12.3
+[1m[92m   Compiling[0m refineable v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\refineable)
+[1m[92m   Compiling[0m profiling v1.0.17
+[1m[92m   Compiling[0m resvg v0.49.0
+[1m[92m   Compiling[0m windows v0.62.2
+[1m[92m   Compiling[0m gpui_macros v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui_macros)
+[1m[92m   Compiling[0m itertools v0.14.0
+[1m[92m   Compiling[0m taffy v0.15.0
+[1m[92m   Compiling[0m spin v0.10.0
+[1m[92m   Compiling[0m waker-fn v1.2.0
+[1m[92m   Compiling[0m pollster v0.4.0
+[1m[92m   Compiling[0m inventory v0.3.21
+[1m[92m   Compiling[0m raw-window-handle v0.6.2
+[1m[92m   Compiling[0m num_cpus v1.17.0
+[1m[92m   Compiling[0m seahash v4.1.0
+[1m[92m   Compiling[0m ttf-parser v0.25.1
+[1m[92m   Compiling[0m decibell-harness v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-harness)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 5m 04s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-harness/71b28bd79146f2a1\out\decibell_harness-71b28bd79146f2a1.exe)
+
+running 8 tests
+test selftest::skip_tests::a_test_that_says_it_skipped_is_heard ... ok
+test test_audio::tests::a_stream_on_the_desktops_device_fails_the_guard ... ok
+test test_audio::tests::a_process_streams_are_found_by_pid_and_named ... ok
+test test_signals::tests::a_wav_has_its_header_and_samples ... ok
+test test_signals::tests::goertzel_reads_a_sines_amplitude_and_not_its_neighbour ... ok
+test test_audio::tests::a_test_owns_the_sinks_its_processes_made_and_no_other ... ok
+test test_audio::tests::a_process_tree_streams_are_named_and_unlinked_ones_skipped ... ok
+test test_signals::tests::the_material_is_at_its_levels ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+[1m[92m     Running[0m tests\nested_cached_views.rs (target\debug\build\decibell-harness/ba2bbbb20913840e\out\nested_cached_views-ba2bbbb20913840e.exe)
+
+running 4 tests
+test a_view_that_was_not_drawn_in_the_last_frame_renders ... ok
+test a_clean_view_nested_in_a_dirty_one_is_replayed ... ok
+test a_nested_view_whose_place_or_inherited_style_changed_renders ... ok
+test nested_views_follow_a_replayed_ancestor_to_where_it_landed ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[1m[92m   Doc-tests[0m decibell_harness
+
+running 1 test
+test crates\decibell-harness\src\selftest.rs - selftest::SelfTest (line 16) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.32s; merged doctests compilation took 0.31s
+=== cargo test -p decibell-text
+[1m[92m   Compiling[0m idna v1.1.0
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m regress v0.12.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-highlight\vendor\regress)
+[1m[92m   Compiling[0m unicode-linebreak v0.1.5
+[1m[92m   Compiling[0m url v2.5.8
+[1m[92m   Compiling[0m decibell-text v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-text)
+[1m[92m   Compiling[0m http_client v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\http_client)
+[1m[92m   Compiling[0m gpui v0.2.2 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui)
+[1m[92m   Compiling[0m decibell-highlight v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-highlight)
+[1m[92m   Compiling[0m decibell-richtext v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-richtext)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1m 06s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-text/87cb7ff7b773ac92\out\decibell_text-87cb7ff7b773ac92.exe)
+
+running 27 tests
+test input::boundaries::tests::floor_lands_on_a_cluster_start ... ok
+test input::boundaries::tests::double_click_words_and_lines ... ok
+test input::boundaries::tests::backspace_takes_a_code_point_or_a_whole_emoji ... ok
+test input::boundaries::tests::graphemes_are_one_step ... ok
+test input::boundaries::tests::utf16_round_trips ... ok
+test input::boundaries::tests::words_stop_where_chromium_stops ... ok
+test input::buffer::tests::a_composition_is_marked_then_committed_as_one_step ... ok
+test input::buffer::tests::a_number_field_takes_only_number_characters ... ok
+test input::buffer::tests::a_password_is_never_copied_and_is_one_word ... ok
+test input::buffer::tests::a_single_line_takes_line_breaks_as_spaces ... ok
+test input::buffer::tests::a_completed_shortcode_becomes_its_emoji ... ok
+test input::buffer::tests::left_and_right_collapse_a_selection_to_its_edge ... ok
+test input::buffer::tests::emoji_are_atoms ... ok
+test input::buffer::tests::maxlength_counts_utf16_units_and_cuts_the_insertion ... ok
+test input::buffer::tests::read_only_refuses_edits_but_not_code ... ok
+test input::buffer::tests::set_marked_clamps_or_clears_marked_range_on_max_utf8_truncation ... ok
+test input::buffer::tests::typing_selecting_deleting ... ok
+test input::buffer::tests::the_byte_cap_clamps_as_clamp_line_does ... ok
+test input::buffer::tests::undo_groups_a_burst_and_breaks_on_a_caret_move ... ok
+test input::history::tests::a_closed_step_and_other_edits_start_new_steps ... ok
+test input::history::tests::an_amended_edit_is_undone_with_its_step ... ok
+test input::history::tests::typing_joins_the_open_step_and_a_deletion_starts_one ... ok
+test input::keymap::tests::everything_else_is_left_to_the_platform_and_the_app ... ok
+test input::keymap::tests::the_editing_keys_of_linux_and_windows ... ok
+test input::state::tests::utf16_range_normalizes_reversed_ranges ... ok
+test label::selection_tests::a_selection_is_a_byte_range_of_the_text ... ok
+test input::history::tests::the_history_is_bounded ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests\engine.rs (target\debug\build\decibell-text/1c1da1a7afb60067\out\engine-1c1da1a7afb60067.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\focus.rs (target\debug\build\decibell-text/9167ba360c839a44\out\focus-9167ba360c839a44.exe)
+
+running 2 tests
+test a_field_focused_in_a_background_window_is_focused ... ok
+test a_typing_step_stays_open_over_a_window_switch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\input_cost.rs (target\debug\build\decibell-text/1e8221b957e69461\out\input_cost-1e8221b957e69461.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\input_vectors.rs (target\debug\build\decibell-text/42fbbf165924384a\out\input_vectors-42fbbf165924384a.exe)
+
+running 5 tests
+test the_rest_is_chromiums ... ok
+test undo_steps_are_chromiums ... ok
+test the_windows_rule_is_the_codes ... ok
+test caret_stops_and_deletions_are_chromiums ... ok
+test word_stops_are_chromiums ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\katex_faces.rs (target\debug\build\decibell-text/d3a52635f54c423d\out\katex_faces-d3a52635f54c423d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests\paint.rs (target\debug\build\decibell-text/e37db755bd714ab9\out\paint-e37db755bd714ab9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m decibell_text
+
+running 2 tests
+test crates\decibell-text\src\input\element.rs - input::element::TextInput (line 19) ... ignored
+test crates\decibell-text\src\rich.rs - rich::RichText (line 1080) ... ignored
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test crates\decibell-text\src\label.rs - label::Label (line 20) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.30s; merged doctests compilation took 0.28s
+=== cargo test -p decibell-ui
+[1m[92m   Compiling[0m decibell-harness v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-harness)
+[1m[92m   Compiling[0m decibell-ui v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-ui)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 9.61s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-ui/9d8543b319a55a12\out\decibell_ui-9d8543b319a55a12.exe)
+
+running 51 tests
+test fonts::table_tests::face_metrics_separate_every_weight_in_a_family ... ok
+test assets::tests::restroke_keeps_other_widths ... ok
+test icon::tests::every_name_has_its_file ... ok
+test assets::tests::icons_are_embedded_sorted_and_restroked ... ok
+test identity::tests::bell_curve_matches_the_component ... ok
+test identity::tests::person_keys ... ok
+test identity::tests::ramp_matches_the_renderer ... ok
+test layer::tests::nested_layers_stack_on_their_parent ... ok
+test menu::tests::the_context_menu_key_and_shift_f10_open_a_menu_and_nothing_else_does ... ok
+test motion::tests::colours_mix_premultiplied ... ok
+test motion::tests::ease_in_out_matches_the_spec_spot_values ... ok
+test motion::tests::keyframes_ease_per_segment ... ok
+test motion::tests::slopes_are_the_derivative ... ok
+test motion::tests::transitions_run_and_reverse_shortened ... ok
+test popover::tests::opens_where_it_fits ... ok
+test popover::tests::slides_along_the_edge_when_neither_side_fits ... ok
+test scroll::animator::tests::durations_follow_the_inverse_delta_rule ... ok
+test scroll::animator::tests::k1_arrow_down ... ok
+test scroll::animator::tests::k2_page_down ... ok
+test scroll::animator::tests::k3_arrow_down_held ... ok
+test scroll::animator::tests::lines_convert_to_notches ... ok
+test scroll::animator::tests::precise_deltas_and_the_ends ... ok
+test scroll::animator::tests::w1_one_notch_down ... ok
+test scroll::animator::tests::w2_one_notch_up ... ok
+test scroll::animator::tests::w3_two_notches_60_ms_apart ... ok
+test scroll::animator::tests::w4_three_notches_30_ms_apart ... ok
+test scroll::animator::tests::w5_five_notches_30_ms_apart ... ok
+test scroll::animator::tests::w6_reversal ... ok
+test scroll::animator::tests::w7_thirty_px_from_the_end ... ok
+test scroll::animator::tests::w8_twenty_notches_40_ms_apart ... ok
+test scroll::area::tests::rows_in_a_range ... ok
+test scroll::area::tests::the_bar_matches_chromium ... ok
+test scroll::strip::tests::a_reveal_moves_as_little_as_it_can ... ok
+test scroll::strip::tests::edges_fade_only_where_the_row_continues ... ok
+test scroll::strip::tests::the_wheel_scrolls_the_row_in_either_axis ... ok
+test select::tests::keyboard_moves_skip_disabled_options ... ok
+test select::tests::the_filter_matches_labels_and_hints ... ok
+test select::tests::typeahead_cycles_and_narrows ... ok
+test slider::tests::values_follow_the_thumb_centre_and_snap ... ok
+test theme::tests::colours_convert_exactly ... ok
+test theme::tests::every_theme_builds_and_names_bundled_families ... ok
+test theme::tests::shadows_follow_css ... ok
+test menu::tests::the_arrow_keys_move_over_a_menus_rows_and_its_slider_and_enter_presses_a_row ... ok
+test theme::tests::tokens_cover_every_colour_of_the_palette ... ok
+test toast::tests::an_empty_body_is_no_body ... ok
+test toast::tests::toast_area_ignores_mismatched_column_and_clears ... ok
+test toast::tests::toast_origin_places_and_clamps ... ok
+test tooltip::tests::parses_em_dash_and_multiline_subtitles ... ok
+test tooltip::tests::parses_shortcuts_without_false_positives ... ok
+test toast::tests::a_title_only_toast_closes_from_the_keyboard ... ok
+test icon::tests::every_icon_rasterises ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[1m[92m     Running[0m tests\icon_paths.rs (target\debug\build\decibell-ui/200653bb20a42adb\out\icon_paths-200653bb20a42adb.exe)
+
+running 1 test
+test a_scroll_paints_its_icons_without_allocating ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests\layers.rs (target\debug\build\decibell-ui/b2d084f607709154\out\layers-b2d084f607709154.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m decibell_ui
+
+running 37 tests
+test crates\decibell-ui\src\button.rs - button::IconButton (line 340) ... ignored
+test crates\decibell-ui\src\field.rs - field::Field (line 20) ... ignored
+test crates\decibell-ui\src\field.rs - field::TextField (line 121) ... ignored
+test crates\decibell-ui\src\icon.rs - icon::Icon (line 17) ... ignored
+test crates\decibell-ui\src\identity.rs - identity::Avatar (line 159) ... ignored
+test crates\decibell-ui\src\identity.rs - identity::BellMark (line 337) ... ignored
+test crates\decibell-ui\src\identity.rs - identity::LetterAvatar (line 100) ... ignored
+test crates\decibell-ui\src\identity.rs - identity::StatusDot (line 249) ... ignored
+test crates\decibell-ui\src\interaction.rs - interaction::Hover (line 27) ... ignored
+test crates\decibell-ui\src\lib.rs - focus_navigation (line 104) ... ignored
+test crates\decibell-ui\src\menu.rs - menu::ContextMenu (line 125) ... ignored
+test crates\decibell-ui\src\modal.rs - modal::ConfirmModal (line 477) ... ignored
+test crates\decibell-ui\src\modal.rs - modal::Modal (line 143) ... ignored
+test crates\decibell-ui\src\motion.rs - motion (line 13) ... ignored
+test crates\decibell-ui\src\popover.rs - popover::Placed (line 135) ... ignored
+test crates\decibell-ui\src\popover.rs - popover::Popover (line 430) ... ignored
+test crates\decibell-ui\src\runs.rs - runs (line 5) ... ignored
+test crates\decibell-ui\src\scroll\animator.rs - scroll::animator (line 6) ... ignored
+test crates\decibell-ui\src\select.rs - select::Select (line 235) ... ignored
+test crates\decibell-ui\src\settings.rs - settings::SaveBar (line 628) ... ignored
+test crates\decibell-ui\src\settings.rs - settings::SettingsPane (line 349) ... ignored
+test crates\decibell-ui\src\settings.rs - settings::SettingsWindow (line 136) ... ignored
+test crates\decibell-ui\src\slider.rs - slider::Slider (line 37) ... ignored
+test crates\decibell-ui\src\spinner.rs - spinner::Spinner (line 20) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::Badge (line 120) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::EmptyState (line 320) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::ErrorCard (line 248) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::SectionLabel (line 34) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::divider (line 18) ... ignored
+test crates\decibell-ui\src\theme.rs - theme (line 6) ... ignored
+test crates\decibell-ui\src\toast.rs - toast::ToastStack (line 323) ... ignored
+test crates\decibell-ui\src\toast.rs - toast::Toasts (line 133) ... ignored
+test crates\decibell-ui\src\toggles.rs - toggles::Checkbox (line 141) ... ignored
+test crates\decibell-ui\src\toggles.rs - toggles::SegmentedControl (line 291) ... ignored
+test crates\decibell-ui\src\toggles.rs - toggles::Switch (line 19) ... ignored
+test crates\decibell-ui\src\tooltip.rs - tooltip::Tooltip (line 108) ... ignored
+test crates\decibell-ui\src\tooltip.rs - tooltip::title_tooltip (line 484) ... ignored
+
+test result: ok. 0 passed; 0 failed; 37 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 7 tests
+test crates\decibell-ui\src\button.rs - button::Button (line 162) ... ignored
+test crates\decibell-ui\src\button.rs - button::LinkButton (line 447) ... ignored
+test crates\decibell-ui\src\scroll\area.rs - scroll::area::ScrollArea (line 271) ... ignored
+test crates\decibell-ui\src\scroll\area.rs - scroll::area::ScrollHandle (line 107) ... ignored
+test crates\decibell-ui\src\scroll\strip.rs - scroll::strip (line 11) ... ignored
+test crates\decibell-ui\src\select.rs - select::SelectHandle (line 188) ... ignored
+test crates\decibell-ui\src\structure.rs - structure::Banner (line 401) ... ignored
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.34s; merged doctests compilation took 0.32s
+=== cargo test -p decibell-picture-editor
+[1m[92m   Compiling[0m decibell-picture-editor v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-picture-editor)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 3.67s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-picture-editor/f88570fcb72f1d1c\out\decibell_picture_editor-f88570fcb72f1d1c.exe)
+
+running 14 tests
+test geometry::tests::cover_fills_contain_shows_all ... ok
+test geometry::tests::clamping_keeps_a_large_picture_over_the_frame_and_a_small_one_inside_it ... ok
+test geometry::tests::frames_fit_the_stage_inside_its_margin ... ok
+test geometry::tests::same_view_tolerates_sub_pixel_noise ... ok
+test geometry::tests::the_glide_ends_where_it_was_headed ... ok
+test geometry::tests::the_initial_view_is_centred_cover ... ok
+test geometry::tests::the_rubber_band_gives_less_the_further_it_goes ... ok
+test geometry::tests::the_slider_is_logarithmic_and_round_trips ... ok
+test geometry::tests::zooming_keeps_the_point_under_the_pointer ... ok
+test picture::tests::hex_is_lower_case_six_digits ... ok
+test picture::tests::unreadable_files_say_why_in_the_renderers_words ... ok
+test picture::tests::a_png_reads_its_size_transparency_and_main_colour ... ok
+test picture::tests::a_sideways_phone_photo_comes_out_upright ... ok
+test picture::tests::the_export_is_the_output_size_and_under_the_cap ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.63s
+
+[1m[92m   Doc-tests[0m decibell_picture_editor
+
+running 1 test
+test crates\decibell-picture-editor\src\lib.rs - (line 15) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.30s; merged doctests compilation took 0.28s
+=== cargo test -p decibell-video
+[1m[92m   Compiling[0m windows-core v0.62.2
+[1m[92m   Compiling[0m futures-io v0.3.34
+[1m[92m   Compiling[0m sha1_smol v1.0.1
+[1m[92m   Compiling[0m libc v0.2.186
+[1m[92m   Compiling[0m futures-util v0.3.34
+[1m[92m   Compiling[0m uuid v1.18.1
+[1m[92m   Compiling[0m accesskit v0.24.1
+[1m[92m   Compiling[0m windows-numerics v0.3.1
+[1m[92m   Compiling[0m windows-collections v0.3.2
+[1m[92m   Compiling[0m windows-future v0.3.2
+[1m[92m   Compiling[0m regex-syntax v0.8.11
+[1m[92m   Compiling[0m windows v0.62.2
+[1m[92m   Compiling[0m libloading v0.8.9
+[1m[92m   Compiling[0m gpui v0.2.2 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui)
+[1m[92m   Compiling[0m futures-executor v0.3.34
+[1m[92m   Compiling[0m futures v0.3.34
+[1m[92m   Compiling[0m regex-automata v0.4.18
+[1m[92m   Compiling[0m either v1.15.0
+[1m[92m   Compiling[0m itertools v0.13.0
+[1m[92m   Compiling[0m http_client v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\http_client)
+[1m[92m   Compiling[0m regex v1.12.3
+[1m[92m   Compiling[0m scheduler v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\scheduler)
+[1m[92m   Compiling[0m clang-sys v1.9.1
+[1m[92m   Compiling[0m collections v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\collections)
+[1m[92m   Compiling[0m hashbrown v0.16.1
+[1m[92m   Compiling[0m windows-registry v0.6.1
+[1m[92m   Compiling[0m accesskit_consumer v0.38.0
+[1m[92m   Compiling[0m gpui_windows v0.1.0 (D:\a\decibell\decibell\gpui-client\vendor\gpui-src\crates\gpui_windows)
+[1m[92m   Compiling[0m dunce v1.0.5
+[1m[92m   Compiling[0m bindgen v0.72.1
+[1m[92m   Compiling[0m decibell-video v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-video)
+[1m[92m   Compiling[0m ffmpeg-sys-next v8.1.0
+[1m[92m   Compiling[0m accesskit_windows v0.34.0
+[1m[92m   Compiling[0m decibell-harness v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-harness)
+[1m[92m   Compiling[0m decibell-text v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-text)
+[1m[92m   Compiling[0m decibell-ui v0.1.0 (D:\a\decibell\decibell\gpui-client\crates\decibell-ui)
+[1m[93mwarning[0m[1m[97m: method `widen_shift` is never used[0m
+   [1m[96m--> [0mcrates\decibell-video\src\decode.rs:662:12
+    [1m[96m|[0m
+[1m[96m646[0m [1m[96m|[0m impl SwPicture<'_> {
+    [1m[96m|[0m [1m[96m------------------[0m [1m[96mmethod in this implementation[0m
+[1m[96m...[0m
+[1m[96m662[0m [1m[96m|[0m     pub fn widen_shift(&self) -> u32 {
+    [1m[96m|[0m            [1m[93m^^^^^^^^^^^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: function `widen_row` is never used[0m
+   [1m[96m--> [0mcrates\decibell-video\src\decode.rs:673:15
+    [1m[96m|[0m
+[1m[96m673[0m [1m[96m|[0m pub(crate) fn widen_row(out: &mut [u8], row: &[u8], shift: u32) {
+    [1m[96m|[0m               [1m[93m^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: constant `SAME_PICTURE` is never used[0m
+   [1m[96m--> [0mcrates\decibell-video\src\selftests.rs:613:7
+    [1m[96m|[0m
+[1m[96m613[0m [1m[96m|[0m const SAME_PICTURE: f64 = 1.0;
+    [1m[96m|[0m       [1m[93m^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: constant `ALLOCATIONS_PER_PRESENT` is never used[0m
+    [1m[96m--> [0mcrates\decibell-video\src\selftests.rs:1284:7
+     [1m[96m|[0m
+[1m[96m1284[0m [1m[96m|[0m const ALLOCATIONS_PER_PRESENT: u64 = 170;
+     [1m[96m|[0m       [1m[93m^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `allocation_count` is never used[0m
+    [1m[96m--> [0mcrates\decibell-video\src\selftests.rs:1287:4
+     [1m[96m|[0m
+[1m[96m1287[0m [1m[96m|[0m fn allocation_count() -> Option<u64> {
+     [1m[96m|[0m    [1m[93m^^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m: `decibell-video` (lib) generated 5 warnings
+[1m[93mwarning[0m: `decibell-video` (lib test) generated 5 warnings (5 duplicates)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 2m 23s
+[1m[92m     Running[0m unittests src\lib.rs (target\debug\build\decibell-video/869f34239de02263\out\decibell_video-869f34239de02263.exe)
+
+running 53 tests
+test decode::tests::narrow_preserves_full_res_444_chroma ... ok
+test decode::tests::interleave_uv_row_matches_scalar_across_avx2_sse2_and_odd_lengths ... ok
+test decode::tests::reads_a_barcode ... ok
+test decode::tests::wide_chroma_layouts ... ok
+test hub::tests::a_decoder_that_does_not_open_is_tried_once_and_the_next_one_plays ... ok
+test hub::tests::a_decoder_that_fails_in_its_first_pictures_is_given_up_for_the_session ... ok
+test decode::tests::every_codec_has_a_software_decoder ... ok
+test decode::tests::chroma_down_halves_what_has_more_than_four_two_zero ... ok
+test hub::tests::a_forced_decoder_that_does_not_work_is_not_replaced_and_not_retried ... ok
+test hub::tests::a_late_failure_costs_only_the_stream_it_happened_on ... ok
+test hub::tests::a_removed_stream_stops_and_a_resolution_change_is_followed ... ok
+test hub::tests::a_short_starvation_is_ridden_out_and_a_long_one_sheds ... ok
+test hub::tests::a_stream_shown_only_in_a_hidden_window_pauses_and_resumes_from_a_keyframe ... ok
+test hub::tests::a_stream_that_stops_stalls_once_and_resumes_with_its_next_picture ... ok
+test hub::tests::a_wide_chroma_file_goes_to_software_without_opening_a_hardware_decoder ... ok
+test hub::tests::every_codec_decodes_every_frame_to_the_right_picture ... ok
+test hub::tests::frames_of_a_stream_nobody_displays_are_dropped_without_a_thread ... ok
+test hub::tests::hevc_with_an_out_of_band_description_decodes ... ok
+test hub::tests::interest_and_keyframe_requests_reach_the_callbacks ... ok
+test hub::tests::focus_gated_stream_pauses_on_unfocus_and_keeper_starts_paused_when_hidden ... ok
+test hub::tests::the_walk_ends_on_software_and_never_goes_back ... ok
+test orient::tests::a_quarter_turn_clockwise_puts_the_stored_top_left_at_the_top_right ... ok
+test orient::tests::the_four_rotations_and_the_mirrors_are_read_from_the_matrix ... ok
+test packet::tests::a_vec_with_spare_capacity_is_carried_where_it_is ... ok
+test packet::tests::an_owner_without_padding_is_copied_and_dropped_at_once ... ok
+test packet::tests::annex_b_vs_avcc_hvcc_detection_handles_ambiguous_lengths ... ok
+test packet::tests::encoder_tag_extracted_for_h264_hevc_and_av1 ... ok
+test packet::tests::hevc_444_detected_from_annexb_and_hvcc_sps_with_emulation_prevention ... ok
+test probe::tests::a_wrong_picture_is_not_the_test_picture ... ok
+test packet::tests::hevc_444_detected_from_hvcc_description ... ok
+test probe::tests::the_cache_round_trips_and_is_refused_for_another_device ... ok
+test queue::tests::a_burst_arriving_at_once_is_queued ... ok
+test queue::tests::a_discontinuity_gates_and_asks ... ok
+test queue::tests::a_decoder_that_falls_sixteen_frames_behind_is_not_catching_up ... ok
+test queue::tests::a_new_decoder_gets_room_to_catch_up ... ok
+test queue::tests::a_short_gap_is_ridden_out_and_a_long_one_sheds ... ok
+test queue::tests::a_keyframe_that_does_not_fit_replaces_the_queue ... ok
+test queue::tests::overflow_sheds_to_the_next_keyframe_and_asks_for_one_once ... ok
+test queue::tests::refuses_everything_until_started_and_deltas_until_a_keyframe ... ok
+test queue::tests::the_steady_depth_is_a_hundred_milliseconds_of_frames ... ok
+test select::tests::a_forced_order_replaces_the_platforms ... ok
+test select::tests::a_skip_is_remembered_once_per_codec_and_decoder ... ok
+test select::tests::an_order_keeps_each_decoder_once_and_parses_names ... ok
+test select::tests::wide_chroma_skip_does_not_poison_420_skip ... ok
+test stats::tests::buckets_are_monotonic ... ok
+test stats::tests::histogram_percentiles_are_within_a_bucket ... ok
+test stats::tests::presented_is_matched_to_its_frame ... ok
+test hub::tests::the_probe_reports_the_first_decoder_that_really_decodes ... ok
+test probe::tests::every_test_frame_decodes_in_software_to_the_test_picture ... ok
+test queue::tests::idle_and_stop_deregister_the_consumer ... ok
+test windows::nvdec::tests::end_to_end_windows_nvdec_hevc_444_zero_copy_into_d3d11_planes ... ok
+test windows::unpack::tests::driver_hevc_444_profile_query_succeeds_without_error_or_reports_reason ... ok
+test windows::unpack::tests::ayuv_compute_unpack_is_bit_exact_on_odd_coded_array_slice ... ok
+
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+[1m[92m     Running[0m tests\alloc.rs (target\debug\build\decibell-video/fe434e0c3dc74ff8\out\alloc-fe434e0c3dc74ff8.exe)
+
+running 2 tests
+test no_rust_allocation_per_frame_after_a_decoder_was_replaced ... ok
+test no_rust_allocation_per_frame_in_the_steady_state ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m decibell_video
+
+running 2 tests
+test crates\decibell-video\src\lib.rs - (line 8) ... ignored
+test crates\decibell-video\src\view.rs - view::VideoView (line 30) ... ignored
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.31s; merged doctests compilation took 0.29s
