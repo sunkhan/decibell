@@ -32,7 +32,8 @@ use decibell_video::{Codec, DecodeBackend, DecodePath, Fit, StatsSampler, Stream
 use futures::StreamExt as _;
 use gpui::{
     App, ClickEvent, Context, Entity, IntoElement, MouseButton, MouseDownEvent, Render, SharedString,
-    Subscription, Task, Window, canvas, div, prelude::*, px,
+    Subscription, Task, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px,
+    relative, transparent_black,
 };
 
 use crate::rewind::{LIVE_SNAP_MS, MIN_REWIND_SECS, RewindOpen, RewindPhase, RewindSession};
@@ -46,6 +47,9 @@ use crate::zoom::StreamZoom;
 pub const OVERLAY_HIDE: Duration = Duration::from_millis(2500);
 /// The stats overlay's refresh while it is open (the renderer published stats every 500 ms).
 pub const STATS_REFRESH: Duration = Duration::from_millis(500);
+/// Pointer distance above the rail baseline (above any fullscreen dock clearance) that wakes the
+/// flush bottom-edge rewind rail while Live.
+const REWIND_TRIGGER_ZONE: f32 = 72.;
 
 struct ActiveRewind {
     uid: Uid,
@@ -82,6 +86,8 @@ pub struct FocusView {
     fullscreen: bool,
     overlay: bool,
     bottom_left_hovered: bool,
+    rewind_zone_hovered: bool,
+    rewind_bar_shown: bool,
     window_hovered: bool,
     hide_timer: Option<Task<()>>,
     stats: bool,
@@ -201,6 +207,8 @@ impl FocusView {
             fullscreen: false,
             overlay: false,
             bottom_left_hovered: false,
+            rewind_zone_hovered: false,
+            rewind_bar_shown: false,
             window_hovered: false,
             hide_timer: None,
             stats: model.settings.read(cx).get().show_stream_stats,
@@ -320,20 +328,20 @@ impl FocusView {
                 self.stats_timer = None;
                 self.hide_timer = None;
                 self.bottom_left_hovered = false;
+                self.rewind_zone_hovered = false;
+                self.rewind_bar_shown = false;
                 self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
             } else {
                 // Briefly reveal the bottom-left username + strip toggle and top capsules when
-                // focusing a stream so the controls are immediately discoverable.
+                // focusing a stream so the controls are immediately discoverable. The bottom-edge
+                // rewind rail stays hidden until the pointer dips near the bottom edge or rewinds.
                 self.poke(cx);
                 if self.stats && self.stats_timer.is_none() {
                     self.start_stats_timer(cx);
                 }
-                if let Some(st) = self.current_rewind_bar_state(cx) {
-                    let want_timer = self.overlay && st.window_ms < st.max_ms;
-                    self.rewind_bar.update(cx, |bar, cx| bar.set_state(st, want_timer, cx));
-                } else {
-                    self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
-                }
+                self.rewind_zone_hovered = false;
+                self.rewind_bar_shown = false;
+                self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
             }
             // Our own preview: the (global) stream-audio gain is muted while it shows, restored
             // when it goes (switching to someone else's, or leaving).
@@ -371,11 +379,20 @@ impl FocusView {
             return;
         }
         self.hide_timer = None;
+        let mut changed = false;
+        if self.rewind_zone_hovered {
+            self.rewind_zone_hovered = false;
+            changed = true;
+        }
         if self.overlay {
             self.overlay = false;
-            if self.rewind.is_none() {
-                self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
-            }
+            changed = true;
+        }
+        if self.rewind.is_none() && self.rewind_bar_shown {
+            self.rewind_bar_shown = false;
+            self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -596,9 +613,10 @@ impl FocusView {
             decibell_core::api::voice::set_stream_audio_suppressed(None);
             crate::players::Players::set_rewind_suspended(None, cx);
             if let Some(st) = self.current_rewind_bar_state(cx) {
-                let want_timer = self.overlay && st.window_ms < st.max_ms;
+                let want_timer = self.rewind_bar_shown && st.window_ms < st.max_ms;
                 self.rewind_bar.update(cx, |bar, cx| bar.set_state(st, want_timer, cx));
             } else {
+                self.rewind_bar_shown = false;
                 self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
             }
             cx.notify();
@@ -609,6 +627,7 @@ impl FocusView {
         if self.rewind.take().is_some() {
             decibell_core::api::voice::set_stream_audio_suppressed(None);
             crate::players::Players::set_rewind_suspended(None, cx);
+            self.rewind_bar_shown = false;
             self.rewind_bar.update(cx, |bar, _| bar.stop_timer());
             if let Some((uid, ref mut slot)) = self.shown {
                 if slot.is_none() {
@@ -622,6 +641,11 @@ impl FocusView {
         match action {
             RewindAction::ReturnToLive => {
                 self.return_to_live(cx);
+                if !self.window_hovered {
+                    self.hide(cx);
+                } else {
+                    self.poke(cx);
+                }
             }
             RewindAction::TogglePause => {
                 if let Some(ref rw) = self.rewind {
@@ -659,6 +683,11 @@ impl FocusView {
                     }
                 } else {
                     self.start_rewind(offset_from_live_ms, false, cx);
+                }
+                if !self.window_hovered {
+                    self.hide(cx);
+                } else {
+                    self.poke(cx);
                 }
             }
         }
@@ -833,6 +862,37 @@ fn step_behind_live_ms(cur_behind_ms: u64, delta_ms: i64, max_behind_ms: u64, re
     } else {
         StepOutcome::NoOp
     }
+}
+
+/// Whether the flush bottom-edge rewind rail should be shown.
+///
+/// While Live, casual mouse motion across the upper/middle stream leaves the rail hidden;
+/// it only wakes when the pointer enters the bottom proximity band (or directly hovers/drags
+/// the rail). Once actively rewound, moving the pointer or pressing a rewind key reveals it
+/// briefly alongside the hover overlay, and pausing keeps it pinned until resumed.
+fn should_show_rewind_rail(
+    available: bool,
+    bar_hovered: bool,
+    paused: bool,
+    bottom_zone_hovered: bool,
+    rewound: bool,
+    overlay_awake: bool,
+) -> bool {
+    available
+        && (bar_hovered
+            || paused
+            || (bottom_zone_hovered && overlay_awake)
+            || (rewound && overlay_awake))
+}
+
+/// Whether pointer coordinate `y` lies within `trigger_h` pixels of the bottom of `bounds`.
+fn in_bottom_rewind_zone(bounds: gpui::Bounds<gpui::Pixels>, y: gpui::Pixels, trigger_h: f32) -> bool {
+    let h = f32::from(bounds.size.height);
+    if h <= 1.0 {
+        return false;
+    }
+    let from_bottom = f32::from(bounds.bottom() - y);
+    from_bottom >= 0.0 && from_bottom <= trigger_h
 }
 
 /// The footage's dimensions in pixels: the live decoded picture first (exact even after a
@@ -1360,6 +1420,7 @@ impl Render for FocusView {
                 self.plugin_hover.clear();
             }
             self.bottom_left_hovered = false;
+            self.rewind_zone_hovered = false;
         }
         self.window_hovered = win_hovered;
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
@@ -1605,13 +1666,41 @@ impl Render for FocusView {
         } else {
             t
         };
-        if show_rewind_bar && overlay_t > 0. && self.rewind.is_none() {
-            if let Some(st) = self.current_rewind_bar_state(cx) {
-                let want_timer = st.window_ms < st.max_ms;
+        let want_rewind_visible = should_show_rewind_rail(
+            show_rewind_bar,
+            rewind_bar_hovered,
+            rewind_paused,
+            self.rewind_zone_hovered,
+            self.rewind.is_some(),
+            self.overlay,
+        );
+        let rewind_t = if growing {
+            0.
+        } else {
+            motion::transition_flag(
+                window,
+                cx,
+                "focus-rewind-rail",
+                want_rewind_visible,
+                Transition::new(160, motion::EASE),
+            )
+        };
+        if want_rewind_visible != self.rewind_bar_shown {
+            self.rewind_bar_shown = want_rewind_visible;
+            if self.rewind.is_none() {
                 let bar = self.rewind_bar.clone();
-                window.defer(cx, move |_, cx| {
-                    bar.update(cx, |b, cx| b.set_state(st, want_timer, cx));
-                });
+                if want_rewind_visible {
+                    if let Some(st) = self.current_rewind_bar_state(cx) {
+                        let want_timer = st.window_ms < st.max_ms;
+                        window.defer(cx, move |_, cx| {
+                            bar.update(cx, |b, cx| b.set_state(st, want_timer, cx));
+                        });
+                    }
+                } else {
+                    window.defer(cx, move |_, cx| {
+                        bar.update(cx, |b, _| b.stop_timer());
+                    });
+                }
             }
         }
         let my_freq = model.live.voice.session.read(cx).frequency;
@@ -1629,11 +1718,13 @@ impl Render for FocusView {
         // In windowed mode `VoicePane` already reserves the top header (56 px) and bottom dock
         // (82 px) outside `FocusView`; in fullscreen the overlays float over the video (except
         // when the bottom strip is shown, which already sits above the bottom dock).
-        let (top_inset, bottom_inset) = if fullscreen {
+        let (top_inset, bottom_inset): (f32, f32) = if fullscreen {
             (60., if has_other_tiles && showing_tiles { 12. } else { 80. })
         } else {
             (12., 12.)
         };
+        let dock_clearance = (bottom_inset - 12.).max(0.);
+        let rewind_trigger_h = dock_clearance + REWIND_TRIGGER_ZONE;
         let drag_entity = cx.entity().downgrade();
         let ann_drag_guard = self.annotations.drag_guard(
             annotate_active && !growing && !preview_paused && has_picture,
@@ -1699,7 +1790,7 @@ impl Render for FocusView {
                     zoom_frame,
                     viewport,
                     picture_size,
-                    bottom_inset,
+                    bottom_inset + 38. * rewind_t,
                     12.,
                     window,
                     cx,
@@ -1930,13 +2021,21 @@ impl Render for FocusView {
                 }
             }))
             .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
-                crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
+                let move_bounds = bounds_for_move.get();
+                crate::takeover::handle_viewer_mouse_move(uid, move_bounds, stream_w, stream_h, e, cx);
                 if this.annotations.is_dragging() {
                     // Handled window-wide at Capture phase by `ann_drag_guard`.
                     return;
                 }
                 if !kbm_engaged_now {
                     this.poke(cx);
+                }
+                let in_rewind_zone = show_rewind_bar
+                    && !kbm_engaged_now
+                    && in_bottom_rewind_zone(move_bounds, e.position.y, rewind_trigger_h);
+                if this.rewind_zone_hovered != in_rewind_zone {
+                    this.rewind_zone_hovered = in_rewind_zone;
+                    cx.notify();
                 }
                 let suppressed = growing || kbm_engaged_now || annotate_active || this.zoom.is_dragging() || preview_paused || !has_picture;
                 let mut inner = bounds_for_plugin.get();
@@ -1959,6 +2058,10 @@ impl Render for FocusView {
             }))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered {
+                    if this.rewind_zone_hovered {
+                        this.rewind_zone_hovered = false;
+                        cx.notify();
+                    }
                     if this.plugin_hover.clear() {
                         cx.notify();
                     }
@@ -2050,8 +2153,51 @@ impl Render for FocusView {
                         .children(quality_capsule),
                 )
             })
+            // Soft bottom feather behind the flush hairline rewind rail (two-tier ease-out fade
+            // so there is never a hard seam; pointer-transparent and clipped to card radius).
+            .when(show_rewind_bar && rewind_t > 0.001, |this| {
+                let corner = if fullscreen { px(0.) } else { (radius - px(1.)).max(px(0.)) };
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(56. + dock_clearance))
+                        .opacity(rewind_t)
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(relative(0.5))
+                                .rounded_bl(corner)
+                                .rounded_br(corner)
+                                .bg(linear_gradient(
+                                    0.,
+                                    linear_color_stop(black(0.68), 0.),
+                                    linear_color_stop(black(0.24), 1.),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(relative(0.5))
+                                .bg(linear_gradient(
+                                    0.,
+                                    linear_color_stop(black(0.24), 0.),
+                                    linear_color_stop(transparent_black(), 1.),
+                                )),
+                        ),
+                )
+            })
             // Bottom left: stream owner's username pill + toggle button for the smaller bottom
-            // tiles strip (shown in community voice; follows hover overlay over video).
+            // tiles strip (shown in community voice; glides up 12 px when the bottom hairline rail
+            // appears underneath so it stays level with the right-aligned rewind controls).
             .when(!in_call && !growing, |this| {
                 let owner_name = user_name(uid, &info.owner_name, cx);
                 let shown_owner = display_name(connected.as_ref().map(|k| k.0), uid, &owner_name, cx);
@@ -2060,7 +2206,7 @@ impl Render for FocusView {
                         .id("focus-bottom-left")
                         .absolute()
                         .left_3()
-                        .bottom(px(bottom_inset))
+                        .bottom(px(bottom_inset + 12. * rewind_t))
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -2104,20 +2250,16 @@ impl Render for FocusView {
                         }),
                 )
             })
-            // Bottom: Live Stream Rewind scrubber bar (shown only on clippable watched streams
-            // with server DVR enabled; auto-hides with the hover overlay unless paused/dragging).
-            .when(show_rewind_bar, |this| {
-                let rewind_bottom = if !in_call { bottom_inset + 38. } else { bottom_inset };
+            // Bottom edge: flush hairline Live Stream Rewind scrubber + compact right-aligned
+            // micro-controls (wakes only near the bottom edge while Live, or while rewound/paused).
+            .when(show_rewind_bar && rewind_t > 0.001, |this| {
                 this.child(
                     div()
                         .absolute()
-                        .left_4()
-                        .right_4()
-                        .bottom(px(rewind_bottom))
-                        .flex()
-                        .justify_center()
-                        .opacity(overlay_t)
-                        .when(overlay_t == 0., |d| d.invisible())
+                        .left_0()
+                        .right_0()
+                        .bottom(px(dock_clearance - 6. * (1. - rewind_t)))
+                        .opacity(rewind_t)
                         .child(self.rewind_bar.clone()),
                 )
             });
@@ -2404,5 +2546,36 @@ mod tests {
         assert_eq!(step_behind_live_ms(4_999, 5_000, 30_000, true), StepOutcome::ReturnToLive);
         assert_eq!(step_behind_live_ms(2_000, 5_000, 30_000, true), StepOutcome::ReturnToLive);
         assert_eq!(step_behind_live_ms(5_200, 5_000, 30_000, true), StepOutcome::ReturnToLive);
+    }
+
+    #[test]
+    fn bottom_edge_rewind_rail_respects_proximity_and_states() {
+        use super::{REWIND_TRIGGER_ZONE, in_bottom_rewind_zone, should_show_rewind_rail};
+        use gpui::px;
+
+        // Unavailable: always hidden regardless of hover/pause.
+        assert!(!should_show_rewind_rail(false, true, true, true, true, true));
+        // Live + upper/middle hover: stays completely hidden.
+        assert!(!should_show_rewind_rail(true, false, false, false, false, true));
+        // Live + bottom proximity zone + overlay awake: wakes rail.
+        assert!(should_show_rewind_rail(true, false, false, true, false, true));
+        // Live + pointer rested in bottom zone after overlay auto-hide: hides rail.
+        assert!(!should_show_rewind_rail(true, false, false, true, false, false));
+        // Direct hover/drag on controls or track: stays visible even after overlay timer.
+        assert!(should_show_rewind_rail(true, true, false, false, false, false));
+        // Rewound + playing: shows while overlay is awake, hides cleanly once pointer rests.
+        assert!(should_show_rewind_rail(true, false, false, false, true, true));
+        assert!(!should_show_rewind_rail(true, false, false, false, true, false));
+        // Paused: stays visible even when pointer is elsewhere and overlay timed out.
+        assert!(should_show_rewind_rail(true, false, true, false, true, false));
+
+        // Bottom proximity band geometry.
+        let bounds = gpui::Bounds::new(gpui::point(px(100.), px(50.)), gpui::size(px(1280.), px(720.)));
+        assert!(!in_bottom_rewind_zone(bounds, px(400.), REWIND_TRIGGER_ZONE));
+        assert!(!in_bottom_rewind_zone(bounds, px(770. - REWIND_TRIGGER_ZONE - 1.), REWIND_TRIGGER_ZONE));
+        assert!(in_bottom_rewind_zone(bounds, px(770. - REWIND_TRIGGER_ZONE), REWIND_TRIGGER_ZONE));
+        assert!(in_bottom_rewind_zone(bounds, px(768.), REWIND_TRIGGER_ZONE));
+        assert!(!in_bottom_rewind_zone(bounds, px(775.), REWIND_TRIGGER_ZONE));
+        assert!(!in_bottom_rewind_zone(gpui::Bounds::default(), px(0.), REWIND_TRIGGER_ZONE));
     }
 }
