@@ -22,7 +22,6 @@ on:
       - main
     paths:
       - ".github/workflows/gpui-release.yml"
-      - "gpui-client/VERSION"
       - "gpui-client/packaging/**"
       - "gpui-client/crates/decibell-release/**"
       - "gpui-client/crates/decibell-installer/**"
